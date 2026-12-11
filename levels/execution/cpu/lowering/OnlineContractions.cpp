@@ -19,6 +19,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 
+#include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
 

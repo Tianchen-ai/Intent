@@ -152,17 +152,58 @@ struct LowerPanelAccumulatorUpdate
     return success();
   }
 };
+
+template <typename Access>
+Value lowerPanelOffset(Access op, typename Access::Adaptor args,
+                       ConversionPatternRewriter &rw) {
+  auto layout = op.getLanesAttr();
+  return rw.create<MojoAddress>(
+      op.getLoc(), rw.getIndexType(), args.getView(), args.getCoordinates(),
+      layout.getStrides(), rw.getI32IntegerAttr(64), layout.getExtents(),
+      layout.getTileAxes(), layout.getTileSizes());
+}
+
+template <typename Access>
+struct LowerPanelAccess : OpConversionPattern<Access> {
+  using OpConversionPattern<Access>::OpConversionPattern;
+  LogicalResult matchAndRewrite(Access op, typename Access::Adaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    using namespace intentdsl::cpu;
+    if constexpr (std::is_same_v<Access, PanelRead> ||
+                  std::is_same_v<Access, PanelWrite>) {
+      if (!op.getLanesAttr())
+        return rw.notifyMatchFailure(op, "expected a lane access");
+    }
+    Value offset = lowerPanelOffset(op, args, rw);
+    if constexpr (std::is_same_v<Access, PanelWrite>) {
+      auto width = cast<VectorType>(op.getValue().getType()).getNumElements();
+      rw.replaceOpWithNewOp<MojoStoreVec>(op, args.getView(), offset,
+          args.getValue(), width, op.getLanesAttr().getLaneStride());
+    } else if constexpr (std::is_same_v<Access, PanelRead>) {
+      auto width = cast<VectorType>(op.getType()).getNumElements();
+      rw.replaceOpWithNewOp<MojoLoadVec>(op, op.getType(), args.getView(),
+          offset, width, op.getLanesAttr().getLaneStride());
+    } else if constexpr (std::is_same_v<Access, PanelLoadBitcast>) {
+      auto width = cast<VectorType>(op.getType()).getNumElements();
+      rw.replaceOpWithNewOp<MojoLoadBitcastVec>(
+          op, op.getType(), args.getView(), offset, op.getScalarType(), width);
+    } else {
+      rw.replaceOpWithNewOp<MojoLoadI32Xor>(op, op.getType(), args.getView(),
+                                           offset);
+    }
+    return success();
+  }
+};
 } // namespace
 
 void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
   using namespace intentdsl::cpu;
   for (StringRef op : {PanelFullTile::getOperationName(), PanelTailLoop::getOperationName(),
-                       PanelVectorAddress::getOperationName(),
                        PanelAccumulatorBuffer::getOperationName(),
                        PanelAccumulatorInit::getOperationName(),
                        PanelAccumulatorRead::getOperationName(),
                        PanelAccumulatorUpdate::getOperationName(),
-                       PanelVectorRead::getOperationName(), PanelVectorWrite::getOperationName(),
+                       PanelRead::getOperationName(), PanelWrite::getOperationName(),
                        PanelLoadDot4Lhs::getOperationName(), PanelLoadBitcast::getOperationName(),
                        PanelVectorCast::getOperationName(), PanelBroadcastLane::getOperationName(),
                        PanelFma::getOperationName(), PanelDot4::getOperationName(),
@@ -179,14 +220,11 @@ void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
         LowerPanelControl<PanelFullTile, MojoIfFullTile>,
         LowerPanelControl<PanelTailLoop, MojoWhileLt>,
         LowerPanelReduction, LowerPanelAccumulatorUpdate,
-        LowerPackingPrimitive<PanelVectorAddress, MojoAddress>,
         LowerPackingPrimitive<PanelAccumulatorBuffer, MojoStackAlloc>,
         LowerPackingPrimitive<PanelAccumulatorInit, MojoAccDecl>,
         LowerPackingPrimitive<PanelAccumulatorRead, MojoAccRead>,
-        LowerPackingPrimitive<PanelVectorRead, MojoLoadVec>,
-        LowerPackingPrimitive<PanelVectorWrite, MojoStoreVec>,
-        LowerPackingPrimitive<PanelLoadDot4Lhs, MojoLoadI32Xor>,
-        LowerPackingPrimitive<PanelLoadBitcast, MojoLoadBitcastVec>,
+        LowerPanelAccess<PanelRead>, LowerPanelAccess<PanelWrite>,
+        LowerPanelAccess<PanelLoadDot4Lhs>, LowerPanelAccess<PanelLoadBitcast>,
         LowerPackingPrimitive<PanelVectorCast, MojoSplatCast>,
         LowerPackingPrimitive<PanelBroadcastLane, MojoSplatLane>,
         LowerPackingPrimitive<PanelFma, MojoSimdFma>,
@@ -287,8 +325,11 @@ struct LowerMatrixExecutable
 
     Block &pfnBb = pfnOp.getBody().emplaceBlock();
     SmallVector<Value> parameters;
-    for (auto arg : executable.getPanel().front().getArguments())
-      parameters.push_back(pfnBb.addArgument(arg.getType(), loc));
+    for (auto arg : executable.getPanel().front().getArguments()) {
+      Type type = arg.getType();
+      parameters.push_back(
+          pfnBb.addArgument(isa<MemRefType>(type) ? Type(b.getIndexType()) : type, loc));
+    }
     b.setInsertionPointToEnd(&pfnBb);
     intentdsl::cpu::bindMatrixBody(b, executable.getPanel(), parameters);
     b.create<MojoEnd>(loc);

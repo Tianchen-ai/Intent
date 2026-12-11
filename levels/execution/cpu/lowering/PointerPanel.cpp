@@ -15,28 +15,6 @@ struct ViewDesc {
   SmallVector<int64_t> panelStrides;
 };
 
-Type mlirVecElemType(OpBuilder &b, StringRef dt) {
-  if (dt == "bf16" || dt == "bfloat16")
-    return b.getBF16Type();
-  if (dt == "f16" || dt == "float16")
-    return b.getF16Type();
-  if (dt == "i8" || dt == "int8")
-    return b.getI8Type();
-  if (dt == "u8" || dt == "uint8")
-    return IntegerType::get(b.getContext(), 8, IntegerType::Unsigned);
-  if (dt == "f8e4m3fn" || dt == "float8_e4m3fn")
-    return Float8E4M3FNType::get(b.getContext());
-  if (dt == "f8e5m2" || dt == "float8_e5m2")
-    return Float8E5M2Type::get(b.getContext());
-  if (dt == "i32" || dt == "int32" || dt == "Int32")
-    return b.getI32Type();
-  return b.getF32Type();
-}
-
-VectorType mlirVecType(OpBuilder &b, int64_t width, StringRef dt) {
-  return VectorType::get({std::max<int64_t>(1, width)}, mlirVecElemType(b, dt));
-}
-
 Value constIdx(OpBuilder &b, Location loc, int64_t v) {
   return b.create<arith::ConstantIndexOp>(loc, v);
 }
@@ -47,32 +25,33 @@ Value addOffset(OpBuilder &b, Location loc, Value base, int64_t delta) {
   return b.create<arith::AddIOp>(loc, base, constIdx(b, loc, delta));
 }
 
-Value makeAddr(OpBuilder &b, Location loc, Value ptr, ValueRange indices,
-               ArrayRef<int64_t> strides, ArrayRef<int64_t> extents = {},
-               ArrayRef<int64_t> tileAxes = {},
-               ArrayRef<int64_t> tileSizes = {}) {
+PanelLaneAccessAttr laneAccess(OpBuilder &b, ArrayRef<int64_t> strides,
+                               int64_t laneStride = 1,
+                               ArrayRef<int64_t> extents = {},
+                               ArrayRef<int64_t> tileAxes = {},
+                               ArrayRef<int64_t> tileSizes = {}) {
   auto optional = [&](ArrayRef<int64_t> values) {
     return values.empty() ? DenseI64ArrayAttr{} : b.getDenseI64ArrayAttr(values);
   };
-  return b.create<PanelVectorAddress>(loc, b.getIndexType(), ptr, indices,
-                               b.getDenseI64ArrayAttr(strides),
-                               b.getI32IntegerAttr(64), optional(extents),
-                               optional(tileAxes), optional(tileSizes));
+  return PanelLaneAccessAttr::get(b.getContext(), b.getDenseI64ArrayAttr(strides),
+                                  laneStride, optional(extents),
+                                  optional(tileAxes), optional(tileSizes));
 }
 
-void emitStoreOut(OpBuilder &b, Location loc, Value outPtr, Value rowCoord,
-                  Value colCoord, Value val, int64_t width,
-                  const ViewDesc &outView) {
+Value readLanes(OpBuilder &b, Location loc, Type element, int64_t width,
+                Value view, ValueRange indices, PanelLaneAccessAttr access) {
+  return b.create<PanelRead>(loc, VectorType::get({width}, element),
+                             view, indices, access);
+}
+
+void writeLanes(OpBuilder &b, Location loc, Value view, Value rowCoord,
+                Value colCoord, Value val, const ViewDesc &layout) {
   SmallVector<Value> coords;
-  if (outView.panelStrides.size() == 1)
-    coords.push_back(rowCoord);
-  else {
-    coords.push_back(rowCoord);
+  coords.push_back(rowCoord);
+  if (layout.panelStrides.size() != 1)
     coords.push_back(colCoord);
-  }
-  Value addr = makeAddr(b, loc, outPtr, coords, outView.panelStrides);
-  b.create<PanelVectorWrite>(loc, outPtr, addr, val, width,
-                         outView.panelStrides.back());
+  b.create<PanelWrite>(loc, view, val, coords,
+                       laneAccess(b, layout.panelStrides, layout.panelStrides.back()));
 }
 } // namespace
 
@@ -100,7 +79,7 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
   SmallVector<Value> panelPtrs;
   for (auto view : taskBody.getOps<PanelView>()) {
     views.push_back({view.getElementType(), SmallVector<int64_t>(view.getStrides())});
-    panelPtrs.push_back(pfnBb.addArgument(b.getIndexType(), loc));
+    panelPtrs.push_back(pfnBb.addArgument(view.getView().getType(), loc));
   }
   Value argR = pfnBb.addArgument(b.getI64Type(), loc);
   Value argC = pfnBb.addArgument(b.getI64Type(), loc);
@@ -127,11 +106,8 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
         [&](unsigned i) -> Value {
           unsigned slot = firstBias + i;
           const auto &view = views[slot];
-          Value ptr = panelPtrs[slot];
-          Value offset = makeAddr(b, loc, ptr, {column}, view.panelStrides);
-          return b.create<PanelVectorRead>(
-              loc, VectorType::get({width}, view.element), ptr, offset, width,
-              view.panelStrides.back());
+          return readLanes(b, loc, view.element, width, panelPtrs[slot], {column},
+                           laneAccess(b, view.panelStrides, view.panelStrides.back()));
         },
         [&](Type element) { return VectorType::get({width}, element); });
   };
@@ -141,18 +117,12 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
   if (usesBrgemm) {
     // BRGeMM tile path (f32, f16, bf16, s8)
     bool isInt = brgemmType.isInteger(8);
-    StringRef accDtype = isInt ? "int32" : "float32";
+    Type accType = isInt ? Type(b.getI32Type()) : Type(b.getF32Type());
     Value cBuf =
         useKcMacro
             ? argExtCBuf
             : b.create<PanelAccumulatorBuffer>(
-                   loc, TypeRange{b.getIndexType()}, ValueRange{},
-                   ArrayRef<NamedAttribute>{
-                       b.getNamedAttr("dtype", TypeAttr::get(mlirVecElemType(
-                                                   b, accDtype))),
-                       b.getNamedAttr("count", b.getI64IntegerAttr(mr * nr)),
-                       b.getNamedAttr("alignment", b.getI64IntegerAttr(64))})
-                  ->getResult(0);
+                   loc, b.getIndexType(), accType, mr * nr, 64).getBuffer();
     Value status = b.create<PanelBrgemm>(
         loc, b.getI32Type(), argBrgH, panelPtrs[0], panelPtrs[1], cBuf, argBrgS,
         TypeAttr::get(brgemmType), FlatSymbolRefAttr::get(implAttr),
@@ -173,18 +143,10 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
       auto emitFullRow = [&](Value rIdx) {
         for (int64_t v = 0; v < vecs; ++v) {
           Value cIdx = constIdx(b, loc, v * lanes);
-          Value cAddr = makeAddr(b, loc, cBuf, {rIdx, cIdx}, {nr, 1});
-          Value vec =
-              b.create<PanelVectorRead>(
-                   loc, TypeRange{mlirVecType(b, lanes, accDtype)},
-                   ValueRange{cBuf, cAddr},
-                   ArrayRef<NamedAttribute>{
-                       b.getNamedAttr("width", b.getI64IntegerAttr(lanes)),
-                       b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
-                  ->getResult(0);
+          Value vec = readLanes(b, loc, accType, lanes, cBuf, {rIdx, cIdx},
+                                laneAccess(b, {nr, 1}));
           Value epi = emitEpilogue(vec, cIdx, lanes);
-          emitStoreOut(b, loc, panelPtrs.back(), rIdx, cIdx, epi, lanes,
-                       views.back());
+          writeLanes(b, loc, panelPtrs.back(), rIdx, cIdx, epi, views.back());
         }
       };
       if (mr <= 16) {
@@ -225,18 +187,10 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
     b.setInsertionPointToEnd(&wvBb);
     {
       Value flatIdx = b.create<arith::AddIOp>(loc, rowBase, cVecIv);
-      Value cAddr = makeAddr(b, loc, cBuf, {flatIdx}, {1});
-      Value vec =
-          b.create<PanelVectorRead>(
-               loc, TypeRange{mlirVecType(b, lanes, accDtype)},
-               ValueRange{cBuf, cAddr},
-               ArrayRef<NamedAttribute>{
-                   b.getNamedAttr("width", b.getI64IntegerAttr(lanes)),
-                   b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
-              ->getResult(0);
+      Value vec = readLanes(b, loc, accType, lanes, cBuf, {flatIdx},
+                            laneAccess(b, {1}));
       Value epi = emitEpilogue(vec, cVecIv, lanes);
-      emitStoreOut(b, loc, panelPtrs.back(), rIv, cVecIv, epi, lanes,
-                   views.back());
+      writeLanes(b, loc, panelPtrs.back(), rIv, cVecIv, epi, views.back());
       b.create<end>(loc);
     }
     b.setInsertionPoint(rLoop.getBody()->getTerminator());
@@ -253,17 +207,10 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
     b.setInsertionPointToEnd(&wsBb);
     {
       Value flatIdx = b.create<arith::AddIOp>(loc, rowBase, cScaIv);
-      Value cAddr = makeAddr(b, loc, cBuf, {flatIdx}, {1});
-      Value sca =
-          b.create<PanelVectorRead>(
-               loc, TypeRange{mlirVecType(b, 1, accDtype)},
-               ValueRange{cBuf, cAddr},
-               ArrayRef<NamedAttribute>{
-                   b.getNamedAttr("width", b.getI64IntegerAttr(1)),
-                   b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
-              ->getResult(0);
+      Value sca = readLanes(b, loc, accType, 1, cBuf, {flatIdx},
+                            laneAccess(b, {1}));
       Value epi = emitEpilogue(sca, cScaIv, 1);
-      emitStoreOut(b, loc, panelPtrs.back(), rIv, cScaIv, epi, 1, views.back());
+      writeLanes(b, loc, panelPtrs.back(), rIv, cScaIv, epi, views.back());
       b.create<end>(loc);
     }
     b.setInsertionPointToEnd(&pfnBb);
@@ -273,18 +220,10 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
     // Packed dot products share a register block and a row-tail loop.
     int64_t vectors = nr / 16;
     int64_t kStep = geometry.rhsReductionGroup;
-    auto accumulator = mlirVecType(b, 16, usesBf16Dot ? "float32" : "int32");
-    auto u8Vec64Ty = mlirVecType(b, 64, "uint8");
-    auto rhsVector = mlirVecType(b, 16 * kStep, usesBf16Dot ? "bf16" : "int8");
-    auto loadVector = [&](Value ptr, Value address, Type type, int64_t width) {
-      return b
-          .create<PanelVectorRead>(
-              loc, TypeRange{type}, ValueRange{ptr, address},
-              ArrayRef<NamedAttribute>{
-                  b.getNamedAttr("width", b.getI64IntegerAttr(width)),
-                  b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
-          ->getResult(0);
-    };
+    auto accumulator = VectorType::get({16}, usesBf16Dot ? Type(b.getF32Type())
+                                                         : Type(b.getI32Type()));
+    auto u8Vec64Ty = VectorType::get({64}, b.getIntegerType(8, false));
+    Type rhsElement = usesBf16Dot ? Type(b.getBF16Type()) : Type(b.getI8Type());
     auto lhsStAttr = b.getNamedAttr(
         "lhs_strides", b.getDenseI64ArrayAttr(views[0].panelStrides));
     auto rhsPackAttr =
@@ -302,15 +241,9 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
         Value corr;
         if (usesVnni) {
           Value corrIdx = constIdx(b, loc, K * nr + 64 * v);
-          Value corrAddr = makeAddr(b, loc, panelPtrs[1], {corrIdx}, {1});
           corr = b.create<PanelLoadBitcast>(
-                      loc, TypeRange{accumulator},
-                      ValueRange{panelPtrs[1], corrAddr},
-                      ArrayRef<NamedAttribute>{
-                          b.getNamedAttr("scalar_type",
-                                         TypeAttr::get(b.getI32Type())),
-                          b.getNamedAttr("width", b.getI64IntegerAttr(16))})
-                     ->getResult(0);
+              loc, accumulator, panelPtrs[1], ValueRange{corrIdx},
+              laneAccess(b, {1}), b.getI32Type());
         }
         for (int64_t m = 0; m < rows; ++m)
           accs[m * vectors + v] =
@@ -329,22 +262,22 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
       SmallVector<Value> bVecs(vectors);
       for (int64_t v = 0; v < vectors; ++v) {
         Value vOff = constIdx(b, loc, 16 * kStep * v);
-        Value bAddr = makeAddr(b, loc, panelPtrs[1], {kIv, vOff}, {nr, 1});
-        bVecs[v] = loadVector(panelPtrs[1], bAddr, rhsVector, 16 * kStep);
+        bVecs[v] = readLanes(b, loc, rhsElement, 16 * kStep, panelPtrs[1],
+                             {kIv, vOff}, laneAccess(b, {nr, 1}));
         if (usesBf16Dot)
           bVecs[v] = b.create<vector::ShapeCastOp>(
               loc, VectorType::get({16, 2}, b.getBF16Type()), bVecs[v]);
       }
       for (int64_t m = 0; m < rows; ++m) {
         Value rCoord = addOffset(b, loc, rBase, m);
-        Value aAddr = makeAddr(b, loc, panelPtrs[0], {rCoord, kIv},
-                               views[0].panelStrides);
+        auto access = laneAccess(b, views[0].panelStrides);
         Value aVec =
             usesBf16Dot
-                ? loadVector(panelPtrs[0], aAddr,
-                             VectorType::get({2}, b.getBF16Type()), 2)
-                : b.create<PanelLoadDot4Lhs>(loc, u8Vec64Ty, panelPtrs[0], aAddr)
-                      ->getResult(0);
+                ? readLanes(b, loc, b.getBF16Type(), 2, panelPtrs[0],
+                            {rCoord, kIv}, access)
+                : b.create<PanelLoadDot4Lhs>(
+                      loc, u8Vec64Ty, panelPtrs[0], ValueRange{rCoord, kIv},
+                      access).getValue();
         for (int64_t v = 0; v < vectors; ++v) {
           Value slot = kLoop.getRegionIterArgs()[m * vectors + v];
           Value cur =
@@ -390,8 +323,7 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
               b.create<PanelAccumulatorRead>(loc, accumulator, kLoop.getResult(m * vectors + v))
                   ->getResult(0);
           Value epi = emitEpilogue(accVal, cCoord, 16);
-          emitStoreOut(b, loc, panelPtrs.back(), rCoord, cCoord, epi, 16,
-                       views.back());
+          writeLanes(b, loc, panelPtrs.back(), rCoord, cCoord, epi, views.back());
         }
       }
     };
@@ -423,7 +355,7 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
   } else {
     // Native SIMD FMA path
     bool isInt = views[0].element.isSignlessInteger(8);
-    StringRef accDtype = isInt ? "int32" : "float32";
+    Type accType = isInt ? Type(b.getI32Type()) : Type(b.getF32Type());
     auto lhsStAttr = b.getNamedAttr(
         "lhs_strides", b.getDenseI64ArrayAttr(views[0].panelStrides));
     auto rhsStAttr = b.getNamedAttr(
@@ -431,7 +363,7 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
     auto emitSimdBody = [&](int64_t w, int64_t rows, int64_t vectors,
                             Value rBase, Value cBase, Block *targetBb) {
       b.setInsertionPointToEnd(targetBb);
-      auto accVecTy = mlirVecType(b, w, accDtype);
+      auto accVecTy = VectorType::get({w}, accType);
       SmallVector<Value> accs(rows * vectors);
       for (int64_t r = 0; r < rows; ++r)
         for (int64_t v = 0; v < vectors; ++v)
@@ -463,18 +395,10 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
       SmallVector<Value> bVecs(vectors);
       for (int64_t v = 0; v < vectors; ++v) {
         Value cCoord = addOffset(b, loc, cBase, v * w);
-        Value bAddr =
-            makeAddr(b, loc, panelPtrs[1], {kIv, cCoord}, views[1].panelStrides,
-                     {K, N}, {0}, {1});
-        Value raw = b.create<PanelVectorRead>(
-                         loc, TypeRange{VectorType::get({w}, views[1].element)},
-                         ValueRange{panelPtrs[1], bAddr},
-                         ArrayRef<NamedAttribute>{
-                             b.getNamedAttr("width", b.getI64IntegerAttr(w)),
-                             b.getNamedAttr("lane_stride",
-                                            b.getI64IntegerAttr(
-                                                views[1].panelStrides[1]))})
-                        ->getResult(0);
+        Value raw = readLanes(
+            b, loc, views[1].element, w, panelPtrs[1], {kIv, cCoord},
+            laneAccess(b, views[1].panelStrides, views[1].panelStrides[1],
+                       {K, N}, {0}, {1}));
         bVecs[v] =
             b.create<PanelVectorCast>(
                  loc, TypeRange{accVecTy}, ValueRange{raw},
@@ -488,18 +412,10 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
                            (rows * vectors + vectors + 2 <= 32);
       Value aColVec;
       if (contigLhsRows) {
-        Value aColAddr =
-            makeAddr(b, loc, panelPtrs[0], {rBase, kIv}, views[0].panelStrides);
-        Value aRawCol =
-            b.create<PanelVectorRead>(
-                 loc, TypeRange{VectorType::get({rows}, views[0].element)},
-                 ValueRange{panelPtrs[0], aColAddr},
-                 ArrayRef<NamedAttribute>{
-                     b.getNamedAttr("width", b.getI64IntegerAttr(rows)),
-                     b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
-                ->getResult(0);
+        Value aRawCol = readLanes(b, loc, views[0].element, rows, panelPtrs[0],
+                                  {rBase, kIv}, laneAccess(b, views[0].panelStrides));
         aColVec = b.create<PanelVectorCast>(
-                       loc, TypeRange{mlirVecType(b, rows, accDtype)},
+                       loc, TypeRange{VectorType::get({rows}, accType)},
                        ValueRange{aRawCol},
                        ArrayRef<NamedAttribute>{
                            b.getNamedAttr("width", b.getI64IntegerAttr(rows)),
@@ -517,16 +433,8 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
                      ->getResult(0);
         } else {
           Value rCoord = addOffset(b, loc, rBase, r);
-          Value aAddr = makeAddr(b, loc, panelPtrs[0], {rCoord, kIv},
-                                 views[0].panelStrides);
-          Value aSca =
-              b.create<PanelVectorRead>(
-                   loc, TypeRange{VectorType::get({1}, views[0].element)},
-                   ValueRange{panelPtrs[0], aAddr},
-                   ArrayRef<NamedAttribute>{
-                       b.getNamedAttr("width", b.getI64IntegerAttr(1)),
-                       b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
-                  ->getResult(0);
+          Value aSca = readLanes(b, loc, views[0].element, 1, panelPtrs[0],
+                                 {rCoord, kIv}, laneAccess(b, views[0].panelStrides));
           aVec = b.create<PanelVectorCast>(
                       loc, TypeRange{accVecTy}, ValueRange{aSca},
                       ArrayRef<NamedAttribute>{
@@ -566,8 +474,7 @@ void buildPointerPanel(OpBuilder &b, func::FuncOp fn, Operation &domain,
               b.create<PanelAccumulatorRead>(loc, accVecTy, outputs[r * vectors + v])
                   ->getResult(0);
           Value epi = emitEpilogue(accVal, cCoord, w);
-          emitStoreOut(b, loc, panelPtrs.back(), rCoord, cCoord, epi, w,
-                       views.back());
+          writeLanes(b, loc, panelPtrs.back(), rCoord, cCoord, epi, views.back());
         }
       }
     };

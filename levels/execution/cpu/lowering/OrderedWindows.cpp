@@ -11,6 +11,7 @@
 #include "mlir/Pass/Pass.h"
 #include <numeric>
 
+#include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
 

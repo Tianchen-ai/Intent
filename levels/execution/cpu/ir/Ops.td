@@ -256,10 +256,23 @@ def Cpu_RegisterTile : Inst<"register_tile", [SingleBlock, IsolatedFromAbove]> {
 def Cpu_RegisterTileYield : Inst<"register_tile_yield", [Pure, Terminator]> {
   let arguments = (ins Variadic<AnyType>:$row_coordinates_and_values);
 }
+def Cpu_PanelLaneAccess : AttrDef<Cpu_Dialect, "PanelLaneAccess"> {
+  let mnemonic = "panel_lane_access";
+  let parameters = (ins "::mlir::DenseI64ArrayAttr":$strides, "int64_t":$laneStride,
+                         OptionalParameter<"::mlir::DenseI64ArrayAttr">:$extents,
+                         OptionalParameter<"::mlir::DenseI64ArrayAttr">:$tileAxes,
+                         OptionalParameter<"::mlir::DenseI64ArrayAttr">:$tileSizes);
+  let assemblyFormat = "`<` struct(params) `>`";
+}
 def Cpu_PanelRead : Inst<"panel_read"> {
-  let summary = "Read the trailing slice after fixing the leading coordinates";
-  let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates);
+  let summary = "Read a slice or a group of lanes at panel coordinates";
+  let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates,
+                       OptionalAttr<Cpu_PanelLaneAccess>:$lanes);
   let results = (outs AnyType:$value);
+  let builders = [OpBuilder<(ins "::mlir::Type":$value, "::mlir::Value":$view,
+                               "::mlir::ValueRange":$coordinates), [{
+    build($_builder, $_state, value, view, coordinates, PanelLaneAccessAttr{});
+  }]>];
 }
 def Cpu_PanelSplat : Inst<"panel_splat", [Pure]> {
   let arguments = (ins AnyType:$scalar);
@@ -274,7 +287,12 @@ def Cpu_PanelMultiply : Inst<"panel_multiply", [Pure, AllTypesMatch<["lhs", "res
   let results = (outs AnyType:$result);
 }
 def Cpu_PanelWrite : Inst<"panel_write"> {
-  let arguments = (ins AnyType:$view, AnyType:$value, Variadic<Index>:$coordinates);
+  let arguments = (ins AnyType:$view, AnyType:$value, Variadic<Index>:$coordinates,
+                       OptionalAttr<Cpu_PanelLaneAccess>:$lanes);
+  let builders = [OpBuilder<(ins "::mlir::Value":$view, "::mlir::Value":$value,
+                               "::mlir::ValueRange":$coordinates), [{
+    build($_builder, $_state, view, value, coordinates, PanelLaneAccessAttr{});
+  }]>];
 }
 def Cpu_PanelEncoding : AttrDef<Cpu_Dialect, "PanelEncoding"> {
   let mnemonic = "panel_encoding";
@@ -297,14 +315,6 @@ def Cpu_PanelTailLoop : Inst<"panel_tail_loop", [SingleBlock]> {
   let arguments = (ins Index:$init, Index:$bound, Index:$step, BoolAttr:$check_step);
   let regions = (region SizedRegion<1>:$body);
 }
-def Cpu_PanelVectorAddress : Inst<"panel_vector_address", [Pure]> {
-  let arguments = (ins AnyType:$base, Variadic<Index>:$indices,
-                       DenseI64ArrayAttr:$strides, I32Attr:$index_bits,
-                       OptionalAttr<DenseI64ArrayAttr>:$extents,
-                       OptionalAttr<DenseI64ArrayAttr>:$tile_axes,
-                       OptionalAttr<DenseI64ArrayAttr>:$tile_sizes);
-  let results = (outs Index:$offset);
-}
 def Cpu_PanelAccumulatorBuffer : Inst<"panel_accumulator_buffer"> {
   let arguments = (ins TypeAttr:$dtype, I64Attr:$count, I64Attr:$alignment);
   let results = (outs Index:$buffer);
@@ -321,22 +331,14 @@ def Cpu_PanelAccumulatorUpdate : Inst<"panel_accumulator_update", [Pure]> {
   let arguments = (ins AnyFixedVectorOfNonZeroRank:$accumulator, AnyFixedVectorOfNonZeroRank:$value);
   let results = (outs AnyFixedVectorOfNonZeroRank:$next);
 }
-def Cpu_PanelVectorRead : Inst<"panel_vector_read"> {
-  let arguments = (ins AnyType:$pointer, Index:$offset, I64Attr:$width,
-                       I64Attr:$lane_stride);
-  let results = (outs AnyFixedVectorOfNonZeroRank:$value);
-}
-def Cpu_PanelVectorWrite : Inst<"panel_vector_write"> {
-  let arguments = (ins AnyType:$pointer, Index:$offset, AnyFixedVectorOfNonZeroRank:$value,
-                       I64Attr:$width, I64Attr:$lane_stride);
-}
 def Cpu_PanelLoadDot4Lhs : Inst<"panel_load_dot4_lhs"> {
-  let arguments = (ins AnyType:$pointer, Index:$offset);
+  let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates,
+                       Cpu_PanelLaneAccess:$lanes);
   let results = (outs AnyFixedVectorOfNonZeroRank:$value);
 }
 def Cpu_PanelLoadBitcast : Inst<"panel_load_bitcast"> {
-  let arguments = (ins AnyType:$pointer, Index:$offset, TypeAttr:$scalar_type,
-                       I64Attr:$width);
+  let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates,
+                       Cpu_PanelLaneAccess:$lanes, TypeAttr:$scalar_type);
   let results = (outs AnyFixedVectorOfNonZeroRank:$value);
 }
 def Cpu_PanelVectorCast : Inst<"panel_vector_cast", [Pure]> {
