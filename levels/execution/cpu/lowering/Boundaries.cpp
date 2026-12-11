@@ -220,6 +220,7 @@ struct ScheduleVectorLoops
       if (intentdsl::cpu::ownerTask(fn))
         intentdsl::cpu::lowerColumnPartition(fn);
       intentdsl::cpu::schedulePanelMaps(fn);
+      intentdsl::cpu::materializeRegisterTile(fn);
     }
   }
 };

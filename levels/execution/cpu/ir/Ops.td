@@ -92,12 +92,31 @@ def Cpu_PanelElement : Inst<"panel_element"> {
   let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op, I64Attr:$elem_bytes,
                         OptionalAttr<TypeAttr>:$dst_type, OptionalAttr<TypeAttr>:$src_type);
 }
-def Cpu_PanelBias : Inst<"panel_bias", [Pure, AllTypesMatch<["accumulator", "result"]>]> {
-  let arguments = (ins AnyType:$accumulator, AnyType:$bias);
+def Cpu_PanelAdd : Inst<"panel_add", [Pure, AllTypesMatch<["lhs", "result"]>]> {
+  let arguments = (ins AnyType:$lhs, AnyType:$rhs);
   let results = (outs AnyType:$result);
 }
 def Cpu_PanelConvert : Inst<"panel_convert", [Pure]> {
   let arguments = (ins AnyType:$input, BoolAttr:$round_bf16);
+  let results = (outs AnyType:$result);
+}
+def Cpu_RegisterTile : Inst<"register_tile", [SingleBlock, IsolatedFromAbove]> {
+  let regions = (region AnyRegion:$body);
+}
+def Cpu_RegisterTileYield : Inst<"register_tile_yield", [Pure, Terminator]> {
+  let arguments = (ins Variadic<AnyType>:$row_coordinates_and_values);
+}
+def Cpu_PanelRead : Inst<"panel_read"> {
+  let summary = "Read the trailing slice after fixing the leading coordinates";
+  let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates);
+  let results = (outs AnyType:$value);
+}
+def Cpu_PanelSplat : Inst<"panel_splat", [Pure]> {
+  let arguments = (ins AnyType:$scalar);
+  let results = (outs AnyType:$result);
+}
+def Cpu_PanelScale : Inst<"panel_scale", [Pure, AllTypesMatch<["panel", "result"]>]> {
+  let arguments = (ins AnyType:$scalar, AnyType:$panel);
   let results = (outs AnyType:$result);
 }
 def Cpu_ReleaseBuffer : Inst<"release_buffer"> {

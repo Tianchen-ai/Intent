@@ -76,6 +76,7 @@ struct MatrixMachine {
   }
 };
 void schedulePanelMaps(mlir::func::FuncOp fn);
+void materializeRegisterTile(mlir::func::FuncOp fn);
 llvm::SmallVector<mlir::Value> panelMapCut(mlir::Operation &prep);
 mlir::Operation *findMatrixTask(mlir::func::FuncOp);
 bool matrixTask(mlir::func::FuncOp);

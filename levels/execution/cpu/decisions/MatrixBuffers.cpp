@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
+#include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
@@ -382,14 +383,33 @@ LogicalResult verifyMatrixBuffers(func::FuncOp fn, const TargetProfile &p,
   auto *task = findMatrixTask(fn);
   if (!task)
     return fn.emitError("missing cpu.matrix_task at cpu@buffers");
-  if (!llvm::hasSingleElement(task->getRegion(0)) ||
-      task->getRegion(0).front().getOperations().size() != 2)
+  if (!llvm::hasSingleElement(task->getRegion(0)))
     return task->emitError("expected a matrix region and task completion");
-  auto &region = task->getRegion(0).front().front();
-  if (region.getName().getStringRef() != "cpu.matrix_domain" ||
+  auto &body = task->getRegion(0).front();
+  auto operations = body.getOperations().size();
+  if (operations < 2)
+    return task->emitError("expected a matrix region and task completion");
+  auto &region = body.front();
+  if ((operations != 2 &&
+       (operations != 3 || !region.hasAttr("cpu.register_fma") ||
+        !isa<RegisterTile>(region.getNextNode()))) ||
+      !isa<MatrixDomain>(region) ||
       failed(kir::verifyMatrixBody(fn, region, "cpu", true)) ||
       failed(verifyMatrixPartition(fn, region, p)))
     return failure();
+  if (operations == 3) {
+    auto tile = cast<RegisterTile>(region.getNextNode());
+    auto shape = region.getAttrOfType<DenseI64ArrayAttr>("cpu.panel_extents");
+    if (!shape || shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0 ||
+        !llvm::hasSingleElement(tile.getBody()))
+      return tile.emitError("register tile requires a complete output panel");
+    auto &block = tile.getBody().front();
+    auto yield = block.empty() ? RegisterTileYield{}
+                               : dyn_cast<RegisterTileYield>(block.back());
+    if (block.getNumArguments() != 2 || !yield ||
+        yield->getNumOperands() != 2 * static_cast<unsigned>(shape[0]))
+      return tile.emitError("register tile requires two views and one result per row");
+  }
   if (task->getAttrOfType<StringAttr>("cpu.realization") != realization ||
       task->hasAttr("cpu.storage"))
     return task->emitError("invalid matrix buffer realization state");

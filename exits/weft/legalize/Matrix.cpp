@@ -33,6 +33,9 @@ using intentdsl::wefthost::formatWeftCarrier;
 using intentdsl::wefthost::makeWeftConstAttr;
 using intentdsl::wefthost::parseWeftScalar;
 using intentdsl::wefthost::TaskSource;
+using intentdsl::wefthost::TaskConstOp;
+using intentdsl::wefthost::TaskNewOp;
+using intentdsl::wefthost::TaskSliceOp;
 using intentdsl::wefthost::WeftType;
 using intentdsl::wefthost::WeftTypeKind;
 
@@ -150,11 +153,8 @@ struct TaskBuilder {
     WeftType slTy = sub.sliceType(ctx);
     Type vlTy = sub.valueType(ctx);
     Type resTy = admit ? vlTy : Type(slTy);
-    return makeOp(b, loc, "task_slice", args, {resTy},
-                  {b.getNamedAttr("selectors", b.getArrayAttr(selAttrs)),
-                   b.getNamedAttr("slice_type", TypeAttr::get(slTy)),
-                   b.getNamedAttr("admit", b.getBoolAttr(admit))})
-        ->getResult(0);
+    return b.create<TaskSliceOp>(loc, resTy, args, b.getArrayAttr(selAttrs),
+                                  TypeAttr::get(slTy), b.getBoolAttr(admit));
   }
 
   void commit(Value val, Value slice) {
@@ -162,12 +162,12 @@ struct TaskBuilder {
   }
 };
 
-struct LowerPanelBias : OpConversionPattern<intentdsl::cpu::PanelBias> {
+struct LowerPanelAdd : OpConversionPattern<intentdsl::cpu::PanelAdd> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelBias op, OpAdaptor args,
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelAdd op, OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
     rw.replaceOpWithNewOp<intentdsl::wefthost::TaskBinaryOp>(
-        op, op.getType(), args.getAccumulator(), args.getBias(),
+        op, op.getType(), args.getLhs(), args.getRhs(),
         rw.getStringAttr("add"), arith::FastMathFlagsAttr{});
     return success();
   }
@@ -186,10 +186,91 @@ struct LowerPanelConvert : OpConversionPattern<intentdsl::cpu::PanelConvert> {
     return success();
   }
 };
+
+struct LowerPanelRead : OpConversionPattern<intentdsl::cpu::PanelRead> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelRead op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    auto view = dyn_cast<WeftType>(args.getView().getType());
+    if (!view || view.getKind() != WeftTypeKind::View ||
+        args.getCoordinates().size() > view.getDims().size())
+      return rw.notifyMatchFailure(op, "expected a bound panel view and coordinates");
+    TaskBuilder builder{rw, op.getLoc()};
+    SmallVector<std::optional<Value>> coords(args.getCoordinates().begin(),
+                                            args.getCoordinates().end());
+    coords.resize(view.getDims().size());
+    WeftTypeSpec spec{view.getElementType(),
+                      SmallVector<int64_t>(view.getDims()),
+                      SmallVector<int64_t>(view.getAxes())};
+    rw.replaceOp(op, builder.sliceSlot(args.getView(), spec, coords, true));
+    return success();
+  }
+};
+
+struct LowerPanelSplat : OpConversionPattern<intentdsl::cpu::PanelSplat> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelSplat op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<TaskNewOp>(op, op.getType(), args.getScalar());
+    return success();
+  }
+};
+
+struct LowerPanelScale : OpConversionPattern<intentdsl::cpu::PanelScale> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelScale op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<intentdsl::wefthost::TaskBinaryOp>(
+        op, op.getType(), args.getScalar(), args.getPanel(),
+        rw.getStringAttr("mul"), arith::FastMathFlagsAttr{});
+    return success();
+  }
+};
+
+struct LowerPanelConstant : OpConversionPattern<arith::ConstantOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(arith::ConstantOp op, OpAdaptor,
+                                ConversionPatternRewriter &rw) const override {
+    if (!op->hasAttr("cpu.register_tile"))
+      return failure();
+    rw.replaceOpWithNewOp<TaskConstOp>(op, op.getType(), op.getValue());
+    return success();
+  }
+};
+
+SmallVector<Value> bindRegisterTile(OpBuilder &b, intentdsl::cpu::RegisterTile tile,
+                                    Value lhs, Value rhs) {
+  auto &body = tile.getBody().front();
+  IRMapping mapping;
+  mapping.map(body.getArgument(0), lhs);
+  mapping.map(body.getArgument(1), rhs);
+  auto bindType = [&](Value value) {
+    if (auto vec = dyn_cast<VectorType>(value.getType()))
+      value.setType(WeftType::getValue(b.getContext(), vec.getElementType(),
+                                       vec.getShape(), {2}));
+  };
+  for (auto &op : body.without_terminator()) {
+    auto *copy = b.clone(op, mapping);
+    copy->walk([&](Operation *nested) {
+      for (Value result : nested->getResults())
+        bindType(result);
+      for (Region &region : nested->getRegions())
+        for (Block &block : region)
+          for (BlockArgument arg : block.getArguments())
+            bindType(arg);
+      if (isa<arith::ConstantOp>(nested))
+        nested->setAttr("cpu.register_tile", b.getUnitAttr());
+    });
+  }
+  SmallVector<Value> results;
+  for (Value v : body.getTerminator()->getOperands())
+    results.push_back(mapping.lookup(v));
+  return results;
+}
 } // namespace
 
 void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
-  gate.illegalOps.insert(intentdsl::cpu::PanelBias::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::PanelAdd::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelConvert::getOperationName().str());
   PatternContribution pattern;
   pattern.name = "matrix-epilogue";
@@ -197,10 +278,34 @@ void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
   pattern.kind = PatternKind::Conversion;
   pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                         const TargetProfile &) {
-    patterns.add<LowerPanelBias, LowerPanelConvert>(*types, patterns.getContext());
+    patterns.add<LowerPanelAdd, LowerPanelConvert>(*types, patterns.getContext());
   };
   pattern.dependentDialects = [](DialectRegistry &r) {
     r.insert<intentdsl::cpu::CpuDialect, intentdsl::wefthost::WeftHostDialect>();
+  };
+  unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
+}
+
+void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
+  gate.illegalOps.insert(intentdsl::cpu::PanelRead::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::PanelSplat::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::PanelScale::getOperationName().str());
+  PatternContribution pattern;
+  pattern.name = "register-tile";
+  pattern.at = "weft@realized";
+  pattern.kind = PatternKind::Conversion;
+  pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
+                        const TargetProfile &) {
+    patterns.add<LowerPanelRead, LowerPanelSplat, LowerPanelScale,
+                 LowerPanelConstant>(*types, patterns.getContext());
+  };
+  pattern.dynamicOps = {{arith::ConstantOp::getOperationName().str(),
+                         [](Operation *op, const TargetProfile &) {
+                           return !op->hasAttr("cpu.register_tile");
+                         }}};
+  pattern.dependentDialects = [](DialectRegistry &r) {
+    r.insert<intentdsl::cpu::CpuDialect, intentdsl::wefthost::WeftHostDialect,
+             arith::ArithDialect>();
   };
   unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
 }
@@ -256,6 +361,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   if (!task)
     return failure();
   auto &domain = task->getRegion(0).front().front();
+  // Rehydrate the CPU schedule when resuming a checkpoint from before it
+  // was materialized at cpu@vectorized.
+  intentdsl::cpu::materializeRegisterTile(fn);
   auto &dot = intentdsl::cpu::calculation(domain);
   StringRef kind = dot.getName().stripDialect();
   auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
@@ -639,36 +747,11 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   } else {
     bool isInt = slots[0].t.elemTy.isInteger(8);
     Type accElem = isInt ? i32Ty : f32Ty;
-    if (domain.hasAttr("cpu.register_fma")) {
-      // FP16 inputs were widened outside the task. Keep one vector per
-      // output row live across K and share each RHS load across those rows.
-      Type vecTy = WeftTypeSpec{accElem, {cols}, {2}}.valueType(ctx);
-      Value zero = tb.idx(0), one = tb.idx(1);
-      Value initial = tb.newVal(tb.lit("0.0", accElem), vecTy);
-      SmallVector<Value> inputs{zero, tb.idx(K), one};
-      inputs.append(rowsDim, initial);
-      SmallVector<Value> rowIndices;
-      for (int64_t row = 0; row < rowsDim; ++row)
-        rowIndices.push_back(tb.idx(row));
-      OperationState loopState(loc, "weft_host.task_for");
-      loopState.addOperands(inputs);
-      loopState.addTypes(SmallVector<Type>(rowsDim, vecTy));
-      Block &body = loopState.addRegion()->emplaceBlock();
-      Value reduction = body.addArgument(b.getIndexType(), loc);
-      SmallVector<Value> accumulators;
-      for (int64_t row = 0; row < rowsDim; ++row)
-        accumulators.push_back(body.addArgument(vecTy, loc));
-      auto *loop = b.create(loopState);
-      b.setInsertionPointToEnd(&body);
-      Value rhs = tb.sliceSlot(viewArgs[1], slots[1].t, {reduction, std::nullopt}, true);
-      for (auto [row, acc] : llvm::zip_equal(rowIndices, accumulators)) {
-        Value lhs = tb.sliceSlot(viewArgs[0], slots[0].t, {row, reduction}, true);
-        Value product = tb.bin("mul", lhs, rhs, vecTy);
-        acc = tb.bin("add", acc, product, vecTy);
-      }
-      makeOp(b, loc, "task_yield", accumulators);
-      b.setInsertionPointToEnd(&tkBb);
-      for (auto [row, acc] : llvm::zip_equal(rowIndices, loop->getResults()))
+    if (auto tile = dyn_cast<intentdsl::cpu::RegisterTile>(domain.getNextNode())) {
+      auto results = bindRegisterTile(b, tile, viewArgs[0], viewArgs[1]);
+      auto rowIndices = ArrayRef<Value>(results).take_front(rowsDim);
+      auto accumulators = ArrayRef<Value>(results).drop_front(rowsDim);
+      for (auto [row, acc] : llvm::zip_equal(rowIndices, accumulators))
         tb.commit(applyEpilogue(acc, accElem, {cols}, {2}, std::nullopt),
                   tb.sliceSlot(viewArgs.back(), slots.back().t, {row, std::nullopt}, false));
     } else if (domain.hasAttr("cpu.tile_product")) {

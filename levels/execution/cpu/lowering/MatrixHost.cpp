@@ -2,6 +2,7 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 
 namespace intentdsl::cpu {
@@ -179,7 +180,7 @@ Value MatrixEpilogue::apply(
   unsigned bias = 0;
   for (Operation *op : steps) {
     if (isa<MatrixAddColumns>(op)) {
-      value = b.create<PanelBias>(loc, value.getType(), value, loadBias(bias++));
+      value = b.create<PanelAdd>(loc, value.getType(), value, loadBias(bias++));
     } else {
       auto convert = cast<MatrixConvertMatrix>(op);
       Type result = carrier(convert.getResult().getType().getElementType());
@@ -187,6 +188,51 @@ Value MatrixEpilogue::apply(
     }
   }
   return value;
+}
+
+void materializeRegisterTile(func::FuncOp fn) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return;
+  Block &taskBody = task->getRegion(0).front();
+  Operation &domain = taskBody.front();
+  if (!domain.hasAttr("cpu.register_fma") || isa<RegisterTile>(domain.getNextNode()))
+    return;
+  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.panel_extents");
+  int64_t rows = tile[0], columns = tile[1], depth = extents[2];
+
+  OpBuilder b(taskBody.getTerminator());
+  Location loc = fn.getLoc();
+  auto panel = b.create<RegisterTile>(loc);
+  Block &body = panel.getBody().emplaceBlock();
+  Type element = b.getF32Type();
+  Value lhs = body.addArgument(MemRefType::get({rows, depth}, element), loc);
+  Value rhs = body.addArgument(MemRefType::get({depth, columns}, element), loc);
+  auto vector = VectorType::get({columns}, element);
+  b.setInsertionPointToEnd(&body);
+  auto index = [&](int64_t n) { return b.create<arith::ConstantIndexOp>(loc, n); };
+  Value zero = index(0), step = index(1);
+  Value scalar = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0));
+  Value init = b.create<PanelSplat>(loc, vector, scalar);
+  Value limit = index(depth);
+  SmallVector<Value> rowCoordinates, initialValues(rows, init);
+  for (int64_t row = 0; row < rows; ++row)
+    rowCoordinates.push_back(index(row));
+  auto loop = b.create<scf::ForOp>(
+      loc, zero, limit, step, initialValues,
+      [&](OpBuilder &b, Location loc, Value k, ValueRange accumulators) {
+        Value right = b.create<PanelRead>(loc, vector, rhs, ValueRange{k});
+        SmallVector<Value> next;
+        for (auto [row, acc] : llvm::zip_equal(rowCoordinates, accumulators)) {
+          Value left = b.create<PanelRead>(loc, element, lhs, ValueRange{row, k});
+          Value product = b.create<PanelScale>(loc, vector, left, right);
+          next.push_back(b.create<PanelAdd>(loc, vector, acc, product));
+        }
+        b.create<scf::YieldOp>(loc, next);
+      });
+  rowCoordinates.append(loop.getResults().begin(), loop.getResults().end());
+  b.create<RegisterTileYield>(loc, rowCoordinates);
 }
 
 MatrixRouting matrixRouting(Operation &domain) {

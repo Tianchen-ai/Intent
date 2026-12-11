@@ -111,12 +111,12 @@ void emitStoreOut(OpBuilder &b, Location loc, Value outPtr, Value rowCoord,
                          outView.panelStrides.back());
 }
 
-struct LowerPanelBias : OpConversionPattern<intentdsl::cpu::PanelBias> {
+struct LowerPanelAdd : OpConversionPattern<intentdsl::cpu::PanelAdd> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelBias op, OpAdaptor args,
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelAdd op, OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
     rw.replaceOpWithNewOp<MojoEpilogueAdd>(op, op.getType(),
-                                          args.getAccumulator(), args.getBias());
+                                          args.getLhs(), args.getRhs());
     return success();
   }
 };
@@ -149,7 +149,7 @@ struct LowerPanelConvert : OpConversionPattern<intentdsl::cpu::PanelConvert> {
 } // namespace
 
 void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
-  gate.illegalOps.insert(intentdsl::cpu::PanelBias::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::PanelAdd::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelConvert::getOperationName().str());
   PatternContribution pattern;
   pattern.name = "matrix-epilogue";
@@ -157,7 +157,7 @@ void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
   pattern.kind = PatternKind::Conversion;
   pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                         const TargetProfile &) {
-    patterns.add<LowerPanelBias, LowerPanelConvert>(*types, patterns.getContext());
+    patterns.add<LowerPanelAdd, LowerPanelConvert>(*types, patterns.getContext());
     patterns.add<LowerPanelRoundBf16>(*types, patterns.getContext(), PatternBenefit(2));
   };
   pattern.dependentDialects = [](DialectRegistry &r) {
