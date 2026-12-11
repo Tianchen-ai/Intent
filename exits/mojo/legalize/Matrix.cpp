@@ -251,6 +251,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   intentdsl::cpu::materializeHostThreadPartition(fn, false);
   intentdsl::cpu::materializeRoutedScatter(fn);
   intentdsl::cpu::materializeHostPreparations(fn, false);
+  intentdsl::cpu::materializeBrgemmPlan(fn);
   auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] =
       intentdsl::cpu::matrixRouting(domain);
   bool grouped = offsetsSlot >= 0;
@@ -886,19 +887,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
 
   auto switchBrgemmContext = [&](Value rows, Value cols, Value reductionOffset = {},
                                 bool enterOnce = false) -> Value {
-    SmallVector<Value> operands{rows, cols};
-    SmallVector<NamedAttribute> attrs{
-        b.getNamedAttr("plan_table",
-                       b.getStringAttr(reductionOffset ? "brg_kc0" : "brg_plan"))};
-    if (reductionOffset) {
-      operands.push_back(reductionOffset);
-      attrs.push_back(b.getNamedAttr("next_plan_table", b.getStringAttr("brg_kc1")));
-    }
-    if (enterOnce)
-      attrs.push_back(b.getNamedAttr("enter_once", b.getBoolAttr(true)));
-    return b
-        .create<MojoHostBrgemmCtxSwitch>(loc, b.getIndexType(), operands, attrs)
-        ->getResult(0);
+    return b.create<intentdsl::cpu::BrgemmSelect>(
+                loc, b.getIndexType(), rows, cols, reductionOffset,
+                b.getBoolAttr(enterOnce)).getContextSlot();
   };
   auto emitGuardNotThrOk = [&]() {
     Value ok = b.create<MojoHostThrOk>(loc, b.getI1Type())->getResult(0);
@@ -925,80 +916,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   auto [leftBuf, rhsBuf, membersBuf, scratchBuf] = workspace.slots;
 
   host.enter(&hBb);
-  if (usesBrgemm) {
-    int64_t aDt = brgemmType.isF32() ? 0
-                  : brgemmType.isBF16() ? 1
-                  : brgemmType.isF16() ? 2
-                  : brgemmType.isInteger(8) ? 3
-                                            : 4;
-    int64_t bDt = aDt;
-    int64_t cDt = (aDt == 3) ? 5 : 0;
-    int64_t lda = views[0].panelStrides[0];
-    int64_t ldb = views[1].panelStrides[0];
-    b.create<MojoHostBrgemmPlanDecl>(
-        loc, TypeRange{}, ValueRange{},
-        ArrayRef<NamedAttribute>{
-            b.getNamedAttr("kc_split", b.getBoolAttr(useKcMacro))});
-    Block *planIf =
-        host.guard(host.bitAnd(host.cmp(arith::CmpIPredicate::sgt, jobs_v, z0),
-                               host.cmp(arith::CmpIPredicate::sgt, K_v, z0)));
-    host.enter(planIf);
-    if (grouped) {
-      Block *gBb = host.loop(z0, G_v, c1);
-      host.enter(gBb);
-      Value gIv = gBb->getArgument(0);
-      Value offHi = host.loadIndex(
-          hostArgs[offsetsSlot],
-          host.mul(host.add(gIv, c1), host.index(offsetsStride)), i32Ty);
-      Value offLo =
-          host.loadIndex(hostArgs[offsetsSlot],
-                         host.mul(gIv, host.index(offsetsStride)), i32Ty);
-      b.create<MojoHostBrgemmMarkRows>(loc, host.sub(offHi, offLo));
-      host.enter(planIf);
-    } else {
-      b.create<MojoHostBrgemmMarkRows>(loc, M_v);
-    }
-    Block *ciBb = host.loop(z0, host.index(2), c1);
-    host.enter(ciBb);
-    Value ciIv = ciBb->getArgument(0);
-    Value fullN =
-        host.select(host.cmp(arith::CmpIPredicate::sge, N_v, nr_v), nr_v, z0);
-    Value remN = host.rem(N_v, nr_v);
-    Value cVal =
-        host.select(host.cmp(arith::CmpIPredicate::eq, ciIv, z0), fullN, remN);
-    Block *cPosIf = host.guard(host.cmp(arith::CmpIPredicate::sgt, cVal, z0));
-    host.enter(cPosIf);
-    Block *rtBb = host.loop(c1, host.index(mr + 1), c1);
-    host.enter(rtBb);
-    Value rtIv = rtBb->getArgument(0);
-    // Check r_seen[rt] via host_brgemm_lookup which guards on r_seen internally,
-    // or load from r_seen? Even simpler: keep r_seen check inside lookup or
-    // emit lookup directly when r_seen[rt] is nonzero!
-    auto emitLookup = [&](StringRef planTable, Value kVal, int64_t addC) {
-      SmallVector<Value> ops{rtIv, ciIv, cVal, kVal};
-      ops.append(workspace.heapBuffers.begin(), workspace.heapBuffers.end());
-      b.create<MojoHostBrgemmLookup>(
-          loc, TypeRange{}, ops,
-          ArrayRef<NamedAttribute>{
-              b.getNamedAttr("a_dt", b.getI64IntegerAttr(aDt)),
-              b.getNamedAttr("b_dt", b.getI64IntegerAttr(bDt)),
-              b.getNamedAttr("c_dt", b.getI64IntegerAttr(cDt)),
-              b.getNamedAttr("lda", b.getI64IntegerAttr(lda)),
-              b.getNamedAttr("ldb", b.getI64IntegerAttr(ldb)),
-              b.getNamedAttr("cleanup_slots",
-                             b.getDenseI64ArrayAttr(workspace.heapSlots)),
-              b.getNamedAttr("plan_table", b.getStringAttr(planTable)),
-              b.getNamedAttr("add_c", b.getI64IntegerAttr(addC))});
-    };
-    if (useKcMacro) {
-      int64_t kTail = K - ((K - 1) / kBrgemmKc) * kBrgemmKc;
-      emitLookup("brg_kc0", host.index(kBrgemmKc), 0);
-      emitLookup("brg_kc1", host.index(kBrgemmKc), 1);
-      emitLookup("brg_plan", host.index(kTail), 1);
-    } else {
-      emitLookup("brg_plan", K_v, 0);
-    }
-  }
+  if (usesBrgemm)
+    intentdsl::cpu::bindBrgemmPlan(
+        b, task, {z0, c1, M_v, N_v, K_v, G_v, nr_v, jobs_v},
+        grouped ? hostArgs[offsetsSlot] : Value{}, workspace.heapBuffers);
 
   host.enter(&hBb);
   bool windowed = kind == "window_contract";
@@ -1082,21 +1003,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   auto emitCallPanel = [&](ArrayRef<Value> pVals, Value rVal, Value cVal,
                            Value bhVal = {}, Value scratchVal = {},
                            Value extCVal = {}) {
-    SmallVector<Value> args(pVals.begin(), pVals.end());
-    args.push_back(rVal);
-    args.push_back(cVal);
-    if (usesBrgemm) {
-      args.push_back(bhVal);
-      args.push_back(scratchVal);
-      if (extCVal)
-        args.push_back(extCVal);
-    }
-    b.create<MojoHostCallPanel>(
-        loc, TypeRange{}, args,
-        ArrayRef<NamedAttribute>{
-            b.getNamedAttr("arity", b.getI64IntegerAttr(views.size())),
-            b.getNamedAttr("uses_brgemm", b.getBoolAttr(usesBrgemm)),
-            b.getNamedAttr("has_ext_c", b.getBoolAttr(bool(extCVal)))});
+    intentdsl::cpu::invokePanel(b, loc, pVals, rVal, cVal, {}, bhVal, scratchVal,
+                                extCVal);
   };
 
   host.enter(parBb);

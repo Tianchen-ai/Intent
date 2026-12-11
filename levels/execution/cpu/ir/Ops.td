@@ -246,6 +246,32 @@ def Cpu_BoundPanel : Inst<"bound_panel", [SingleBlock, IsolatedFromAbove]> {
 def Cpu_BoundPanelYield : Inst<"bound_panel_yield", [Pure, Terminator]> {
   let arguments = (ins Variadic<AnyType>:$results);
 }
+def Cpu_PanelInvoke : Inst<"panel_invoke"> {
+  let arguments = (ins Variadic<AnyType>:$arguments, I64Attr:$arity,
+                       DenseI64ArrayAttr:$strides, BoolAttr:$uses_brgemm,
+                       BoolAttr:$has_external_accumulator);
+}
+def Cpu_BrgemmPlan : Inst<"brgemm_plan", [SingleBlock, IsolatedFromAbove]> {
+  let regions = (region SizedRegion<1>:$body);
+}
+def Cpu_BrgemmPlanDecl : Inst<"brgemm_plan_decl"> {
+  let arguments = (ins BoolAttr:$split_reduction);
+}
+def Cpu_BrgemmMarkRows : Inst<"brgemm_mark_rows"> {
+  let arguments = (ins Index:$rows);
+}
+def Cpu_BrgemmLookup : Inst<"brgemm_lookup"> {
+  let arguments = (ins Index:$rows, Index:$column_class, Index:$columns,
+                       Index:$depth, Variadic<Index>:$cleanup,
+                       TypeAttr:$input_type, I64Attr:$lhs_stride,
+                       I64Attr:$rhs_stride, DenseI64ArrayAttr:$cleanup_slots,
+                       I32Attr:$segment, BoolAttr:$accumulate);
+}
+def Cpu_BrgemmSelect : Inst<"brgemm_select"> {
+  let arguments = (ins Index:$rows, Index:$columns, Optional<Index>:$reduction_offset,
+                       BoolAttr:$enter_once);
+  let results = (outs Index:$context_slot);
+}
 def Cpu_ReleaseBuffer : Inst<"release_buffer"> {
   let arguments = (ins AnyTypeOf<[AnyMemRef, Index]>:$buffer, StrAttr:$placement,
                        OptionalAttr<I64Attr>:$workspace_slot);

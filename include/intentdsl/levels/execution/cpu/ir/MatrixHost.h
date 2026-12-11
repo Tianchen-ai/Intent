@@ -35,6 +35,16 @@ llvm::SmallVector<mlir::Value> bindMatrixPanelEngine(mlir::OpBuilder &,
                                                     mlir::ValueRange args,
     llvm::function_ref<mlir::Type(mlir::Type)> convertType = nullptr);
 void materializeHostThreadPartition(mlir::func::FuncOp, bool testColumnCount);
+enum class BrgemmSegment { WholeOrTail, First, Middle };
+void materializeBrgemmPlan(mlir::func::FuncOp);
+void bindBrgemmPlan(mlir::OpBuilder &, mlir::Operation *task,
+                    mlir::ValueRange arguments, mlir::Value offsets,
+                    mlir::ValueRange cleanup);
+void invokePanel(mlir::OpBuilder &, mlir::Location, mlir::ValueRange views,
+                 mlir::Value rows, mlir::Value columns,
+                 llvm::ArrayRef<int64_t> strides = {},
+                 mlir::Value brgemm = {}, mlir::Value scratch = {},
+                 mlir::Value externalAccumulator = {});
 std::array<mlir::Value, 4>
 bindHostThreadPartition(mlir::OpBuilder &, mlir::Operation *task,
                         mlir::Value rowTiles, mlir::Value columnTiles,

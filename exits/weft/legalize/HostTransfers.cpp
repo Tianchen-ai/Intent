@@ -119,6 +119,14 @@ struct LowerPanelOffset : OpConversionPattern<intentdsl::cpu::PanelOffset> {
   }
 };
 
+struct LowerPanelInvoke : OpConversionPattern<intentdsl::cpu::PanelInvoke> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelInvoke op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<HostCallTaskOp>(op, args.getArguments(), op.getStridesAttr());
+    return success();
+  }
+};
 struct LowerPanelViewPointer
     : OpConversionPattern<intentdsl::cpu::PanelViewPointer> {
   using OpConversionPattern::OpConversionPattern;
@@ -245,13 +253,14 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                                                "weft@realized");
   gate.illegalOps.insert(intentdsl::cpu::PanelOffset::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelViewPointer::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::PanelInvoke::getOperationName().str());
   compilerinfra::PatternContribution panelAddresses;
   panelAddresses.name = "panel-addresses";
   panelAddresses.at = "weft@realized";
   panelAddresses.kind = compilerinfra::PatternKind::Conversion;
   panelAddresses.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                                 const compilerinfra::TargetProfile &) {
-    patterns.add<LowerPanelOffset, LowerPanelViewPointer>(*types,
+    patterns.add<LowerPanelOffset, LowerPanelViewPointer, LowerPanelInvoke>(*types,
                                                           patterns.getContext());
   };
   unit.patterns.push_back({std::move(panelAddresses), COMPILERINFRA_SOURCE});

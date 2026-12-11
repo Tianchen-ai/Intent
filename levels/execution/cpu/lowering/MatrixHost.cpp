@@ -650,6 +650,119 @@ std::array<Value, 4> bindHostThreadPartition(OpBuilder &b, Operation *task,
   return bounds;
 }
 
+void materializeBrgemmPlan(func::FuncOp fn) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return;
+  Block &taskBody = task->getRegion(0).front();
+  Operation &domain = taskBody.front();
+  if (matrixEngine(domain) != MatrixEngine::Brgemm ||
+      !taskBody.getOps<BrgemmPlan>().empty())
+    return;
+  auto rowsAndColumns = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+  auto split = domain.getAttrOfType<IntegerAttr>("cpu.k_block");
+  auto routing = matrixRouting(domain);
+  Type inputType = brgemmElementType(domain);
+  SmallVector<PanelView> views;
+  llvm::append_range(views, taskBody.getOps<PanelView>());
+
+  Location loc = fn.getLoc();
+  OpBuilder b(taskBody.getTerminator());
+  auto plan = b.create<BrgemmPlan>(loc);
+  Block &body = plan.getBody().emplaceBlock();
+  b.setInsertionPointToStart(&body);
+  auto arg = [&] { return body.addArgument(b.getIndexType(), loc); };
+  Value zero = arg(), one = arg(), m = arg(), n = arg(), k = arg(), groups = arg();
+  Value panelWidth = arg(), jobs = arg();
+  Value offsets;
+  if (routing.offsetsSlot >= 0)
+    offsets = body.addArgument(fn.getArgument(routing.offsetsSlot).getType(), loc);
+  SmallVector<Value> cleanup;
+  SmallVector<int64_t> slots;
+  for (AllocBuffer buffer : fn.getOps<AllocBuffer>())
+    if (buffer.getPlacement() == "heap" && !buffer.getStreamLocal()) {
+      cleanup.push_back(arg());
+      slots.push_back(*buffer.getWorkspaceSlot());
+    }
+  b.create<BrgemmPlanDecl>(loc, bool(split));
+  auto endOp = b.create<end>(loc);
+  b.setInsertionPoint(endOp);
+  HostBuilder host(b, loc);
+  Block *ifWork = host.guard(host.bitAnd(host.cmp(arith::CmpIPredicate::sgt, jobs, zero),
+                                          host.cmp(arith::CmpIPredicate::sgt, k, zero)));
+  host.enter(ifWork);
+  if (offsets) {
+    Block *groupLoop = host.loop(zero, groups, one);
+    host.enter(groupLoop);
+    Value group = groupLoop->getArgument(0);
+    Value hi = host.loadIndex(
+        offsets, host.mul(host.add(group, one), host.index(routing.offsetsStride)),
+        b.getI32Type());
+    Value lo = host.loadIndex(offsets, host.mul(group, host.index(routing.offsetsStride)),
+                               b.getI32Type());
+    b.create<BrgemmMarkRows>(loc, host.sub(hi, lo));
+    host.enter(ifWork);
+  } else {
+    b.create<BrgemmMarkRows>(loc, m);
+  }
+  Block *columns = host.loop(zero, host.index(2), one);
+  host.enter(columns);
+  Value columnClass = columns->getArgument(0);
+  Value full = host.select(host.cmp(arith::CmpIPredicate::sge, n, panelWidth),
+                           panelWidth, zero);
+  Value remaining = host.rem(n, panelWidth);
+  Value width = host.select(host.cmp(arith::CmpIPredicate::eq, columnClass, zero),
+                            full, remaining);
+  host.enter(host.guard(host.cmp(arith::CmpIPredicate::sgt, width, zero)));
+  Block *rows = host.loop(one, host.index(rowsAndColumns[0] + 1), one);
+  host.enter(rows);
+  auto lookup = [&](BrgemmSegment segment, Value depth, bool accumulate) {
+    b.create<BrgemmLookup>(
+        loc, rows->getArgument(0), columnClass, width, depth, cleanup,
+        TypeAttr::get(inputType), b.getI64IntegerAttr(views[0].getStrides()[0]),
+        b.getI64IntegerAttr(views[1].getStrides()[0]), b.getDenseI64ArrayAttr(slots),
+        b.getI32IntegerAttr(static_cast<int32_t>(segment)), b.getBoolAttr(accumulate));
+  };
+  if (split) {
+    int64_t depth = split.getInt();
+    int64_t tail = extents[2] - ((extents[2] - 1) / depth) * depth;
+    lookup(BrgemmSegment::First, host.index(depth), false);
+    lookup(BrgemmSegment::Middle, host.index(depth), true);
+    lookup(BrgemmSegment::WholeOrTail, host.index(tail), true);
+  } else {
+    lookup(BrgemmSegment::WholeOrTail, k, false);
+  }
+}
+
+void bindBrgemmPlan(OpBuilder &b, Operation *task, ValueRange arguments,
+                    Value offsets, ValueRange cleanup) {
+  auto plan = *task->getRegion(0).front().getOps<BrgemmPlan>().begin();
+  auto &body = plan.getBody().front();
+  SmallVector<Value> values(arguments);
+  if (offsets)
+    values.push_back(offsets);
+  llvm::append_range(values, cleanup);
+  IRMapping mapping;
+  mapping.map(body.getArguments(), values);
+  for (auto &op : body.without_terminator())
+    b.clone(op, mapping);
+}
+
+void invokePanel(OpBuilder &b, Location loc, ValueRange views, Value rows,
+                 Value columns, ArrayRef<int64_t> strides, Value brgemm,
+                 Value scratch, Value externalAccumulator) {
+  SmallVector<Value> args(views);
+  args.append({rows, columns});
+  if (brgemm)
+    args.append({brgemm, scratch});
+  if (externalAccumulator)
+    args.push_back(externalAccumulator);
+  b.create<PanelInvoke>(loc, args, b.getI64IntegerAttr(views.size()),
+                         b.getDenseI64ArrayAttr(strides), b.getBoolAttr(bool(brgemm)),
+                         b.getBoolAttr(bool(externalAccumulator)));
+}
+
 Value PanelAddressBindings::bind(OpBuilder &b, PanelView view, unsigned slot,
                                  Value reductionOffset) const {
   Location loc = view.getLoc();

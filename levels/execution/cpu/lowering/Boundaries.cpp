@@ -239,6 +239,8 @@ struct ScheduleVectorLoops
       }
       intentdsl::cpu::materializeHostThreadPartition(fn, testColumnCount);
       intentdsl::cpu::materializeRoutedScatter(fn);
+      if (!blockedViews)
+        intentdsl::cpu::materializeBrgemmPlan(fn);
     }
   }
   bool zeroTailSpan;

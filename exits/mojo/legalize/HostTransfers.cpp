@@ -1,5 +1,6 @@
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/execution/cpu/ir/HostPackingPatterns.h"
+#include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "Dialect.h.inc"
@@ -11,6 +12,61 @@ using namespace mlir;
 using namespace intentdsl::rowmojo;
 
 namespace {
+struct LowerPanelInvoke : OpConversionPattern<intentdsl::cpu::PanelInvoke> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelInvoke op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<MojoHostCallPanel>(
+        op, args.getArguments(), op.getArityAttr(), op.getUsesBrgemmAttr(),
+        op.getHasExternalAccumulatorAttr());
+    return success();
+  }
+};
+
+struct LowerBrgemmPlanDecl : OpConversionPattern<intentdsl::cpu::BrgemmPlanDecl> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::BrgemmPlanDecl op, OpAdaptor,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<MojoHostBrgemmPlanDecl>(op, op.getSplitReductionAttr());
+    return success();
+  }
+};
+
+struct LowerBrgemmLookup : OpConversionPattern<intentdsl::cpu::BrgemmLookup> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::BrgemmLookup op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    using intentdsl::cpu::BrgemmSegment;
+    auto segment = static_cast<BrgemmSegment>(op.getSegment());
+    StringRef name = segment == BrgemmSegment::First ? "brg_kc0" :
+                     segment == BrgemmSegment::Middle ? "brg_kc1" : "brg_plan";
+    Type type = op.getInputType();
+    int64_t encoded = type.isF32() ? 0 : type.isBF16() ? 1 : type.isF16() ? 2
+                                        : type.isInteger(8) ? 3 : 4;
+    rw.replaceOpWithNewOp<MojoHostBrgemmLookup>(
+        op, args.getRows(), args.getColumnClass(), args.getColumns(),
+        args.getDepth(), args.getCleanup(), rw.getI64IntegerAttr(encoded),
+        rw.getI64IntegerAttr(encoded), rw.getI64IntegerAttr(encoded == 3 ? 5 : 0),
+        op.getLhsStrideAttr(), op.getRhsStrideAttr(), op.getCleanupSlotsAttr(),
+        rw.getStringAttr(name), rw.getI64IntegerAttr(op.getAccumulate()));
+    return success();
+  }
+};
+
+struct LowerBrgemmSelect : OpConversionPattern<intentdsl::cpu::BrgemmSelect> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::BrgemmSelect op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    bool split = bool(args.getReductionOffset());
+    rw.replaceOpWithNewOp<MojoHostBrgemmCtxSwitch>(
+        op, op.getType(), args.getRows(), args.getColumns(), args.getReductionOffset(),
+        rw.getStringAttr(split ? "brg_kc0" : "brg_plan"),
+        split ? rw.getStringAttr("brg_kc1") : StringAttr{},
+        op.getEnterOnce() ? op.getEnterOnceAttr() : BoolAttr{});
+    return success();
+  }
+};
+
 struct LowerDot4Quad : OpConversionPattern<intentdsl::cpu::PackDot4Quad> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(intentdsl::cpu::PackDot4Quad op, OpAdaptor args,
@@ -201,6 +257,25 @@ struct LowerHostAllocation : OpConversionPattern<MojoHostAlloc> {
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                   compilerinfra::DialectGate &gate) {
+  using namespace intentdsl::cpu;
+  gate.illegalOps.insert(PanelInvoke::getOperationName().str());
+  gate.illegalOps.insert(BrgemmPlanDecl::getOperationName().str());
+  gate.illegalOps.insert(BrgemmLookup::getOperationName().str());
+  gate.illegalOps.insert(BrgemmMarkRows::getOperationName().str());
+  gate.illegalOps.insert(BrgemmSelect::getOperationName().str());
+  compilerinfra::PatternContribution calls;
+  calls.name = "panel-calls";
+  calls.at = "mojo@realized";
+  calls.kind = compilerinfra::PatternKind::Conversion;
+  calls.populate = [](RewritePatternSet &patterns, TypeConverter *types,
+                      const compilerinfra::TargetProfile &) {
+    patterns.add<LowerPanelInvoke, LowerBrgemmPlanDecl, LowerBrgemmLookup,
+                 LowerBrgemmSelect,
+                 intentdsl::cpu::detail::LowerPackingPrimitive<BrgemmMarkRows,
+                                                               MojoHostBrgemmMarkRows>>(
+        *types, patterns.getContext());
+  };
+  unit.patterns.push_back({std::move(calls), COMPILERINFRA_SOURCE});
   gate.illegalOps.insert(intentdsl::cpu::Mx8DecodeElement::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PackDot4Quad::getOperationName().str());
   intentdsl::cpu::registerHostWorksharing<MatrixPackingTarget>(unit, gate,

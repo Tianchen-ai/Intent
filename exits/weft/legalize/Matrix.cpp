@@ -910,12 +910,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     SmallVector<Value> args(slotPtrs.begin(), slotPtrs.end());
     if (lhs)
       args[0] = lhs;
-    args.push_back(rows);
-    args.push_back(vCols);
-    b.create<intentdsl::wefthost::HostCallTaskOp>(
-        loc, TypeRange{}, args,
-        ArrayRef<NamedAttribute>{
-            b.getNamedAttr("strides", b.getDenseI64ArrayAttr(flatStrides))});
+    intentdsl::cpu::invokePanel(b, loc, args, rows, vCols, flatStrides);
   };
   if (padRoutedRows) {
     Block *dispatch = b.getInsertionBlock();
