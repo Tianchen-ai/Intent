@@ -381,6 +381,9 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
       return;
 
     if (intentdsl::cpu::matrixTask(f)) {
+      auto *machine = profile.services.get<intentdsl::cpu::MatrixMachine>();
+      intentdsl::cpu::materializePanelPreparations(
+          f, machine && machine->useStreamTailSpan);
       if (failed(lowerWeftMatrix(f, record))) {
         signalPassFailure();
         return;

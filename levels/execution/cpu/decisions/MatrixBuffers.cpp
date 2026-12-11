@@ -148,6 +148,8 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
     }
     if (hasPanelLoop(prepKind))
       s.addRegion();
+    if (prepKind == "widen-lhs-f32" || prepKind == "widen-pack-rhs-f32")
+      s.addRegion();
     auto *prep = rw.create(s);
     bool lhs = prep->hasAttr("lhs_batch");
     auto batch =

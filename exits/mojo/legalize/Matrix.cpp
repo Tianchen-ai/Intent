@@ -1516,74 +1516,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     host.enter(cbBb);
     Value cbIv = cbBb->getArgument(0);
     Value ceV = host.min(host.add(cbIv, host.index(tlsCg)), c1t);
-    {
-      unsigned rhsSlot = slotOf(tlsRhsPrep->getOperand(0));
-      auto stB = argStrides(rhsSlot);
-      std::string dtB = argDtype(rhsSlot);
-      int64_t bk = tlsRhsPrep->getAttrOfType<IntegerAttr>("rhs_k").getInt();
-      int64_t bb = tlsRhsPrep->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      int64_t bn =
-          tlsRhsPrep->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
-      Block *pbBb = host.loop(cbIv, ceV, c1);
-      host.enter(pbBb);
-      Value ciIv = pbBb->getArgument(0);
-      Value cV = host.mul(ciIv, nr_v);
-      Value validV = host.min(host.sub(N_v, cV), nr_v);
-      if (stB[bn] == 1) {
-        Block *kBb = host.loop(z0, K_v, c1);
-        host.enter(kBb);
-        Value kIv = kBb->getArgument(0);
-        Value srcPtr =
-            host.address(u16Ty, true, hostArgs[rhsSlot],
-                         host.add(host.mul(kIv, host.index(stB[bk])), cV));
-        Value outPtr = host.address(
-            f32Ty, false, bGrpBuf,
-            host.mul(host.add(host.mul(host.sub(ciIv, cbIv), K_v), kIv), nr_v));
-        host.span(dtB == "bf16" ? "widen_bf16" : "widen_f16",
-                  {outPtr, srcPtr, validV}, 4);
-        Block *zIf =
-            host.guard(host.cmp(arith::CmpIPredicate::slt, validV, nr_v));
-        host.enter(zIf);
-        host.span("zero",
-                  {host.address(f32Ty, false, outPtr, validV),
-                   host.sub(nr_v, validV)},
-                  4);
-      } else if (stB[bk] == 1) {
-        Value srcPtr = host.address(u16Ty, true, hostArgs[rhsSlot],
-                                    host.mul(cV, host.index(stB[bn])));
-        Value outPtr =
-            host.address(f32Ty, false, bGrpBuf,
-                         host.mul(host.sub(ciIv, cbIv), host.index(K * nr)));
-        host.span(dtB == "bf16" ? "widen_transpose_bf16"
-                                : "widen_transpose_f16",
-                  {outPtr, srcPtr, K_v, validV, nr_v, host.index(stB[bn])}, 4);
-      } else {
-        Block *kBb = host.loop(z0, K_v, c1);
-        host.enter(kBb);
-        Value kIv = kBb->getArgument(0);
-        Value srcPtr =
-            host.address(u16Ty, true, hostArgs[rhsSlot],
-                         host.add(host.mul(kIv, host.index(stB[bk])),
-                                  host.mul(cV, host.index(stB[bn]))));
-        Value outPtr = host.address(
-            f32Ty, false, bGrpBuf,
-            host.mul(host.add(host.mul(host.sub(ciIv, cbIv), K_v), kIv), nr_v));
-        Block *jBb = host.loop(z0, validV, c1);
-        host.enter(jBb);
-        Value jIv = jBb->getArgument(0);
-        host.element(dtB == "bf16" ? "expand_bf" : "expand_f16", outPtr, jIv,
-                     f32Ty, srcPtr, host.mul(jIv, host.index(stB[bn])), u16Ty,
-                     4);
-        host.enter(kBb);
-        Block *zIf =
-            host.guard(host.cmp(arith::CmpIPredicate::slt, validV, nr_v));
-        host.enter(zIf);
-        host.span("zero",
-                  {host.address(f32Ty, false, outPtr, validV),
-                   host.sub(nr_v, validV)},
-                  4);
-      }
-    }
+    if (failed(intentdsl::cpu::inlinePanelLoop(
+            b, *tlsRhsPrep, hostArgs[slotOf(tlsRhsPrep->getOperand(0))],
+            bGrpBuf, {cbIv, z0, c1, ceV, N_v, K_v, nr_v, nc_v}, 1)))
+      return failure();
     host.enter(cbBb);
     Block *riBb = host.loop(z0, mb_v, c1);
     host.enter(riBb);
@@ -1591,25 +1527,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     emitGuardNotThrOk();
     Value rV = host.mul(riIv, mr_v);
     Value RV = host.min(host.sub(M_v, rV), mr_v);
-    {
-      unsigned lhsSlot = slotOf(tlsLhsPrep->getOperand(0));
-      auto stA = argStrides(lhsSlot);
-      std::string dtA = argDtype(lhsSlot);
-      int64_t ak = tlsLhsPrep->getAttrOfType<IntegerAttr>("lhs_k").getInt();
-      int64_t ab = tlsLhsPrep->getAttrOfType<IntegerAttr>("lhs_batch").getInt();
-      int64_t am =
-          tlsLhsPrep->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
-      Block *rwBb = host.loop(z0, RV, c1);
-      host.enter(rwBb);
-      Value rwIv = rwBb->getArgument(0);
-      Value aIn =
-          host.address(u16Ty, true, hostArgs[lhsSlot],
-                       host.mul(host.add(rV, rwIv), host.index(stA[am])));
-      Value aOut = host.address(f32Ty, false, aTileBuf,
-                                host.mul(rwIv, host.index(ldaPad)));
-      host.span(dtA == "bf16" ? "widen_bf16" : "widen_f16", {aOut, aIn, K_v},
-                4);
-    }
+    if (failed(intentdsl::cpu::inlinePanelLoop(
+            b, *tlsLhsPrep, hostArgs[slotOf(tlsLhsPrep->getOperand(0))],
+            aTileBuf, {rV, z0, c1, RV, N_v, K_v, nr_v, nc_v}, 1)))
+      return failure();
     host.enter(riBb);
     Block *ciBb = host.loop(cbIv, ceV, c1);
     host.enter(ciBb);

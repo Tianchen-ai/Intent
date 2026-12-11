@@ -51,6 +51,7 @@ struct MatrixMachine {
   std::vector<MatrixImplementation> choices, records;
   std::string integerPacking, estimate;
   int64_t brgemmKBlock = 0;
+  bool useStreamTailSpan = false;
   bool nativePanelProduct = false;
   unsigned f32OuterRegisters = 0;
   std::vector<MatrixImplementation> contracts;
@@ -96,6 +97,7 @@ struct MatrixMachine {
 };
 void schedulePanelMaps(mlir::func::FuncOp fn);
 void materializeRegisterTile(mlir::func::FuncOp fn);
+void materializePanelPreparations(mlir::func::FuncOp fn, bool zeroTailSpan);
 llvm::SmallVector<mlir::Value> panelMapCut(mlir::Operation &prep);
 mlir::Operation *findMatrixTask(mlir::func::FuncOp);
 bool matrixTask(mlir::func::FuncOp);

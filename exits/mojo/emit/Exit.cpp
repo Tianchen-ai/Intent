@@ -24,7 +24,7 @@ TerminalPrinter mojoTerminalPrinter();
 void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &, int64_t);
 void publishABI(OpPassManager &);
 LogicalResult verifyLoops(ModuleOp, const TargetProfile &, bool callable);
-void realizeMatrix(OpPassManager &);
+void realizeMatrix(OpPassManager &, const TargetProfile &);
 namespace {
 std::string probeHostMojoCalibration() {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -217,7 +217,7 @@ void bind(Unit &u) {
               publishABI(pm);
             if (phase == "realized" && caps) {
               intentdsl::cpu::addOwnerGroupProjection(pm, p);
-              realizeMatrix(pm);
+              realizeMatrix(pm, p);
             }
             return llvm::Error::success();
           },

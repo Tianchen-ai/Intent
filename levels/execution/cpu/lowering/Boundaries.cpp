@@ -215,14 +215,17 @@ struct ExpandWeightExp : PassWrapper<ExpandWeightExp, OperationPass<ModuleOp>> {
 struct ScheduleVectorLoops
     : PassWrapper<ScheduleVectorLoops, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ScheduleVectorLoops)
+  explicit ScheduleVectorLoops(bool zeroTailSpan) : zeroTailSpan(zeroTailSpan) {}
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       if (intentdsl::cpu::ownerTask(fn))
         intentdsl::cpu::lowerColumnPartition(fn);
       intentdsl::cpu::schedulePanelMaps(fn);
       intentdsl::cpu::materializeRegisterTile(fn);
+      intentdsl::cpu::materializePanelPreparations(fn, zeroTailSpan);
     }
   }
+  bool zeroTailSpan;
 };
 struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Construct)
@@ -662,7 +665,9 @@ void bind(Unit &u) {
                 return llvm::createStringError("CPU target lacks scalar legalization");
               intentdsl::cpu::addRegisterStripFolds(pm, p);
               machine->legalizeScalars(pm);
-              pm.addPass(std::make_unique<ScheduleVectorLoops>());
+              auto *matrix = p.services.get<intentdsl::cpu::MatrixMachine>();
+              pm.addPass(std::make_unique<ScheduleVectorLoops>(
+                  matrix && matrix->useStreamTailSpan));
             }
             return llvm::Error::success();
           },

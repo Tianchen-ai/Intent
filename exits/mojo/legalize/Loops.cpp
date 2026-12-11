@@ -18,6 +18,7 @@ void dialect(DialectRegistry &r) {
 namespace {
 struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Realize)
+  explicit Realize(bool zeroTailSpan) : zeroTailSpan(zeroTailSpan) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<intentdsl::rowmojo::RowMojoDialect, arith::ArithDialect,
                     math::MathDialect, scf::SCFDialect>();
@@ -30,6 +31,7 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
       return;
     if (intentdsl::cpu::findMatrixTask(first.getParentOfType<func::FuncOp>())) {
       auto fn = first.getParentOfType<func::FuncOp>();
+      intentdsl::cpu::materializePanelPreparations(fn, zeroTailSpan);
       if (failed(lowerMojoMatrix(fn))) {
         signalPassFailure();
       } else {
@@ -42,9 +44,11 @@ struct Realize : PassWrapper<Realize, OperationPass<ModuleOp>> {
     first.emitError("expected an owner or matrix task for Mojo");
     signalPassFailure();
   }
+  bool zeroTailSpan;
 };
 } // namespace
-void realizeMatrix(OpPassManager &pm) {
-  pm.addPass(std::make_unique<Realize>());
+void realizeMatrix(OpPassManager &pm, const compilerinfra::TargetProfile &p) {
+  auto *machine = p.services.get<intentdsl::cpu::MatrixMachine>();
+  pm.addPass(std::make_unique<Realize>(machine && machine->useStreamTailSpan));
 }
 } // namespace CI_UNIT_NAMESPACE

@@ -572,6 +572,7 @@ void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v) {
     }
   }
   m.brgemmKBlock = 512;
+  m.useStreamTailSpan = true;
   m.populateVendorBrgemmContracts("exits/mojo", "brgemm-tile", v);
 }
 } // namespace CI_UNIT_NAMESPACE

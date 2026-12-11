@@ -1254,57 +1254,10 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     host.enter(cbBb);
     Value cbIv = cbBb->getArgument(0);
     Value ceVal = host.min(host.add(cbIv, host.index(tlsCg)), c1_t);
-    {
-      unsigned rhsSlot = slotOf(tlsRhsPrep->getOperand(0));
-      auto stB = argStrides(rhsSlot);
-      std::string dtB = argDtype(rhsSlot);
-      int64_t bk = tlsRhsPrep->getAttrOfType<IntegerAttr>("rhs_k").getInt();
-      int64_t bb = tlsRhsPrep->getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      int64_t bn =
-          tlsRhsPrep->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
-      Block *pbBb = host.loop(cbIv, ceVal, c1);
-      host.enter(pbBb);
-      Value ciIv = pbBb->getArgument(0);
-      Value cVal = host.mul(ciIv, nr_v);
-      Value validVal = host.min(host.sub(N_v, cVal), nr_v);
-      if (tlsRhsPrep->hasAttr("cpu.transpose_panel")) {
-        Value srcPtr = host.address(u16Ty, true, hostArgs[rhsSlot],
-                                    host.mul(cVal, host.index(stB[bn])));
-        Value outPtr =
-            host.address(f32Ty, false, tlsBGrpBuf,
-                         host.mul(host.sub(ciIv, cbIv), host.index(K * nr)));
-        host.span(
-            dtB == "bf16" ? "widen_transpose_bf16" : "widen_transpose_f16",
-            {outPtr, srcPtr, K_v, validVal, nr_v, host.index(stB[bn])}, 4);
-      } else {
-        Block *kBb = host.loop(z0, K_v, c1);
-        host.enter(kBb);
-        Value kIv = kBb->getArgument(0);
-        Value srcPtr =
-            host.address(u16Ty, true, hostArgs[rhsSlot],
-                         host.add(host.mul(kIv, host.index(stB[bk])),
-                                  host.mul(cVal, host.index(stB[bn]))));
-        Value outPtr = host.address(
-            f32Ty, false, tlsBGrpBuf,
-            host.mul(host.add(host.mul(host.sub(ciIv, cbIv), K_v), kIv), nr_v));
-        if (stB[bn] == 1) {
-          host.span(dtB == "bf16" ? "widen_bf16" : "widen_f16",
-                    {outPtr, srcPtr, validVal}, 4);
-        } else {
-          Block *jBb = host.loop(z0, validVal, c1);
-          host.enter(jBb);
-          Value jIv = jBb->getArgument(0);
-          host.element(dtB == "bf16" ? "expand_bf" : "expand_f16", outPtr, jIv,
-                       f32Ty, srcPtr, host.mul(jIv, host.index(stB[bn])), u16Ty,
-                       4);
-          host.enter(kBb);
-        }
-        Block *zBb = host.loop(validVal, nr_v, c1);
-        host.enter(zBb);
-        Value jIv = zBb->getArgument(0);
-        host.storeElement(outPtr, jIv, f32Ty, host.zeroF32(), 4);
-      }
-    }
+    if (failed(intentdsl::cpu::inlinePanelLoop(
+            b, *tlsRhsPrep, hostArgs[slotOf(tlsRhsPrep->getOperand(0))],
+            tlsBGrpBuf, {cbIv, z0, c1, ceVal, N_v, K_v, nr_v, nc_v}, 1)))
+      return failure();
     host.enter(cbBb);
     Block *riBb = host.loop(z0, mb_v, c1);
     host.enter(riBb);
@@ -1312,25 +1265,10 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     emitGuardStatus();
     Value rW = host.mul(riIv, mr_v);
     Value RW = host.min(host.sub(M_v, rW), mr_v);
-    {
-      unsigned lhsSlot = slotOf(tlsLhsPrep->getOperand(0));
-      auto stA = argStrides(lhsSlot);
-      std::string dtA = argDtype(lhsSlot);
-      int64_t ak = tlsLhsPrep->getAttrOfType<IntegerAttr>("lhs_k").getInt();
-      int64_t ab = tlsLhsPrep->getAttrOfType<IntegerAttr>("lhs_batch").getInt();
-      int64_t am =
-          tlsLhsPrep->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
-      Block *rwBb = host.loop(z0, RW, c1);
-      host.enter(rwBb);
-      Value rwIv = rwBb->getArgument(0);
-      Value aIn =
-          host.address(u16Ty, true, hostArgs[lhsSlot],
-                       host.mul(host.add(rW, rwIv), host.index(stA[am])));
-      Value aOut = host.address(f32Ty, false, tlsATileBuf,
-                                host.mul(rwIv, host.index(ldaPad)));
-      host.span(dtA == "bf16" ? "widen_bf16" : "widen_f16", {aOut, aIn, K_v},
-                4);
-    }
+    if (failed(intentdsl::cpu::inlinePanelLoop(
+            b, *tlsLhsPrep, hostArgs[slotOf(tlsLhsPrep->getOperand(0))],
+            tlsATileBuf, {rW, z0, c1, RW, N_v, K_v, nr_v, nc_v}, 1)))
+      return failure();
     host.enter(riBb);
     Block *ciBb = host.loop(cbIv, ceVal, c1);
     host.enter(ciBb);

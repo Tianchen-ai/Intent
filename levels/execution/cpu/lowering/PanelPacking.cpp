@@ -1,4 +1,5 @@
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
+#include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -16,8 +17,9 @@ bool hasPanelLoop(StringRef kind) {
          kind == "gather-routed-lhs" || kind == "gather-widen-routed-lhs-f32";
 }
 
-void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
-                    int64_t ncStatic) {
+static void buildPanelRegion(Operation *pop, int64_t M, int64_t N, int64_t K,
+                             int64_t nr, int64_t ncStatic, bool stream,
+                             bool zeroTailSpan) {
   OpBuilder b(pop);
   Location loc = pop->getLoc();
   StringRef kind = pop->getAttrOfType<StringAttr>("kind").getValue();
@@ -26,17 +28,21 @@ void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
   bool decodeLeft = kind == "decode-quant-block-lhs";
   bool decodeRight = kind == "decode-quant-block-rhs";
   bool indexed = gather || decodeLeft || decodeRight;
-  auto banks = pop->getAttrOfType<IntegerAttr>("cpu.banks");
-  int64_t iterations = indexed ? (decodeRight ? ncStatic : M)
-                               : banks.getInt() * (lhs ? M : ncStatic);
-  pop->setAttr("cpu.pack_iterations", b.getI64IntegerAttr(iterations));
-  if (gather)
-    pop->setAttr("cpu.pack_separate_team", b.getUnitAttr());
-  if (decodeLeft   ? __int128(M) * K > 16384
-      : decodeRight ? ncStatic > 1
-                    : iterations > 1 &&
-                          __int128(iterations) * K * (lhs ? 1 : nr) >= 16384)
-    pop->setAttr("cpu.parallel_pack", b.getUnitAttr());
+  if (!stream) {
+    auto banks = pop->getAttrOfType<IntegerAttr>("cpu.banks");
+    int64_t iterations = indexed ? (decodeRight ? ncStatic : M)
+                                 : banks.getInt() * (lhs ? M : ncStatic);
+    pop->setAttr("cpu.pack_iterations", b.getI64IntegerAttr(iterations));
+    if (gather)
+      pop->setAttr("cpu.pack_separate_team", b.getUnitAttr());
+    bool parallel = decodeLeft ? __int128(M) * K > 16384
+                    : decodeRight ? ncStatic > 1
+                                  : iterations > 1 &&
+                                        __int128(iterations) * K *
+                                                (lhs ? 1 : nr) >= 16384;
+    if (parallel)
+      pop->setAttr("cpu.parallel_pack", b.getUnitAttr());
+  }
   auto source = cast<BlockArgument>(pop->getOperand(0));
   Value dstBuf = pop->getOperands().back();
   auto fn = pop->getParentOfType<func::FuncOp>();
@@ -48,7 +54,7 @@ void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
   auto st = strides(0);
   Type elem = cast<MemRefType>(source.getType()).getElementType();
   int64_t bytes = elem.getIntOrFloatBitWidth() / 8;
-  Block &body = pop->getRegion(0).emplaceBlock();
+  Block &body = pop->getRegion(stream ? 1 : 0).emplaceBlock();
   // The host worksharing loop supplies its ordinal and invariant bounds.
   for (unsigned i = 0; i < (kind == "pack-vnni" ? 11u : 8u); ++i)
     body.addArgument(b.getIndexType(), loc);
@@ -204,6 +210,70 @@ void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
   int64_t batchAxis =
       pop->getAttrOfType<IntegerAttr>(lhs ? "lhs_batch" : "rhs_batch").getInt();
   int64_t freeAxis = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
+  if (stream) {
+    StringRef widen = elem.isBF16() ? "widen_bf16" : "widen_f16";
+    if (lhs) {
+      // ordinal is the first row, M_v is the active row count.
+      int64_t rowStride = pop->getAttrOfType<IntegerAttr>("row_stride").getInt();
+      auto *loop = makeFor(z0, M_v, c1);
+      enterBlock(loop);
+      Value row = loop->getArgument(0);
+      Value sourceStride = hConst(st[freeAxis]);
+      Value sourceRow = hAdd(ordinal, row);
+      Value src = emitPtr(u16Ty, true, source, hMul(sourceRow, sourceStride));
+      Value dst = emitPtr(f32Ty, false, dstBuf, hMul(row, hConst(rowStride)));
+      emitSpan(widen, {dst, src, K_v}, 4);
+      return;
+    }
+    // ordinal and M_v bound a contiguous group of column tiles.
+    auto *panels = makeFor(ordinal, M_v, c1);
+    enterBlock(panels);
+    Value tile = panels->getArgument(0);
+    Value column = hMul(tile, nr_v);
+    Value valid = hMin(hSub(N_v, column), nr_v);
+    if (pop->hasAttr("cpu.transpose_panel")) {
+      Value src = emitPtr(u16Ty, true, source, hMul(column, hConst(st[freeAxis])));
+      Value panelSize = hConst(K * nr);
+      Value local = hSub(tile, ordinal);
+      Value dst = emitPtr(f32Ty, false, dstBuf, hMul(local, panelSize));
+      emitSpan(elem.isBF16() ? "widen_transpose_bf16" : "widen_transpose_f16",
+               {dst, src, K_v, valid, nr_v, hConst(st[freeAxis])}, 4);
+      return;
+    }
+    auto *depth = makeFor(z0, K_v, c1);
+    enterBlock(depth);
+    Value k = depth->getArgument(0);
+    Value columnOffset = zeroTailSpan && st[freeAxis] == 1
+                             ? column
+                             : hMul(column, hConst(st[freeAxis]));
+    Value sourceOffset = hAdd(hMul(k, hConst(st[kAxis])), columnOffset);
+    Value src = emitPtr(u16Ty, true, source, sourceOffset);
+    Value panelRow = hAdd(hMul(hSub(tile, ordinal), K_v), k);
+    Value dst = emitPtr(f32Ty, false, dstBuf, hMul(panelRow, nr_v));
+    if (st[freeAxis] == 1) {
+      emitSpan(widen, {dst, src, valid}, 4);
+    } else {
+      auto *lanes = makeFor(z0, valid, c1);
+      enterBlock(lanes);
+      Value lane = lanes->getArgument(0);
+      emitElemAssign(elem.isBF16() ? "expand_bf" : "expand_f16", dst, lane,
+                     f32Ty, src, hMul(lane, hConst(st[freeAxis])), u16Ty, 4);
+      enterBlock(depth);
+    }
+    if (zeroTailSpan) {
+      enterBlock(makeIf(hCmp(arith::CmpIPredicate::slt, valid, nr_v)));
+      Value tail = emitPtr(f32Ty, false, dst, valid);
+      emitSpan("zero", {tail, hSub(nr_v, valid)}, 4);
+    } else {
+      auto *tail = makeFor(valid, nr_v, c1);
+      enterBlock(tail);
+      Value zero = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0));
+      b.create<PanelElement>(
+          loc, ValueRange{dst, tail->getArgument(0), zero}, b.getStringAttr("assign"),
+          b.getI64IntegerAttr(4), TypeAttr::get(f32Ty), TypeAttr{});
+    }
+    return;
+  }
   if (kind == "widen-lhs-f32") {
     int64_t ak = kAxis, am = freeAxis, ab = batchAxis;
     Value rowIv = ordinal;
@@ -430,15 +500,56 @@ void buildPanelLoop(Operation *pop, int64_t M, int64_t N, int64_t K, int64_t nr,
   }
 }
 
+void buildPanelLoop(Operation *prep, int64_t m, int64_t n, int64_t k, int64_t nr,
+                    int64_t columnPanels) {
+  buildPanelRegion(prep, m, n, k, nr, columnPanels, false, false);
+}
+
+void materializePanelPreparations(func::FuncOp fn, bool zeroTailSpan) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return;
+  auto &domain = task->getRegion(0).front().front();
+  bool streamed = domain.hasAttr("cpu.stream_panel_group");
+  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+  int64_t n = extents[1], nr = tile[1], columnPanels = nr > 0 ? (n + nr - 1) / nr : 0;
+  for (auto prep : llvm::make_early_inc_range(fn.getOps<PreparePanels>())) {
+    if (!hasPanelLoop(prep.getKind()))
+      continue;
+    bool stream = streamed && (prep.getKind() == "widen-lhs-f32" ||
+                               prep.getKind() == "widen-pack-rhs-f32");
+    unsigned requiredRegions = stream ? 2 : 1;
+    if (prep.getNumRegions() < requiredRegions) {
+      // Checkpoints prior to explicit preparation can omit these regions.
+      OpBuilder b(prep);
+      auto prepared = b.create<PreparePanels>(
+          prep.getLoc(), prep->getResultTypes(), prep.getOperands(),
+          prep->getAttrs(), requiredRegions);
+      for (auto [from, to] : llvm::zip(prep.getMap(), prepared.getMap()))
+        to.takeBody(from);
+      prep.getCompletion().replaceAllUsesWith(prepared.getCompletion());
+      prep.erase();
+      prep = prepared;
+    }
+    if (prep->getRegion(0).empty())
+      buildPanelLoop(prep, extents[0], n, extents[2], nr, columnPanels);
+    if (stream && prep->getRegion(1).empty())
+      buildPanelRegion(prep, extents[0], n, extents[2], nr, columnPanels,
+                       true, zeroTailSpan);
+  }
+}
+
 LogicalResult inlinePanelLoop(OpBuilder &b, Operation &prep, ValueRange sources,
-                              Value dest, ValueRange indices) {
-  if (prep.getNumRegions() != 1 || !llvm::hasSingleElement(prep.getRegion(0)) ||
-      prep.getRegion(0).front().getNumArguments() != indices.size())
+                              Value dest, ValueRange indices, unsigned regionId) {
+  if (prep.getNumRegions() <= regionId ||
+      !llvm::hasSingleElement(prep.getRegion(regionId)) ||
+      prep.getRegion(regionId).front().getNumArguments() != indices.size())
     return prep.emitError("missing CPU packing loop or invalid bounds");
   IRMapping map;
   map.map(prep.getOperands().drop_back(), sources);
   map.map(prep.getOperands().back(), dest);
-  Region &region = prep.getRegion(0);
+  Region &region = prep.getRegion(regionId);
   llvm::SetVector<Value> captures;
   getUsedValuesDefinedAbove(region, region, captures);
   if (llvm::any_of(captures, [&](Value v) { return !map.contains(v); }))
