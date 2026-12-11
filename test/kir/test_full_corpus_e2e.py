@@ -965,7 +965,7 @@ def test_mojo_attention_replay(label):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
 
 
-@pytest.mark.parametrize("backend", ["weft"])
+@pytest.mark.parametrize("backend", ["weft", "triton", "cutile"])
 @pytest.mark.parametrize("label", ["sliding_window_attention", "alibi_attention"])
 def test_attention_masked_nonfinite_values(backend, label):
     device = "cpu" if backend == "weft" else "cuda"
@@ -981,10 +981,12 @@ def test_attention_masked_nonfinite_values(backend, label):
     v = torch.ones_like(k)
     v[..., 0, 0] = -torch.inf
     v[..., -1, 1] = torch.nan
+    v[..., -1, 2] = torch.inf
     extra = (0.125, window) if sliding else (torch.full((4,), 2., device=device), 0.125)
     actual = I.jit(OBJECTS[label], backend=backend)(q, k, v, *extra)
-    # A future NaN is multiplied by an explicitly zero weight. The first -Inf
-    # does the same once it leaves the window or its ALiBi weight rounds to zero.
+    # The final key lies in a skipped block for early query rows: 0 * Inf is NaN.
+    assert actual[..., :-1, 2].isnan().all()
+    assert actual[..., -1, 2].isposinf().all()
     assert actual[..., 1].isnan().all()
     assert actual[..., :window, 0].isneginf().all()
     assert actual[..., seq // 2:, 0].isnan().all()
