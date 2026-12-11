@@ -180,6 +180,31 @@ def Cpu_PanelScale : Inst<"panel_scale", [Pure, AllTypesMatch<["panel", "result"
   let arguments = (ins AnyType:$scalar, AnyType:$panel);
   let results = (outs AnyType:$result);
 }
+def Cpu_PanelContract : Inst<"panel_contract", [Pure]> {
+  let summary = "Contract two resident panels under the selected engine contract";
+  let arguments = (ins AnyType:$lhs, AnyType:$rhs,
+                       DenseI64ArrayAttr:$reduction_axes,
+                       TypeAttr:$accumulator_type, I32Attr:$engine,
+                       FlatSymbolRefAttr:$implementation,
+                       BoolAttr:$allow_subnormal_ftz);
+  let results = (outs AnyType:$accumulator);
+}
+def Cpu_PanelBrgemm : Inst<"panel_brgemm"> {
+  let arguments = (ins Index:$context, AnyType:$lhs, AnyType:$rhs,
+                       AnyType:$output, Index:$scratch,
+                       TypeAttr:$input_type, FlatSymbolRefAttr:$implementation,
+                       BoolAttr:$allow_subnormal_ftz);
+  let results = (outs I32:$status);
+}
+def Cpu_CheckPanelStatus : Inst<"check_panel_status"> {
+  let arguments = (ins I32:$status);
+}
+def Cpu_BoundPanel : Inst<"bound_panel", [SingleBlock, IsolatedFromAbove]> {
+  let regions = (region SizedRegion<1>:$body);
+}
+def Cpu_BoundPanelYield : Inst<"bound_panel_yield", [Pure, Terminator]> {
+  let arguments = (ins Variadic<AnyType>:$results);
+}
 def Cpu_ReleaseBuffer : Inst<"release_buffer"> {
   let arguments = (ins AnyTypeOf<[AnyMemRef, Index]>:$buffer, StrAttr:$placement,
                        OptionalAttr<I64Attr>:$workspace_slot);

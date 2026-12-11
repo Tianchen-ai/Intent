@@ -3,6 +3,7 @@
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
+#include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 #include "llvm/Support/JSON.h"
@@ -335,6 +336,112 @@ LogicalResult materializeMatrixPanelViews(func::FuncOp fn, bool blockedViews) {
         b.getI64IntegerAttr(param.addressScale));
   }
   return success();
+}
+
+LogicalResult materializeMatrixPanelEngines(func::FuncOp fn, bool valuePanels) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return success();
+  Block &taskBody = task->getRegion(0).front();
+  if (!taskBody.getOps<BoundPanel>().empty())
+    return success();
+  Operation &domain = taskBody.front();
+  auto implementation = domain.getAttrOfType<StringAttr>("cpu.implementation");
+  if (!implementation)
+    return success();
+  auto engine = matrixEngine(domain);
+  bool brgemm = engine == MatrixEngine::Brgemm;
+  Type brgemmType = brgemmElementType(domain);
+  if (brgemm && !brgemmType)
+    return domain.emitError("BRGeMM requires a bound element type");
+  if (valuePanels) {
+    auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+    if (!extents[2] || !domain.hasAttr("cpu.tile_product") ||
+        engine == MatrixEngine::RegisterFma)
+      return success();
+  } else if (!brgemm) {
+    return success();
+  }
+
+  Operation &dot = calculation(domain);
+  bool vendorFtz = brgemm && brgemmType.isBF16();
+  bool allowFtz = kir::permitsBf16Dot(&dot);
+  if (vendorFtz && !allowFtz) {
+    if (valuePanels)
+      return dot.emitError("BF16 BRGeMM requires input and output FTZ permission");
+    auto contract = fn->getAttrOfType<StringAttr>("kir.bf16_dot");
+    return dot.emitError("exits/mojo::onednn-brgemm-bf16 requires the native "
+                         "BF16 dot contract (exits/mojo::bf16-dot-denormal -> "
+                         "kir.bf16_dot=\"native\", got \"")
+           << (contract ? contract.getValue() : StringRef("unset"))
+           << "\") or subnormal flush permission; authorize with default BF16 "
+              "dot semantics, denormal_fp_math=\"preserve-sign\", or "
+              "allow_subnormal_ftz=True";
+  }
+
+  Location loc = fn.getLoc();
+  OpBuilder b(taskBody.getTerminator());
+  auto implementationRef = FlatSymbolRefAttr::get(implementation);
+  auto panel = b.create<BoundPanel>(loc);
+  Block &body = panel.getBody().emplaceBlock();
+  b.setInsertionPointToStart(&body);
+  if (!valuePanels) {
+    SmallVector<Value, 5> arguments;
+    for (unsigned i = 0; i < 5; ++i)
+      arguments.push_back(body.addArgument(b.getIndexType(), loc));
+    auto result = b.create<PanelBrgemm>(
+        loc, b.getI32Type(), arguments[0], arguments[1], arguments[2],
+        arguments[3], arguments[4], TypeAttr::get(brgemmType),
+        implementationRef, b.getBoolAttr(vendorFtz));
+    b.create<CheckPanelStatus>(loc, result.getStatus());
+    b.create<BoundPanelYield>(loc, ValueRange{});
+    return success();
+  }
+
+  SmallVector<PanelView> views;
+  llvm::append_range(views, taskBody.getOps<PanelView>());
+  auto carrier = [&](PanelView view, Type element) {
+    return RankedTensorType::get(view.getView().getType().getShape(), element,
+                                 view.getAxesAttr());
+  };
+  PanelView left = views.front(), right = views[1], output = views.back();
+  Value a = body.addArgument(carrier(left, left.getElementType()), loc);
+  Value c = body.addArgument(carrier(right, right.getElementType()), loc);
+  bool packedReduction = llvm::is_contained(left.getAxes(), 4);
+  Type element = left.getElementType().isInteger(8) ? Type(b.getI32Type())
+                                                     : Type(b.getF32Type());
+  if (!brgemm && !packedReduction && left.getElementType().isInteger(8)) {
+    a = b.create<PanelConvert>(loc, carrier(left, element), a, false);
+    c = b.create<PanelConvert>(loc, carrier(right, element), c, false);
+  }
+  auto reductionAxes = packedReduction ? b.getDenseI64ArrayAttr({3, 4})
+                                        : b.getDenseI64ArrayAttr({3});
+  auto result = b.create<PanelContract>(
+      loc, carrier(output, element), a, c, reductionAxes, TypeAttr::get(element),
+      b.getI32IntegerAttr(static_cast<int32_t>(engine)), implementationRef,
+      b.getBoolAttr((vendorFtz || engine == MatrixEngine::MatrixBFloat) && allowFtz));
+  b.create<BoundPanelYield>(loc, ValueRange{result});
+  return success();
+}
+
+SmallVector<Value> bindMatrixPanelEngine(
+    OpBuilder &b, Operation *task, ValueRange arguments,
+    llvm::function_ref<Type(Type)> convertType) {
+  auto panel = *task->getRegion(0).front().getOps<BoundPanel>().begin();
+  Block &body = panel.getBody().front();
+  IRMapping mapping;
+  for (auto [parameter, actual] : llvm::zip_equal(body.getArguments(), arguments))
+    mapping.map(parameter, actual);
+  for (Operation &op : body.without_terminator()) {
+    auto *bound = b.clone(op, mapping);
+    if (convertType)
+      for (Value result : bound->getResults())
+        result.setType(convertType(result.getType()));
+  }
+  SmallVector<Value> outputs;
+  for (Value result : body.getTerminator()->getOperands())
+    outputs.push_back(mapping.lookup(result));
+  return outputs;
 }
 
 void materializeHostThreadPartition(func::FuncOp fn, bool testColumnCount) {

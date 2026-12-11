@@ -28,6 +28,12 @@ enum class PanelStorage { Argument, Left, Right, Members, PrivateOutput };
 class PanelView;
 mlir::LogicalResult materializeMatrixPanelViews(mlir::func::FuncOp,
                                                bool blockedViews);
+mlir::LogicalResult materializeMatrixPanelEngines(mlir::func::FuncOp,
+                                                   bool valuePanels);
+llvm::SmallVector<mlir::Value> bindMatrixPanelEngine(mlir::OpBuilder &,
+                                                    mlir::Operation *task,
+                                                    mlir::ValueRange args,
+    llvm::function_ref<mlir::Type(mlir::Type)> convertType = nullptr);
 void materializeHostThreadPartition(mlir::func::FuncOp, bool testColumnCount);
 std::array<mlir::Value, 4>
 bindHostThreadPartition(mlir::OpBuilder &, mlir::Operation *task,

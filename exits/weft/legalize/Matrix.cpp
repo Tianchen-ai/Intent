@@ -167,6 +167,34 @@ struct LowerPanelConstant : OpConversionPattern<arith::ConstantOp> {
   }
 };
 
+struct LowerPanelContract : OpConversionPattern<intentdsl::cpu::PanelContract> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelContract op,
+                                OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    using intentdsl::cpu::MatrixEngine;
+    auto engine = static_cast<MatrixEngine>(op.getEngine());
+    StringRef implementation = op.getImplementation();
+    StringRef mode = "auto";
+    if (engine == MatrixEngine::Brgemm) {
+      mode = implementation.rsplit("::").second;
+      if (mode.empty())
+        mode = implementation;
+    } else if (cast<WeftType>(args.getLhs().getType()).getElementType().isBF16() &&
+               engine != MatrixEngine::MatrixBFloat) {
+      mode = "vector";
+    }
+    auto result = rw.create<intentdsl::wefthost::TaskContractOp>(
+        op.getLoc(), op.getType(), ValueRange{args.getLhs(), args.getRhs()},
+        rw.getStringAttr("outer_contract"), op.getReductionAxesAttr(),
+        op.getAccumulatorTypeAttr(), rw.getStringAttr(mode),
+        op.getAllowSubnormalFtzAttr());
+    result->setAttr("ci.implementation", rw.getStringAttr(implementation));
+    rw.replaceOp(op, result.getResult());
+    return success();
+  }
+};
+
 SmallVector<Value> bindRegisterTile(OpBuilder &b, intentdsl::cpu::RegisterTile tile,
                                     Value lhs, Value rhs) {
   auto &body = tile.getBody().front();
@@ -216,6 +244,16 @@ void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
 }
 
 void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
+  gate.illegalOps.insert(intentdsl::cpu::PanelContract::getOperationName().str());
+  PatternContribution matrixEngine;
+  matrixEngine.name = "matrix-engines";
+  matrixEngine.at = "weft@realized";
+  matrixEngine.kind = PatternKind::Conversion;
+  matrixEngine.populate = [](RewritePatternSet &patterns, TypeConverter *types,
+                              const TargetProfile &) {
+    patterns.add<LowerPanelContract>(*types, patterns.getContext());
+  };
+  unit.patterns.push_back({std::move(matrixEngine), COMPILERINFRA_SOURCE});
   gate.illegalOps.insert(intentdsl::cpu::PanelRead::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelSplat::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelScale::getOperationName().str());
@@ -296,9 +334,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   if (!implAttr)
     return domain.emitError("missing cpu.implementation at weft@realized");
   StringRef implId = implAttr.getValue();
-  StringRef shortImpl = implId.rsplit("::").second;
-  if (shortImpl.empty())
-    shortImpl = implId;
 
   auto packingAttr = domain.getAttrOfType<StringAttr>("cpu.packing");
   StringRef packing = packingAttr ? packingAttr.getValue() : StringRef();
@@ -307,11 +342,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   auto engine = intentdsl::cpu::matrixEngine(domain);
   bool usesBrgemm = engine == MatrixEngine::Brgemm;
   bool matrixBF16 = engine == MatrixEngine::MatrixBFloat;
-  Type brgemmType = intentdsl::cpu::brgemmElementType(domain);
-  if (usesBrgemm && !brgemmType)
-    return domain.emitError("BRGeMM requires a bound element type");
   bool padRoutedRows = routed && matrixBF16;
-  bool allowSubnormalFtz = intentdsl::kir::permitsBf16Dot(&dot);
 
   int64_t M = extents[0], N = extents[1], K = extents[2], G = extents[3];
   int64_t mr = tile[0], nr = tile[1];
@@ -341,11 +372,11 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
 
   auto shape = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.panel_extents");
   int64_t rowsDim = shape[0], cols = shape[1] < 0 ? -2 : shape[1];
-  bool isPack32 = packing == "vnni-pack32-panels";
 
   Type f32Ty = Float32Type::get(ctx);
 
-  if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, true)))
+  if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, true)) ||
+      failed(intentdsl::cpu::materializeMatrixPanelEngines(fn, true)))
     return failure();
   intentdsl::cpu::materializeHostThreadPartition(fn, true);
   SmallVector<SlotSpec, 8> slots;
@@ -400,7 +431,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   progState.addRegion();
   Operation *prog = b.create(progState);
 
-  NamedAttribute implNamedAttr = b.getNamedAttr("ci.implementation", implAttr);
 
   // ---------------- Region 0: Task ("task.weftir") ----------------
   Block &taskTop = prog->getRegion(0).emplaceBlock();
@@ -539,39 +569,20 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                                              std::nullopt);
       Value va = admit(0, aSel);
       Value vb = admit(1, bSel);
-      if (!usesBrgemm && !isPack32 && slots[0].t.elemTy.isInteger(8)) {
-        va = castTo(va, WeftTypeSpec{accElem, slots[0].t.dims, slots[0].t.axes}
-                            .valueType(ctx));
-        vb = castTo(vb, WeftTypeSpec{accElem, slots[1].t.dims, slots[1].t.axes}
-                            .valueType(ctx));
-      }
-      SmallVector<int64_t> overAxes = isPack32 ? SmallVector<int64_t>{3, 4}
-                                               : SmallVector<int64_t>{3};
       int64_t outRowDim = slots.back().t.dims[0];
       int64_t outColDim = slots.back().t.dims[1];
-      Type accValTy =
-          WeftTypeSpec{accElem, {outRowDim, outColDim}, {1, 2}}.valueType(ctx);
-      // Keep BF16 operands narrow through the snapshot. The SIMD contraction
-      // widens the lanes used by each FP32 multiply-accumulate.
-      StringRef reqEngine = usesBrgemm ? shortImpl :
-                            slots[0].t.elemTy.isBF16() && !matrixBF16 ? "vector" : "auto";
-      bool vendorFtz = usesBrgemm && brgemmType.isBF16();
-      if (vendorFtz && !allowSubnormalFtz)
-        return dot.emitError(
-            "BF16 BRGeMM requires input and output FTZ permission");
-      bool emitFtz = (vendorFtz || matrixBF16) && allowSubnormalFtz;
       Value accVal =
-          b.create<intentdsl::wefthost::TaskContractOp>(
-               loc, TypeRange{accValTy}, ValueRange{va, vb},
-               ArrayRef<NamedAttribute>{
-                   b.getNamedAttr("kind", b.getStringAttr("outer_contract")),
-                   b.getNamedAttr("over", b.getDenseI64ArrayAttr(overAxes)),
-                   b.getNamedAttr("acc_type", TypeAttr::get(accElem)),
-                   b.getNamedAttr("engine", b.getStringAttr(reqEngine)),
-                   b.getNamedAttr("allow_subnormal_ftz",
-                                  b.getBoolAttr(emitFtz)),
-                   implNamedAttr})
-              ->getResult(0);
+          intentdsl::cpu::bindMatrixPanelEngine(
+              b, task, {va, vb}, [&](Type type) -> Type {
+                auto tensor = cast<RankedTensorType>(type);
+                auto axes = cast<DenseI64ArrayAttr>(tensor.getEncoding()).asArrayRef();
+                SmallVector<int64_t> dims(tensor.getShape());
+                for (auto [dim, axis] : llvm::zip(dims, axes))
+                  if (ShapedType::isDynamic(dim))
+                    dim = axis == 2 ? -2 : -1;
+                return WeftTypeSpec{tensor.getElementType(), std::move(dims),
+                                    SmallVector<int64_t>(axes)}.valueType(ctx);
+              }).front();
       Value outVal = applyEpilogue(accVal, accElem, {outRowDim, outColDim},
                                    {1, 2}, std::nullopt);
       commit(outVal, {std::nullopt, std::nullopt});

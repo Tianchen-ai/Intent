@@ -231,6 +231,10 @@ struct ScheduleVectorLoops
         signalPassFailure();
         return;
       }
+      if (failed(intentdsl::cpu::materializeMatrixPanelEngines(fn, blockedViews))) {
+        signalPassFailure();
+        return;
+      }
       intentdsl::cpu::materializeHostThreadPartition(fn, testColumnCount);
     }
   }

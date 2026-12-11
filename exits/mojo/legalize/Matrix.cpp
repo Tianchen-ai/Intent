@@ -131,9 +131,46 @@ struct LowerPanelConvert : OpConversionPattern<intentdsl::cpu::PanelConvert> {
     return success();
   }
 };
+
+struct LowerPanelBrgemm : OpConversionPattern<intentdsl::cpu::PanelBrgemm> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelBrgemm op,
+                                OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    auto call = rw.create<MojoBrgemmCall>(
+        op.getLoc(), op.getType(), args.getContext(), args.getLhs(), args.getRhs(),
+        args.getOutput(), args.getScratch(), op.getAllowSubnormalFtzAttr());
+    call->setAttr("ci.implementation", rw.getStringAttr(op.getImplementation()));
+    rw.replaceOp(op, call.getResult());
+    return success();
+  }
+};
+
+struct LowerCheckPanelStatus
+    : OpConversionPattern<intentdsl::cpu::CheckPanelStatus> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::CheckPanelStatus op,
+                                OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<MojoCheckStatus>(op, args.getStatus());
+    return success();
+  }
+};
 } // namespace
 
 void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
+  gate.illegalOps.insert(intentdsl::cpu::PanelBrgemm::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::CheckPanelStatus::getOperationName().str());
+  PatternContribution matrixEngine;
+  matrixEngine.name = "matrix-engines";
+  matrixEngine.at = "mojo@realized";
+  matrixEngine.kind = PatternKind::Conversion;
+  matrixEngine.populate = [](RewritePatternSet &patterns, TypeConverter *types,
+                              const TargetProfile &) {
+    patterns.add<LowerPanelBrgemm, LowerCheckPanelStatus>(*types,
+                                                          patterns.getContext());
+  };
+  unit.patterns.push_back({std::move(matrixEngine), COMPILERINFRA_SOURCE});
   gate.illegalOps.insert(intentdsl::cpu::PanelAdd::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelConvert::getOperationName().str());
   PatternContribution pattern;
@@ -195,19 +232,6 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   Type brgemmType = intentdsl::cpu::brgemmElementType(domain);
   if (usesBrgemm && !brgemmType)
     return domain.emitError("BRGeMM requires a bound element type");
-  bool allowSubnormalFtz = intentdsl::kir::permitsBf16Dot(&dot);
-  bool emitFtz = usesBrgemm && brgemmType.isBF16();
-  if (emitFtz && !allowSubnormalFtz) {
-    auto contract = fn->getAttrOfType<StringAttr>("kir.bf16_dot");
-    return dot.emitError("exits/mojo::onednn-brgemm-bf16 requires the native "
-                         "BF16 dot contract (exits/mojo::bf16-dot-denormal -> "
-                         "kir.bf16_dot=\"native\", got \"")
-           << (contract ? contract.getValue() : StringRef("unset"))
-           << "\") or subnormal flush permission; authorize with default BF16 "
-              "dot semantics, denormal_fp_math=\"preserve-sign\", or "
-              "allow_subnormal_ftz=True";
-  }
-
   int64_t M = extents[0], N = extents[1], K = extents[2], G = extents[3];
   int64_t mr = tile[0], nr = tile[1], depth = tile[2], lanes = tile[3];
   auto geometry = intentdsl::cpu::readPackedPanelGeometry(domain);
@@ -220,7 +244,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     return fn.getArgAttrOfType<DenseI64ArrayAttr>(s, "cpu.shape");
   };
 
-  if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, false)))
+  if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, false)) ||
+      failed(intentdsl::cpu::materializeMatrixPanelEngines(fn, false)))
     return failure();
   intentdsl::cpu::materializeHostThreadPartition(fn, false);
   auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] =
@@ -319,15 +344,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                        b.getNamedAttr("count", b.getI64IntegerAttr(mr * nr)),
                        b.getNamedAttr("alignment", b.getI64IntegerAttr(64))})
                   ->getResult(0);
-    Value tileSt =
-        b.create<MojoBrgemmCall>(
-             loc, TypeRange{b.getI32Type()},
-             ValueRange{argBrgH, panelPtrs[0], panelPtrs[1], cBuf, argBrgS},
-             ArrayRef<NamedAttribute>{
-                 b.getNamedAttr("allow_subnormal_ftz", b.getBoolAttr(emitFtz)),
-                 implNamedAttr})
-            ->getResult(0);
-    b.create<MojoCheckStatus>(loc, tileSt);
+    intentdsl::cpu::bindMatrixPanelEngine(
+        b, task, {argBrgH, panelPtrs[0], panelPtrs[1], cBuf, argBrgS});
 
     // Fast full-tile epilogue when R == mr and C == nr
     {
