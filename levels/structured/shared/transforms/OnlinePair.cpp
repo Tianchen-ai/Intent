@@ -54,6 +54,9 @@ bool isFloatConstant(Value v, const OnlineLanes &lanes, llvm::function_ref<bool(
 }
 
 bool isZero(Value v, const OnlineLanes &lanes) {
+  if (lanes.allowRescaledResult)
+    if (auto trunc = unbroadcast(v, lanes).getDefiningOp<arith::TruncFOp>())
+      return isZero(trunc.getIn(), lanes);
   return isFloatConstant(v, lanes, [](const APFloat &f) { return f.isZero(); });
 }
 bool isNegInf(Value v, const OnlineLanes &lanes) {
@@ -517,6 +520,9 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       if (!proof.independent(init))
         return rw.notifyMatchFailure(mass, "mass seed uses its center");
 
+    if (lanes.allowRescaledResult && proof.exponent->scale)
+      return failure();
+
     Value peakScore = peakTerm;
     OwnerGuardRange range;
     Value checkScale;
@@ -799,6 +805,21 @@ struct FuseOnlinePair : OpRewritePattern<scf::ForOp> {
       llvm::append_range(result, mass.getResults());
       rw.create<scf::YieldOp>(loc, result);
       return success();
+    }
+    if (lanes.allowRescaledResult) {
+      auto checked = rw.create<scf::IfOp>(loc, mass.getResultTypes(),
+                                          lanes.allowRescaledResult(rw, peak), true);
+      rw.setInsertionPointToStart(checked.thenBlock());
+      rw.create<scf::YieldOp>(loc, outputs);
+      rw.setInsertionPointToStart(checked.elseBlock());
+      IRMapping literal;
+      literal.map(peakResult, loop.getResult(0));
+      for (Operation *view : proof.centerViews)
+        rw.clone(*view, literal);
+      auto replay = cast<scf::ForOp>(rw.clone(*mass, literal));
+      replay->removeAttr(marker);
+      rw.create<scf::YieldOp>(loc, replay.getResults());
+      outputs.assign(checked.getResults().begin(), checked.getResults().end());
     }
     rw.replaceOp(mass, outputs);
     rw.replaceOp(peak, loop.getResult(0));

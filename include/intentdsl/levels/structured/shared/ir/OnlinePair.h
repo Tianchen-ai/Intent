@@ -37,6 +37,8 @@ struct OnlineLanes {
   // over a strip. The callback annotates the recurrence after it is built.
   void (*scalarStrip)(mlir::scf::ForOp, mlir::Value alpha) = nullptr;
   const MaskedScalarRange *maskedScalarRange = nullptr;
+  // A rejected reduction replays its mass loop at the retained final center.
+  mlir::Value (*allowRescaledResult)(mlir::OpBuilder &, mlir::scf::ForOp) = nullptr;
 };
 
 // A scalar maximum and an unmasked sum of exp(score - maximum). Other

@@ -144,7 +144,8 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
   auto [l, points] = projection.createRange(loop, start, end,
                                            loop->hasAttr("block.counted_panels"));
   l->setAttr("block.contribution_width", b.getI64IntegerAttr(span));
-  for (StringRef attr : {"kir.reassociate", "block.online_normalization"})
+  for (StringRef attr : {"kir.reassociate", "block.online_normalization",
+                         "block.checked_online"})
     if (Attribute permission = loop->getAttr(attr))
       l->setAttr(attr, permission);
   projection.base = points.getLowerBound();

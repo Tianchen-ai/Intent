@@ -1,12 +1,17 @@
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
+#include "intentdsl/levels/execution/block/ir/FoldAnalysis.h"
+#include "intentdsl/levels/execution/block/ir/Owners.h"
+#include "ValueBounds.h"
 #include "intentdsl/levels/execution/block/ir/RegisterTiles.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/structured/shared/ir/OnlinePair.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
+#include <cmath>
 
 namespace intentdsl::block {
 using namespace mlir;
@@ -229,9 +234,162 @@ Value prefixPresence(OpBuilder &b, Location loc, PresenceProjection projection,
 constexpr OnlineLanes lanes{laneKind, isCenterView, broadcast, reduceAny,
                             projectPresence, prefixPresence};
 constexpr StringRef marker = "block.online_normalization";
+constexpr StringRef checked = "block.checked_online";
+
+Value allowRescaledResult(OpBuilder &b, scf::ForOp peak) {
+  auto loc = peak.getLoc();
+  auto proof = peak->getAttrOfType<DictionaryAttr>(checked);
+  auto ty = cast<IntegerType>(peak.getUpperBound().getType());
+  auto cap = cast<IntegerAttr>(proof.get("capacity")).getInt();
+  Value zero = b.create<arith::ConstantIntOp>(loc, 0, ty);
+  Value capacity = b.create<arith::ConstantIntOp>(loc, cap, ty);
+  Value valid = b.create<arith::AndIOp>(
+      loc, b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge,
+                                   peak.getLowerBound(), zero),
+      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
+                              peak.getUpperBound(), capacity));
+  auto fn = peak->getParentOfType<func::FuncOp>();
+  unsigned slot = fn.getNumArguments() - 1;
+  auto blocks = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.shape")[1];
+  auto ids = RankedTensorType::get({int64_t(llvm::PowerOf2Ceil(blocks))},
+                                   b.getI64Type());
+  auto lanes = fragment::axis(b, loc, ids);
+  auto n = b.create<arith::ConstantIntOp>(loc, blocks, 64);
+  auto mask = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lanes,
+                                     broadcast(b, loc, n, ids));
+  auto f32 = b.getF32Type();
+  auto address = fragment::address(
+      b, loc, ids, fn.getArgument(slot), {zero, lanes}, {-1, 0},
+      fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.strides"));
+  auto maxima = fragment::read(b, loc, ids.clone(f32), fn.getArgument(slot),
+                               address, mask);
+  auto high = fragment::reduce(b, loc, f32, maxima, "max", 0);
+  Value limit = b.create<arith::ConstantOp>(
+      loc, cast<FloatAttr>(proof.get("limit")));
+  return b.create<arith::AndIOp>(loc, valid, b.create<arith::CmpFOp>(
+      loc, arith::CmpFPredicate::OLE, high, limit));
+}
+
+// normalizedValueLimit bounds the published quotient. In particular it does
+// not authorize narrowing an unnormalized numerator or applying an arbitrary
+// scale to it before publication.
+bool publishesNormalizedValue(Value numerator, Value mass) {
+  if (!numerator.hasOneUse())
+    return false;
+  auto mul = dyn_cast<arith::MulFOp>(*numerator.getUsers().begin());
+  if (!mul || !mul->hasOneUse())
+    return false;
+  auto write = dyn_cast<kir::OwnerSlice>(*mul->getUsers().begin());
+  if (!write || write.getStoredMember() != mul)
+    return false;
+  auto splat = (mul.getLhs() == numerator ? mul.getRhs() : mul.getLhs())
+                   .getDefiningOp<kir::OwnerLaneSplat>();
+  if (!splat)
+    return false;
+  Value inverse = splat.getSplatValue();
+  if (auto branch = inverse.getDefiningOp<scf::IfOp>()) {
+    if (branch.getNumResults() != 1 || !branch.elseBlock())
+      return false;
+    auto a = branch.thenYield().getOperand(0), b = branch.elseYield().getOperand(0);
+    if (matchPattern(a, m_AnyZeroFloat()))
+      std::swap(a, b);
+    if (!matchPattern(b, m_AnyZeroFloat()))
+      return false;
+    inverse = a;
+  }
+  auto div = inverse.getDefiningOp<arith::DivFOp>();
+  return div && div.getRhs() == mass && matchPattern(div.getLhs(), m_OneFloat());
+}
 } // namespace
 
+void planCheckedOnlinePair(scf::ForOp peak, Operation &space) {
+  auto pair = shared::matchOnlineScalarMass(peak, "block.");
+  if (!pair || pair->mass.getNumResults() != 2 ||
+      !publishesNormalizedValue(pair->mass.getResult(1 - pair->result),
+                                pair->mass.getResult(pair->result)))
+    return;
+  auto fold = analyzeFold(pair->mass, /*paired=*/true);
+  if (!fold || fold->carries.size() != 2 ||
+      !fold->carries[1 - pair->result].combiner->hasAttr("block.masked_dot_update"))
+    return;
+  auto product = tileAccumulate(fold->carries[1 - pair->result].term, pair->mass);
+  if (!product)
+    return;
+  auto castWeight = product->weights.getDefiningOp<arith::TruncFOp>();
+  if (!castWeight || castWeight.getIn().getDefiningOp() != pair->exponent)
+    return;
+  auto read = product->values.getDefiningOp<kir::OwnerSlice>();
+  auto type = dyn_cast<FloatType>(product->weights.getType());
+  if (!read || !type || (!type.isF16() && !type.isBF16()))
+    return;
+  auto view = dyn_cast<MemRefType>(read.getOwnerView().getType());
+  auto arg = dyn_cast<BlockArgument>(read.getOwnerView());
+  auto fn = peak->getParentOfType<func::FuncOp>();
+  if (!arg || arg.getOwner() != &fn.front() || !view || !view.hasStaticShape() ||
+      view.getRank() < 2 || view.getShape().back() <= 0 ||
+      read.getMemberAxis() != view.getRank() - 1 ||
+      !readOnlyInRegion(arg, space.getRegion(0)))
+    return;
+  // Physical capacity supplies a useful bound even for indirect addressing.
+  // The separate extent guard covers repeated page indices and longer runs.
+  int64_t capacity = 1;
+  for (auto d : view.getShape().drop_back())
+    if (d <= 0 || __builtin_mul_overflow(d, capacity, &capacity))
+      return;
+  auto span = peak->getAttrOfType<IntegerAttr>("block.contribution_width");
+  if (!span || span.getInt() < 1 || capacity > INT64_MAX - span.getInt())
+    return;
+  auto limit = shared::normalizedValueLimit(
+      type, Float32Type::get(peak.getContext()),
+      shared::narrowestPublication(space, type), capacity + span.getInt());
+  if (limit <= 0)
+    return;
+  Builder b(peak.getContext());
+  auto attr = b.getDictionaryAttr({
+      b.getNamedAttr("slot", b.getI64IntegerAttr(arg.getArgNumber())),
+      b.getNamedAttr("capacity", b.getI64IntegerAttr(capacity)),
+      b.getNamedAttr("limit", b.getF32FloatAttr(
+                                  std::nextafter(float(limit), -INFINITY)))});
+  peak->setAttr(checked, attr);
+  pair->mass->setAttr(checked, attr);
+}
+
+void prepareIndirectValueBounds(func::FuncOp fn, Operation &space, StringRef unit) {
+  DictionaryAttr guard;
+  for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>())
+    if (auto attr = loop->getAttrOfType<DictionaryAttr>(checked)) {
+      if (guard && guard != attr)
+        return;
+      guard = attr;
+    }
+  if (!guard)
+    return;
+  auto slot = unsigned(cast<IntegerAttr>(guard.get("slot")).getInt());
+  auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.shape");
+  if (!shape)
+    return;
+  int64_t capacity = cast<IntegerAttr>(guard.get("capacity")).getInt();
+  // One CTA reduces up to 64 KiB of two-byte values. Unlike a scan of
+  // logical keys this covers shared and repeated pages exactly once.
+  auto rows = llvm::bit_floor(uint64_t(
+      std::max<int64_t>(1, 32768 / shape.asArrayRef().back())));
+  auto blocks = int64_t(llvm::divideCeil(capacity, rows));
+  if (blocks > 8192)
+    return;
+  auto limit = cast<FloatAttr>(guard.get("limit")).getValueAsDouble();
+  ValueBounds summary{slot, llvm::to_vector(shape.asArrayRef()), {}, 1, blocks,
+                      int64_t(rows), float(limit)};
+  materializeValueBounds(fn, unit, summary, true);
+  space.setAttr("block.checked_online_summary", UnitAttr::get(fn.getContext()));
+}
+
 LogicalResult fuseOnlineOwnerStrips(Operation &scope) {
+  if (scope.hasAttr("block.checked_online_summary")) {
+    auto checkedLanes = lanes;
+    checkedLanes.allowRescaledResult = allowRescaledResult;
+    if (failed(shared::fuseOnlineOwnerStrips(scope, checkedLanes, checked)))
+      return failure();
+  }
   return shared::fuseOnlineOwnerStrips(scope, lanes, marker);
 }
 

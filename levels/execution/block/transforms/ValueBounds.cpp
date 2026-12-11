@@ -122,23 +122,37 @@ std::optional<ValueBounds> valueBounds(func::FuncOp fn, Operation &space) {
 }
 
 static Value tileMagnitude(Tiles &t, const ValueBounds &v, Value group,
-                           Value block, int64_t rows) {
+                           Value block, int64_t rows, bool flattenRows = false) {
   auto loc = t.loc;
   auto view = t.fn.getArgument(v.slot);
   auto head = group;
   SmallVector<Value> coords(v.shape.size());
   SmallVector<int64_t> axes(coords.size(), -1);
-  for (int i = int(coords.size()) - 3; i >= 0; --i) {
-    coords[i] = t.b.create<arith::RemUIOp>(loc, head, t.integer(v.shape[i]));
-    head = t.b.create<arith::DivUIOp>(loc, head, t.integer(v.shape[i]));
-  }
   auto rank = coords.size();
   auto width = v.shape.back(), k = v.shape[rank - 2];
+  auto unflatten = [&](int lastAxis) {
+    for (int i = lastAxis; i >= 0; --i) {
+      auto dim = [&] { return t.like(t.integer(v.shape[i]), head.getType()); };
+      coords[i] = t.b.create<arith::RemUIOp>(loc, head, dim());
+      head = t.b.create<arith::DivUIOp>(loc, head, dim());
+      if (flattenRows) {
+        axes[i] = 0;
+        k *= v.shape[i];
+      }
+    }
+  };
+  if (!flattenRows)
+    unflatten(int(rank) - 3);
   auto keys =
       t.stepped(t.b.create<arith::MulIOp>(loc, block, t.integer(rows)), rows);
   auto features = t.lanes(llvm::PowerOf2Ceil(width));
   coords[rank - 2] = keys;
   axes[rank - 2] = 0;
+  if (flattenRows) {
+    head = keys;
+    k = 1;
+    unflatten(int(rank) - 2);
+  }
   coords.back() = features;
   axes.back() = 1;
   auto addr = t.address(view, coords, axes);
@@ -165,7 +179,7 @@ static Value tileMagnitude(Tiles &t, const ValueBounds &v, Value group,
 }
 
 void materializeValueBounds(func::FuncOp fn, StringRef unit,
-                            const ValueBounds &v) {
+                            const ValueBounds &v, bool flattenRows) {
   auto loc = fn.getLoc();
   OpBuilder b(fn);
   auto pre = b.create<func::FuncOp>(loc, "value_bounds", fn.getFunctionType());
@@ -207,7 +221,7 @@ void materializeValueBounds(func::FuncOp fn, StringRef unit,
   Value group = t.b.create<arith::DivUIOp>(loc, job, t.integer(v.blocks));
   Value block = t.b.create<arith::RemUIOp>(loc, job, t.integer(v.blocks));
   auto width = v.shape.back();
-  auto peak = tileMagnitude(t, v, group, block, v.keysPerBlock);
+  auto peak = tileMagnitude(t, v, group, block, v.keysPerBlock, flattenRows);
   auto out = pre.getArgument(ws);
   t.write(out, t.address(out, {group, block}, {-1, -1}), peak);
   t.op("end");

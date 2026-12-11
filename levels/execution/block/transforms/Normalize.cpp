@@ -95,6 +95,8 @@ void registerRowTransforms(compilerinfra::Unit &u) {
           auto hi = intentdsl::block::panelRange(loop.getUpperBound(), space, *facts);
           if (lo && hi && (__int128(hi->hi) - lo->lo) > span.getInt())
             loop->setAttr("block.online_normalization", UnitAttr::get(fn.getContext()));
+          else if (!lo || !hi)
+            intentdsl::block::planCheckedOnlinePair(loop, space);
         }
       }
     }

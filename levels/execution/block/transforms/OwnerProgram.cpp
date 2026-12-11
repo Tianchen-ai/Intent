@@ -109,8 +109,10 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
   if (!kir::orderedOwners(fn))
     return success();
   auto &space = fn.front().front();
-  if (!needsValueBounds(space))
+  if (!needsValueBounds(space)) {
+    prepareIndirectValueBounds(fn, space, unit);
     return expandOwnerVersion(fn, unit, access, profile, nullptr, false);
+  }
   auto plan = valueBounds(fn, space);
   if (!plan || plan->limit < 0 ||
       !readOnlyInRegion(fn.getArgument(plan->slot), space.getRegion(0)))

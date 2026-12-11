@@ -46,6 +46,7 @@ std::optional<int64_t>
 projectedRowStripWidth(mlir::Operation &space, int64_t ownerTile,
                        const compilerinfra::TargetProfile &);
 mlir::LogicalResult fuseOnlineOwnerStrips(mlir::Operation &);
+void planCheckedOnlinePair(mlir::scf::ForOp, mlir::Operation &space);
 using shared::OwnerGuardRange;
 using shared::clampOwnerRange;
 OwnerGuardRange guardedOwnerRange(mlir::scf::ForOp);
