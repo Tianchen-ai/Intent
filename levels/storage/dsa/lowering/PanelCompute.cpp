@@ -147,7 +147,8 @@ struct ReduceMembers : OpRewritePattern<OrderedLaneSum> {
               t.halfTy &&
           cast<MemRefType>(rhs->buffer.getType()).getElementType() ==
               t.halfTy) {
-        t.product(dst.buffer, lhs->buffer, rhs->buffer, lhs->pitch, t.S, false);
+        t.product(prod, dst.buffer, lhs->buffer, rhs->buffer, lhs->pitch, t.S,
+                  false);
         t.publish(op, dst, rw);
         return success();
       }

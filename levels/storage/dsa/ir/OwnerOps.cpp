@@ -316,15 +316,18 @@ void emitPanelMemberFold(OpBuilder &b, Location loc, Value output, Value rows,
   b.create<PanelValueOp>(loc, value);
 }
 
-void emitPanelContract(OpBuilder &b, Location loc, Value output, Value lhs,
+void emitPanelContract(OpBuilder &b, Operation &product, Value output, Value lhs,
                        Value rhs, Value filter, int64_t rows, int64_t columns,
                        int64_t depth, bool accumulate, bool guarded,
                        bool preserveSubnormals) {
-  b.create<PanelContractOp>(loc, output, lhs, rhs, filter, Value{},
-                            b.getI64IntegerAttr(rows), b.getI64IntegerAttr(columns),
-                            b.getI64IntegerAttr(depth), b.getBoolAttr(accumulate),
-                            guarded ? b.getUnitAttr() : UnitAttr{},
-                            preserveSubnormals ? b.getUnitAttr() : UnitAttr{});
+  auto dot = b.create<PanelContractOp>(
+      product.getLoc(), output, lhs, rhs, filter, Value{},
+      b.getI64IntegerAttr(rows), b.getI64IntegerAttr(columns),
+      b.getI64IntegerAttr(depth), b.getBoolAttr(accumulate),
+      guarded ? b.getUnitAttr() : UnitAttr{},
+      preserveSubnormals ? b.getUnitAttr() : UnitAttr{});
+  if (auto mode = product.getAttr("denormal-fp-math"))
+    dot->setAttr("denormal-fp-math", mode);
 }
 
 } // namespace intentdsl::dsa

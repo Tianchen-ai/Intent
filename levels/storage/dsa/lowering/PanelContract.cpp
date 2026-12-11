@@ -1,12 +1,14 @@
 #include "PanelTiling.h"
+#include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 
 namespace intentdsl::dsa::panel {
-void PanelTiling::product(Value outF32, Value lhsHalf, Value rhsFilterMajor,
-                          int64_t Kdim, int64_t Cdim, bool accumulate) {
+void PanelTiling::product(arith::MulFOp productOp, Value outF32, Value lhsHalf,
+                          Value rhsFilterMajor, int64_t Kdim, int64_t Cdim,
+                          bool accumulate) {
   auto runWram = [&](bool guardedWindow) {
     auto contract = [&](Value dst, Value rhs, bool carry) {
-      emitPanelContract(b, loc, dst, lhsHalf, rhs, filter, M, bankColumns, Kdim,
-                        carry, guardedWindow);
+      emitPanelContract(b, *productOp, dst, lhsHalf, rhs, filter, M,
+                        bankColumns, Kdim, carry, guardedWindow);
     };
     if (Cdim == bankColumns) {
       fence(FenceScope::Compute);
@@ -53,8 +55,7 @@ void PanelTiling::product(Value outF32, Value lhsHalf, Value rhsFilterMajor,
     }
   };
 
-  if (halfTy.isBF16() &&
-      !compilerinfra::allowsSubnormalFlush(fn, profile.numerical)) {
+  if (halfTy.isBF16() && !kir::permitsBf16Dot(productOp)) {
     fence(FenceScope::Compute);
     auto scratch = layout().getAs<IntegerAttr>("guard_elements");
     Value okL =
@@ -70,8 +71,8 @@ void PanelTiling::product(Value outF32, Value lhsHalf, Value rhsFilterMajor,
           if (!accumulate)
             fillVec(outF32, cI64(M * Cdim), cF32(0.0f));
           fence(FenceScope::Compute);
-          emitPanelContract(b, loc, outF32, lhsHalf, rhsFilterMajor, filter, M,
-                            Cdim, Kdim, /*accumulate=*/true, /*guarded=*/false,
+          emitPanelContract(b, *productOp, outF32, lhsHalf, rhsFilterMajor,
+                            filter, M, Cdim, Kdim, /*accumulate=*/true, /*guarded=*/false,
                             /*preserveSubnormals=*/true);
         });
   } else {

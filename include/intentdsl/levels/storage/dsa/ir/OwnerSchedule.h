@@ -16,7 +16,7 @@ void emitPanelMemberFold(mlir::OpBuilder &, mlir::Location, mlir::Value output,
                          mlir::Value depth, bool readInitial,
                          llvm::function_ref<mlir::Value(mlir::Value, mlir::Value,
                                                        mlir::Value, mlir::Value)> term);
-void emitPanelContract(mlir::OpBuilder &, mlir::Location, mlir::Value output,
+void emitPanelContract(mlir::OpBuilder &, mlir::Operation &product, mlir::Value output,
                        mlir::Value lhs, mlir::Value rhs, mlir::Value filter,
                        int64_t rows, int64_t columns, int64_t depth,
                        bool accumulate, bool guarded, bool preserveSubnormals = false);

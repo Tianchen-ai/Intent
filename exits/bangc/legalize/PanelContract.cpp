@@ -43,6 +43,8 @@ struct WramPanelContract : OpConversionPattern<PanelContractOp> {
         loc, args.getOutput(), args.getLhs(), args.getFilter(), accumulate,
         op.getRowsAttr(), op.getColumnsAttr(), op.getDepthAttr());
     conv->setAttr("ci.implementation", b.getStringAttr(impl));
+    if (auto mode = op->getAttr("denormal-fp-math"))
+      conv->setAttr("denormal-fp-math", mode);
     bindPatternRuntimeSource(b, *op, profile, impl);
     if (op.getGuarded())
       conv->setAttr("bangc.guarded_bf16_window", b.getBoolAttr(true));

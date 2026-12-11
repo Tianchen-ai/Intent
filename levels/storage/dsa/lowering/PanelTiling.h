@@ -210,8 +210,8 @@ struct PanelTiling {
     auto offsets = op->getAttrOfType<DenseI64ArrayAttr>("dsa.member_offsets");
     return nramPtr(storage, cI64(offsets[n]), ty);
   }
-  void product(Value output, Value lhs, Value rhs, int64_t depth,
-               int64_t columns, bool accumulate);
+  void product(arith::MulFOp productOp, Value output, Value lhs, Value rhs,
+               int64_t depth, int64_t columns, bool accumulate);
   Strip *stripFor(Operation *site);
   std::optional<Tile> tile(Value v);
   bool varies(Value v, Strip *s, bool row);

@@ -100,7 +100,7 @@ LogicalResult PanelTiling::bufferizeUpdate(Operation *comb, Strip &s,
     if (a && c && c->transpose && a->owner && a->token && !a->members &&
         cast<MemRefType>(a->buffer.getType()).getElementType() == halfTy) {
       auto dense = [&](Value lhs) {
-        product(dest.buffer, lhs, c->transpose, S, dest.pitch, true);
+        product(prod, dest.buffer, lhs, c->transpose, S, dest.pitch, true);
       };
       ifThenElse(
           s.full, {}, [&] { dense(a->buffer); },
