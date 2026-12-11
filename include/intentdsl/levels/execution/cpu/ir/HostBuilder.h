@@ -30,6 +30,15 @@ public:
                       llvm::ArrayRef<mlir::NamedAttribute> attrs, bool withIv);
   mlir::Block *guard(mlir::Value cond);
   mlir::Block *loop(mlir::Value lb, mlir::Value ub, mlir::Value step);
+  mlir::Block *team(mlir::Value workers, mlir::Value condition,
+                    bool releaseHardware = false, bool checkWorker = false,
+                    bool reduceStatus = false, bool combined = false);
+  mlir::Block *distributedLoop(mlir::Value lb, mlir::Value ub, mlir::Value step,
+                               bool nowait = false, bool simd = false,
+                               llvm::StringRef schedule = "static",
+                               int64_t chunkSize = 0, bool x86Simd = false,
+                               mlir::Value workers = {},
+                               mlir::Value parallelIf = {});
   mlir::Value address(mlir::Type elemTy, bool isConst, mlir::Value base,
                       mlir::Value off);
   mlir::Value load(mlir::Value basePtr, mlir::Value idx, mlir::Type elemTy,

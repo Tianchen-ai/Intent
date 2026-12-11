@@ -872,17 +872,6 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   Type u8Ty = IntegerType::get(b.getContext(), 8, IntegerType::Unsigned);
   Type u32Ty = IntegerType::get(b.getContext(), 32, IntegerType::Unsigned);
 
-  auto makeHostOmpFor = [&](Value lb, Value ub, Value step, bool nowait,
-                            bool simd, StringRef sched = "static",
-                            int64_t chunkSize = 0) -> Block * {
-    SmallVector<NamedAttribute> clauses;
-    if (!nowait)
-      clauses.push_back(b.getNamedAttr("nowait", b.getBoolAttr(false)));
-    if (chunkSize > 0)
-      clauses.push_back(
-          b.getNamedAttr("chunk_size", b.getI64IntegerAttr(chunkSize)));
-    return host.workshare({lb, ub, step}, simd, nowait, sched, clauses);
-  };
   auto switchBrgemmContext = [&](Value rows, Value cols, Value reductionOffset = {},
                                 bool enterOnce = false) -> Value {
     SmallVector<Value> operands{rows, cols};
@@ -1018,10 +1007,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     ntVal = (G * (M * K + K * N) > 32768) ? workersVal
                                           : host.min(jobs_v, workersVal);
   }
-  Block *parBb =
-      host.region("host_omp_parallel",
-                  {ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1)},
-                  {b.getNamedAttr("reduce_rc", b.getBoolAttr(true))}, false);
+  Block *parBb = host.team(ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1),
+                           false, false, true);
 
   if (!useTlsPanelStream &&
       failed(buffers.prepare(
@@ -1037,11 +1024,11 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                                             z0,   c1,   M_v,  N_v,      K_v,
                                             nr_v, nc_v, K,    nr};
             if (pk.starts_with("map-window-rhs-")) {
-              Block *gBb = makeHostOmpFor(z0, G_v, c1, false, false);
+              Block *gBb = host.distributedLoop(z0, G_v, c1, false, false);
               panel.mappedWindow(
                   gBb, argShape(slotOf(dstArg)),
                   [&](Value lo, Value hi, Value step) {
-                    return makeHostOmpFor(lo, hi, step, false, true);
+                    return host.distributedLoop(lo, hi, step, false, true);
                   },
                   [&]() { return host.allocate(K_v, f32Ty, 3, "stack", 4); },
                   [&](Value value, Value buffer, Value offset, Type type,
@@ -1059,7 +1046,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
               int64_t chunks = std::max<int64_t>(1, outSh[1]);
               auto st = argStrides(opSlots[0]);
               int64_t kTiles = (K + 7) / 8;
-              Block *pBb = makeHostOmpFor(z0, host.index(G * kTiles), c1,
+              Block *pBb = host.distributedLoop(z0, host.index(G * kTiles), c1,
                                           hasNextPrep, false);
               host.enter(pBb);
               Value pWl = pBb->getArgument(0);
@@ -1088,7 +1075,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
               Type storage = panel.inputStorage();
               Value srcRow =
                   host.address(storage, true, hostArgs[opSlots[0]], srcOff);
-              Block *mBb = makeHostOmpFor(mbIv, mEnd, c1, false, true);
+              Block *mBb = host.distributedLoop(mbIv, mEnd, c1, false, true);
               host.enter(mBb);
               Value mIv = mBb->getArgument(0);
               Value dstIdx = host.add(
@@ -1099,7 +1086,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
               if (failed(panel.pack(
                       [&](llvm::function_ref<Value()> count, bool vnni,
                           bool separateTeam) {
-                        return makeHostOmpFor(z0, count(), c1,
+                        return host.distributedLoop(z0, count(), c1,
                                               !vnni && !separateTeam && hasNextPrep,
                                               false);
                       })))
@@ -1113,7 +1100,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                   pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
               int64_t banks =
                   pop->getAttrOfType<IntegerAttr>("cpu.banks").getInt();
-              Block *pBb = makeHostOmpFor(z0, host.index(banks * ncStatic), c1,
+              Block *pBb = host.distributedLoop(z0, host.index(banks * ncStatic), c1,
                                           false, false);
               host.enter(pBb);
               Value pIv = pBb->getArgument(0);
@@ -1137,7 +1124,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                   host.address(i8Ty, true, hostArgs[opSlots[0]], baseOff);
               Value dstKPtr =
                   host.address(u8Ty, false, outPtr, host.mul(kIv, nr_v));
-              Block *jBb = makeHostOmpFor(z0, nr_v, c1, false, true);
+              Block *jBb = host.distributedLoop(z0, nr_v, c1, false, true);
               host.enter(jBb);
               Value jIv = jBb->getArgument(0);
               b.create<MojoHostElemOp>(
@@ -1150,7 +1137,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
             } else if (pk == "decode-mx8-lhs") {
               auto stA = argStrides(opSlots[0]);
               auto stS = argStrides(opSlots[1]);
-              Block *rBb = makeHostOmpFor(z0, M_v, c1, hasNextPrep, false);
+              Block *rBb = host.distributedLoop(z0, M_v, c1, hasNextPrep, false);
               host.enter(rBb);
               Value rIv = rBb->getArgument(0);
               Block *gBb = host.loop(z0, host.index(K / 32), c1);
@@ -1184,7 +1171,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
               int64_t colAx =
                   pop->getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
               Block *gBb =
-                  makeHostOmpFor(z0, host.index(K / 32), c1, false, false);
+                  host.distributedLoop(z0, host.index(K / 32), c1, false, false);
               host.enter(gBb);
               Value gIv = gBb->getArgument(0);
               Block *tBb = host.loop(z0, host.index(32), c1);
@@ -1417,7 +1404,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Value cMacroBuf =
         host.allocate(host.index(rb * cb * tileElems), f32Ty, 3, "stack", 4);
     Block *ptBb =
-        makeHostOmpFor(z0, host.index(mjobs), c1, true, false, "dynamic", 1);
+        host.distributedLoop(z0, host.index(mjobs), c1, true, false, "dynamic", 1);
     host.enter(ptBb);
     Value mjobIv = ptBb->getArgument(0);
     emitGuardNotThrOk();
@@ -1487,7 +1474,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       emitCallPanel(pVals, RV, CV, bh, brgScratchVal, cSub);
     }
   } else {
-    Block *ptBb = makeHostOmpFor(z0, jobs_v, c1, true, false);
+    Block *ptBb = host.distributedLoop(z0, jobs_v, c1, true, false);
     host.enter(ptBb);
     Value jobIv = ptBb->getArgument(0);
     if (usesBrgemm)

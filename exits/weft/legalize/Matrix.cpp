@@ -1,4 +1,3 @@
-#include "../ir/Worksharing.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
@@ -690,21 +689,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   Type u8Ty = IntegerType::get(ctx, 8, IntegerType::Unsigned);
   Type u16Ty = IntegerType::get(ctx, 16, IntegerType::Unsigned);
 
-  auto makeHostOmpParallel = [&](Value numThreads, Value ifCond,
-                                 bool releaseHwCtx) -> Block * {
-    SmallVector<Value, 2> ops;
-    if (numThreads)
-      ops.push_back(numThreads);
-    if (ifCond)
-      ops.push_back(ifCond);
-    SmallVector<NamedAttribute> attrs{
-        b.getNamedAttr("has_num_threads", b.getBoolAttr(bool(numThreads))),
-        b.getNamedAttr("has_if_cond", b.getBoolAttr(bool(ifCond))),
-        b.getNamedAttr("release_hw_ctx", b.getBoolAttr(releaseHwCtx))};
-    if (matrixBF16)
-      attrs.push_back(b.getNamedAttr("check_worker", b.getUnitAttr()));
-    return host.region("host_omp_parallel", ops, attrs, false);
-  };
   auto emitDef = [&](Value inVal, int64_t maxBound,
                      bool isMut = false) -> Value {
     if (!isMut) {
@@ -785,7 +769,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                       : Value{};
     if (!workEnough)
       parIf = b.create<arith::ConstantIntOp>(loc, 0, 1);
-    teamRootBb = makeHostOmpParallel(workersVal, parIf, usesBrgemm);
+    teamRootBb = host.team(workersVal, parIf, usesBrgemm, matrixBF16);
   }
 
   if (!useTlsPanelStream &&
@@ -805,14 +789,12 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
               Value gIf =
                   G > 1 ? host.cmp(arith::CmpIPredicate::sgt, workersVal, c1)
                         : b.create<arith::ConstantIntOp>(loc, 0, 1);
-              Block *gBb = intentdsl::wefthost::combinedWorkshare(
-                  host, b, z0, G_v, c1, true, false, false, gIf, "static",
-                  workersVal);
+              Block *gBb = host.distributedLoop(z0, G_v, c1, false, false,
+                                                 "static", 0, false, workersVal, gIf);
               panel.mappedWindow(
                   gBb, argShape(slotOf(dstArg)),
                   [&](Value lo, Value hi, Value step) {
-                    return intentdsl::wefthost::combinedWorkshare(
-                        host, b, lo, hi, step, false, true, false, Value{});
+                    return host.distributedLoop(lo, hi, step, false, true);
                   },
                   [&]() { return host.allocate(K_v, f32Ty, 3, "stack", 4, K); },
                   [&](Value value, Value buffer, Value offset, Type type,
@@ -830,9 +812,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
               int64_t chunks = std::max<int64_t>(1, outSh[1]);
               auto st = argStrides(opSlots[0]);
               Value gIf = host.cmp(arith::CmpIPredicate::sgt, G_v, c1);
-              Block *gBb = intentdsl::wefthost::combinedWorkshare(
-                  host, b, z0, G_v, c1, true, false, false, gIf, "static",
-                  workersVal);
+              Block *gBb = host.distributedLoop(z0, G_v, c1, false, false,
+                                                 "static", 0, false, workersVal, gIf);
               host.enter(gBb);
               Value gIv = gBb->getArgument(0);
               Value batchV =
@@ -866,9 +847,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                         else if (!fuseHostParallel)
                           guard = b.create<arith::ConstantIntOp>(
                               loc, pop->hasAttr("cpu.parallel_pack"), 1);
-                        return intentdsl::wefthost::combinedWorkshare(
-                            host, b, z0, count(), c1, !fuseHostParallel, false,
-                            false, guard, "static", workersVal, hasNextPrep);
+                        return host.distributedLoop(
+                            z0, count(), c1, hasNextPrep, false, "static", 0,
+                            false, fuseHostParallel ? Value{} : workersVal, guard);
                       })))
                 return failure();
             } else if (pk == "decode-mx8-lhs") {
@@ -879,9 +860,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                   M * K > 16384
                       ? host.cmp(arith::CmpIPredicate::sgt, workersVal, c1)
                       : b.create<arith::ConstantIntOp>(loc, 0, 1);
-              Block *rBb = intentdsl::wefthost::combinedWorkshare(
-                  host, b, z0, M_v, c1, true, false, false, rIf, "static",
-                  workersVal);
+              Block *rBb = host.distributedLoop(z0, M_v, c1, false, false,
+                                                 "static", 0, false, workersVal, rIf);
               host.enter(rBb);
               Value rIv = rBb->getArgument(0);
               Value srcR = host.address(u8Ty, true, hostArgs[opSlots[0]],
@@ -902,9 +882,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                                         host.mul(gIv, host.index(stA[1])));
               Value dstG = host.address(f32Ty, false, dstR,
                                         host.mul(gIv, host.index(mx.group)));
-              Block *tBb = intentdsl::wefthost::combinedWorkshare(
-                  host, b, z0, host.index(mx.group), c1, false, true, true,
-                  Value{});
+              Block *tBb = host.distributedLoop(z0, host.index(mx.group), c1,
+                                                 false, true, "static", 0, true);
               host.enter(tBb);
               Value tIv = tBb->getArgument(0);
               b.create<intentdsl::wefthost::HostElemOp>(
@@ -924,9 +903,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                   N * K > 16384
                       ? host.cmp(arith::CmpIPredicate::sgt, workersVal, c1)
                       : b.create<arith::ConstantIntOp>(loc, 0, 1);
-              Block *gBb = intentdsl::wefthost::combinedWorkshare(
-                  host, b, z0, host.index(K / mx.group), c1, true, false, false,
-                  gIf, "static", workersVal);
+              Block *gBb = host.distributedLoop(
+                  z0, host.index(K / mx.group), c1, false, false,
+                  "static", 0, false, workersVal, gIf);
               host.enter(gBb);
               Value gIv = gBb->getArgument(0);
               Block *c0Bb = host.loop(z0, N_v, host.index(64));
@@ -969,8 +948,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                           host.add(host.mul(gIv, host.index(mx.group)), tIv),
                           N_v),
                       c0Iv));
-              Block *jc2Bb = intentdsl::wefthost::combinedWorkshare(
-                  host, b, z0, blkV, c1, false, true, true, Value{});
+              Block *jc2Bb = host.distributedLoop(z0, blkV, c1, false, true,
+                                                   "static", 0, true);
               host.enter(jc2Bb);
               Value jc2Iv = jc2Bb->getArgument(0);
               Value scaleJc = host.load(scBlk, jc2Iv, f32Ty);
@@ -1010,8 +989,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   if (useTlsPanelStream) {
     int64_t ldaPad = geometry.lhsRowStride;
     Value ntVal = host.min(nc_v, workersVal);
-    tlsParBb = makeHostOmpParallel(
-        ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1), usesBrgemm);
+    tlsParBb = host.team(ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1),
+                        usesBrgemm, matrixBF16);
     host.enter(tlsParBb);
     auto intervals = intentdsl::cpu::bindHostThreadPartition(
         b, task, mb_v, nc_v, z0, c1);
@@ -1056,8 +1035,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   } else if (use2DGrid) {
     if (!fuseHostParallel) {
       Value ntVal = host.min(jobs_v, workersVal);
-      Block *parBb = makeHostOmpParallel(
-          ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1), usesBrgemm);
+      Block *parBb = host.team(
+          ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1), usesBrgemm,
+          matrixBF16);
       host.enter(parBb);
     }
     auto [c0_t, c1_t, r0_t, r1_t] = intentdsl::cpu::bindHostThreadPartition(
@@ -1074,22 +1054,14 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     vR = emitDef(host.mul(riIv, mr_v), extentHi(M));
     vEnd = M_v;
   } else {
-    Block *ptBb = nullptr;
-    if (fuseHostParallel) {
-      ptBb = intentdsl::wefthost::combinedWorkshare(
-          host, b, z0, jobs_v, c1, /*parallel=*/false,
-          /*simd=*/false, /*x86Simd=*/false, Value{}, "static", Value{},
-          /*nowait=*/true);
-    } else {
+    if (!fuseHostParallel) {
       Value ntVal = host.min(jobs_v, workersVal);
-      Block *parBb = makeHostOmpParallel(
-          ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1), usesBrgemm);
+      Block *parBb = host.team(
+          ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1), usesBrgemm,
+          matrixBF16);
       host.enter(parBb);
-      ptBb = intentdsl::wefthost::combinedWorkshare(
-          host, b, z0, jobs_v, c1, /*parallel=*/false,
-          /*simd=*/false, /*x86Simd=*/false, Value{}, "static", Value{},
-          /*nowait=*/true);
     }
+    Block *ptBb = host.distributedLoop(z0, jobs_v, c1, true);
     host.enter(ptBb);
     Value jobIv = ptBb->getArgument(0);
     emitGuardStatus();

@@ -1,4 +1,7 @@
 #include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
+#include "intentdsl/levels/execution/cpu/ir/Ops.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 
 namespace intentdsl::cpu {
 using namespace mlir;
@@ -104,6 +107,34 @@ Block *HostBuilder::guard(Value cond) {
 
 Block *HostBuilder::loop(Value lb, Value ub, Value step) {
   return region("host_for", {lb, ub, step}, {}, true);
+}
+
+Block *HostBuilder::team(Value workers, Value condition, bool releaseHardware,
+                         bool checkWorker, bool reduceStatus, bool combined) {
+  auto launch = b.create<HostTeam>(loc, workers, condition, combined,
+                                   releaseHardware, checkWorker, reduceStatus);
+  Block &body = launch.getBody().emplaceBlock();
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPointToStart(&body);
+  b.create<end>(loc);
+  return &body;
+}
+
+Block *HostBuilder::distributedLoop(Value lb, Value ub, Value step,
+                                    bool nowait, bool simd, StringRef schedule,
+                                    int64_t chunkSize, bool x86Simd,
+                                    Value workers, Value parallelIf) {
+  OpBuilder::InsertionGuard guard(b);
+  if (workers)
+    enter(team(workers, parallelIf, false, false, false, true));
+  auto loop = b.create<scf::ForOp>(loc, lb, ub, step);
+  loop->setAttr(
+      "cpu.host_worksharing",
+      HostWorksharingAttr::get(
+          b.getContext(), b.getBoolAttr(nowait), b.getBoolAttr(simd),
+          b.getBoolAttr(x86Simd), b.getStringAttr(schedule),
+          chunkSize ? b.getI64IntegerAttr(chunkSize) : IntegerAttr{}));
+  return loop.getBody();
 }
 
 Value HostBuilder::address(Type elemTy, bool isConst, Value base, Value off) {

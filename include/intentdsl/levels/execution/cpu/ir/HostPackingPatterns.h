@@ -2,6 +2,7 @@
 
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -113,6 +114,58 @@ struct LowerHostThreadInfo : mlir::OpConversionPattern<HostThreadInfo> {
     return mlir::success();
   }
 };
+
+template <typename Target>
+struct LowerHostTeam : mlir::OpConversionPattern<HostTeam> {
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      HostTeam op, OpAdaptor args,
+      mlir::ConversionPatternRewriter &rw) const override {
+    if (op.getCombined()) {
+      auto &body = op.getBody().front();
+      auto loop = mlir::dyn_cast<mlir::scf::ForOp>(body.front());
+      if (!loop || loop->getNextNode() != body.getTerminator() ||
+          loop.getNumResults())
+        return rw.notifyMatchFailure(op, "combined team expects one worksharing loop");
+      auto sharing = loop->template getAttrOfType<HostWorksharingAttr>(
+          "cpu.host_worksharing");
+      if (!sharing)
+        return rw.notifyMatchFailure(op, "missing combined worksharing clauses");
+      auto *target = Target::createWorksharingLoop(
+          rw, loop, sharing, args.getWorkers(), args.getCondition());
+      if (!target)
+        return rw.notifyMatchFailure(op, "combined worksharing unsupported");
+      movePackingBody<typename Target::End>(rw, loop.getRegion(), *target);
+    } else {
+      auto &target = Target::createTeam(rw, op, args);
+      movePackingBody<typename Target::End>(rw, op.getBody(), target);
+    }
+    rw.eraseOp(op);
+    return mlir::success();
+  }
+};
+
+template <typename Target>
+struct LowerDistributedLoop : mlir::OpConversionPattern<mlir::scf::ForOp> {
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      mlir::scf::ForOp op, OpAdaptor,
+      mlir::ConversionPatternRewriter &rw) const override {
+    auto sharing = op->template getAttrOfType<HostWorksharingAttr>(
+        "cpu.host_worksharing");
+    if (!sharing || op.getNumResults())
+      return mlir::failure();
+    if (auto team = op->template getParentOfType<HostTeam>();
+        team && team.getCombined() && op->getParentOp() == team.getOperation())
+      return mlir::failure();
+    auto *target = Target::createWorksharingLoop(rw, op, sharing, {}, {});
+    if (!target)
+      return rw.notifyMatchFailure(op, "unsupported worksharing clauses");
+    movePackingBody<typename Target::End>(rw, op.getRegion(), *target);
+    rw.eraseOp(op);
+    return mlir::success();
+  }
+};
 template <typename Target>
 struct PackingElement : mlir::OpConversionPattern<PanelElement> {
   using OpConversionPattern::OpConversionPattern;
@@ -158,6 +211,7 @@ template <typename Target>
 void registerHostWorksharing(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate,
                               llvm::StringRef boundary) {
   gate.illegalOps.insert(HostThreadInfo::getOperationName().str());
+  gate.illegalOps.insert(HostTeam::getOperationName().str());
   compilerinfra::PatternContribution pattern;
   pattern.name = "host-worksharing";
   pattern.at = boundary.str();
@@ -165,9 +219,11 @@ void registerHostWorksharing(compilerinfra::Unit &unit, compilerinfra::DialectGa
   pattern.populate = [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *types,
                         const compilerinfra::TargetProfile &) {
     patterns.add<detail::LowerHostThreadInfo<Target>>(*types, patterns.getContext());
+    patterns.add<detail::LowerHostTeam<Target>, detail::LowerDistributedLoop<Target>>(
+        *types, patterns.getContext(), mlir::PatternBenefit(2));
   };
   pattern.dependentDialects = [](mlir::DialectRegistry &r) {
-    r.insert<CpuDialect, typename Target::Dialect>();
+    r.insert<CpuDialect, typename Target::Dialect, mlir::scf::SCFDialect>();
   };
   unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
 }

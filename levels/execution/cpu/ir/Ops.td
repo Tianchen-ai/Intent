@@ -122,6 +122,19 @@ def Cpu_HostThreadPartition : Inst<"host_thread_partition",
 def Cpu_ThreadPartitionYield : Inst<"thread_partition_yield", [Terminator]> {
   let arguments = (ins Variadic<Index>:$bounds);
 }
+def Cpu_HostWorksharing : AttrDef<Cpu_Dialect, "HostWorksharing"> {
+  let mnemonic = "host_worksharing";
+  let parameters = (ins "::mlir::BoolAttr":$nowait, "::mlir::BoolAttr":$simd,
+                        "::mlir::BoolAttr":$x86Simd, "::mlir::StringAttr":$schedule,
+                        OptionalParameter<"::mlir::IntegerAttr">:$chunk);
+  let assemblyFormat = "`<` struct(params) `>`";
+}
+def Cpu_HostTeam : Inst<"host_team", [SingleBlock]> {
+  let arguments = (ins Index:$workers, I1:$condition, BoolAttr:$combined,
+                       BoolAttr:$release_hardware, BoolAttr:$check_worker,
+                       BoolAttr:$reduce_status);
+  let regions = (region SizedRegion<1>:$body);
+}
 def Cpu_PanelSpan : Inst<"panel_span"> {
   let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op,
                        I64Attr:$elem_bytes, OptionalAttr<DenseI64ArrayAttr>:$params,

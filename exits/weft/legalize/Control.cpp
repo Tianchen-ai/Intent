@@ -21,7 +21,7 @@ struct For : OpConversionPattern<scf::ForOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(scf::ForOp op, OpAdaptor a,
                                 ConversionPatternRewriter &rw) const override {
-    if (op->hasAttr("cpu.host_packing"))
+    if (op->hasAttr("cpu.host_packing") || op->hasAttr("cpu.host_worksharing"))
       return failure();
     auto loop = rw.create<TaskForOp>(op.getLoc(), op.getResultTypes(),
                                     a.getLowerBound(), a.getUpperBound(),

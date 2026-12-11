@@ -26,6 +26,32 @@ struct MatrixPackingTarget {
     Value count = rw.create<HostOmpNthOp>(loc, rw.getIndexType());
     rw.replaceOp(op, {id, count});
   }
+  static Region &createTeam(ConversionPatternRewriter &rw,
+                            intentdsl::cpu::HostTeam op,
+                            intentdsl::cpu::HostTeam::Adaptor args) {
+    auto check = op.getCheckWorker() ? rw.getUnitAttr() : UnitAttr{};
+    return rw.create<HostOmpParallelOp>(
+                 op.getLoc(), ValueRange{args.getWorkers(), args.getCondition()},
+                 rw.getBoolAttr(true), rw.getBoolAttr(true),
+                 op.getReleaseHardwareAttr(), check)
+        .getBody();
+  }
+  static Region *createWorksharingLoop(
+      ConversionPatternRewriter &rw, scf::ForOp loop,
+      intentdsl::cpu::HostWorksharingAttr attrs, Value workers, Value condition) {
+    SmallVector<Value, 2> controls;
+    if (workers)
+      controls.append({workers, condition});
+    auto combined = rw.getBoolAttr(bool(workers));
+    auto nowait = attrs.getNowait().getValue() ? attrs.getNowait() : BoolAttr{};
+    return &rw.create<HostOmpForOp>(
+                  loop.getLoc(), loop.getLowerBound(), loop.getUpperBound(),
+                  loop.getStep(), controls, combined, attrs.getSimd(),
+                  attrs.getX86Simd(), attrs.getSchedule(), attrs.getChunk(),
+                  combined, combined, rw.getBoolAttr(false), nowait,
+                  DenseI64ArrayAttr{})
+        .getBody();
+  }
   static void replaceAllocation(ConversionPatternRewriter &rw,
                                 intentdsl::cpu::AllocBuffer op, Value count,
                                 ValueRange cleanup) {

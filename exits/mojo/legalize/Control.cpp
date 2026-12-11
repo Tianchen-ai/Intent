@@ -14,7 +14,7 @@ struct Conditional : OpConversionPattern<scf::IfOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(scf::IfOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
-    if (op->hasAttr("cpu.host_packing"))
+    if (op->hasAttr("cpu.host_packing") || op->hasAttr("cpu.host_worksharing"))
       return failure();
     auto loc = op.getLoc();
     SmallVector<Value> slots;

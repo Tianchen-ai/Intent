@@ -24,6 +24,23 @@ struct MatrixPackingTarget {
     rw.replaceOpWithNewOp<MojoHostOmpThreadInfo>(op, rw.getIndexType(),
                                                 rw.getIndexType());
   }
+  static Region &createTeam(ConversionPatternRewriter &rw,
+                            intentdsl::cpu::HostTeam op,
+                            intentdsl::cpu::HostTeam::Adaptor args) {
+    return rw.create<MojoHostOmpParallel>(op.getLoc(), args.getWorkers(),
+                                          args.getCondition(),
+                                          op.getReduceStatusAttr()).getBody();
+  }
+  static Region *createWorksharingLoop(
+      ConversionPatternRewriter &rw, scf::ForOp loop,
+      intentdsl::cpu::HostWorksharingAttr attrs, Value workers, Value) {
+    if (workers)
+      return nullptr;
+    return &rw.create<MojoHostOmpFor>(
+                  loop.getLoc(), loop.getLowerBound(), loop.getUpperBound(),
+                  loop.getStep(), attrs.getNowait(), attrs.getSimd(),
+                  attrs.getSchedule(), attrs.getChunk()).getBody();
+  }
   static void replaceAllocation(ConversionPatternRewriter &rw,
                                 intentdsl::cpu::AllocBuffer op, Value count,
                                 ValueRange cleanup) {
