@@ -218,7 +218,8 @@ struct ScheduleVectorLoops
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ScheduleVectorLoops)
   explicit ScheduleVectorLoops(const intentdsl::cpu::MatrixMachine *matrix)
       : zeroTailSpan(matrix && matrix->useStreamTailSpan),
-        blockedViews(matrix && matrix->blockedPanelViews) {}
+        blockedViews(matrix && matrix->blockedPanelViews),
+        testColumnCount(matrix && matrix->testGridColumnCount) {}
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
       if (intentdsl::cpu::ownerTask(fn))
@@ -230,10 +231,12 @@ struct ScheduleVectorLoops
         signalPassFailure();
         return;
       }
+      intentdsl::cpu::materializeHostThreadPartition(fn, testColumnCount);
     }
   }
   bool zeroTailSpan;
   bool blockedViews;
+  bool testColumnCount;
 };
 struct Construct : PassWrapper<Construct, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Construct)

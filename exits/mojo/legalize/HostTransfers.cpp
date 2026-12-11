@@ -19,6 +19,11 @@ struct MatrixPackingTarget {
   using Span = MojoHostSpanOp;
   using Dialect = RowMojoDialect;
 
+  static void replaceThreadInfo(ConversionPatternRewriter &rw,
+                                intentdsl::cpu::HostThreadInfo op) {
+    rw.replaceOpWithNewOp<MojoHostOmpThreadInfo>(op, rw.getIndexType(),
+                                                rw.getIndexType());
+  }
   static void replaceAllocation(ConversionPatternRewriter &rw,
                                 intentdsl::cpu::AllocBuffer op, Value count,
                                 ValueRange cleanup) {
@@ -148,6 +153,8 @@ struct LowerHostAllocation : OpConversionPattern<MojoHostAlloc> {
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                   compilerinfra::DialectGate &gate) {
+  intentdsl::cpu::registerHostWorksharing<MatrixPackingTarget>(unit, gate,
+                                                               "mojo@realized");
   intentdsl::cpu::registerHostPacking<MatrixPackingTarget>(unit, gate, "mojo@realized");
   intentdsl::cpu::registerHostWorkspace<MatrixPackingTarget>(unit, gate,
                                                              "mojo@realized");

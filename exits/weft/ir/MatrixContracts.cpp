@@ -500,6 +500,7 @@ void registerWeftMatrixContracts(Unit &u) {
 void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
                                  bool isRvv) {
   m.blockedPanelViews = true;
+  m.testGridColumnCount = true;
   m.nativePanelProduct = !isRvv;
   m.f32OuterRegisters = 16;
   if (!isRvv)

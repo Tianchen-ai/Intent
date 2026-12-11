@@ -348,6 +348,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
 
   if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, true)))
     return failure();
+  intentdsl::cpu::materializeHostThreadPartition(fn, true);
   SmallVector<SlotSpec, 8> slots;
   unsigned firstBias = emptyRed ? 0 : 2;
   intentdsl::cpu::MatrixEpilogue epilogue(domain);
@@ -1012,14 +1013,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     tlsParBb = makeHostOmpParallel(
         ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1), usesBrgemm);
     host.enter(tlsParBb);
-    Value tid =
-        b.create<intentdsl::wefthost::HostOmpTidOp>(loc, b.getIndexType())
-            ->getResult(0);
-    Value nth =
-        b.create<intentdsl::wefthost::HostOmpNthOp>(loc, b.getIndexType())
-            ->getResult(0);
-    Value c0_t = host.div(host.mul(nc_v, tid), nth);
-    Value c1_t = host.div(host.mul(nc_v, host.add(tid, c1)), nth);
+    auto intervals = intentdsl::cpu::bindHostThreadPartition(
+        b, task, mb_v, nc_v, z0, c1);
+    Value c0_t = intervals[0], c1_t = intervals[1];
     tlsBGrpBuf = host.allocate(host.index(tlsCg * K * nr), f32Ty, 1, "tls", 4,
                                tlsCg * K * nr);
     tlsATileBuf =
@@ -1064,27 +1060,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
           ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1), usesBrgemm);
       host.enter(parBb);
     }
-    Value tid =
-        b.create<intentdsl::wefthost::HostOmpTidOp>(loc, b.getIndexType())
-            ->getResult(0);
-    Value nth =
-        b.create<intentdsl::wefthost::HostOmpNthOp>(loc, b.getIndexType())
-            ->getResult(0);
-    Value can4 = host.bitAnd(
-        host.cmp(arith::CmpIPredicate::eq, host.rem(nth, host.index(4)), z0),
-        host.cmp(arith::CmpIPredicate::sge, nc_v, host.index(4)));
-    Value can2 = host.bitAnd(
-        host.cmp(arith::CmpIPredicate::eq, host.rem(nth, host.index(2)), z0),
-        host.cmp(arith::CmpIPredicate::sge, nc_v, host.index(2)));
-    Value tn =
-        host.select(can4, host.index(4), host.select(can2, host.index(2), c1));
-    Value tm = host.div(nth, tn);
-    Value tx = host.rem(tid, tn);
-    Value ty = host.div(tid, tn);
-    Value c0_t = host.div(host.mul(nc_v, tx), tn);
-    Value c1_t = host.div(host.mul(nc_v, host.add(tx, c1)), tn);
-    Value r0_t = host.div(host.mul(mb_v, ty), tm);
-    Value r1_t = host.div(host.mul(mb_v, host.add(ty, c1)), tm);
+    auto [c0_t, c1_t, r0_t, r1_t] = intentdsl::cpu::bindHostThreadPartition(
+        b, task, mb_v, nc_v, z0, c1);
     Block *ciBb = host.loop(c0_t, c1_t, c1);
     host.enter(ciBb);
     Value ciIv = ciBb->getArgument(0);

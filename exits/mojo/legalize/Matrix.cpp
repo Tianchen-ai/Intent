@@ -222,6 +222,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
 
   if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, false)))
     return failure();
+  intentdsl::cpu::materializeHostThreadPartition(fn, false);
   auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] =
       intentdsl::cpu::matrixRouting(domain);
   bool grouped = offsetsSlot >= 0;
@@ -1278,11 +1279,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     int64_t ldaPad = geometry.lhsRowStride;
     int64_t ldb = views[1].panelStrides[0];
     int64_t kLastStatic = ((K - 1) / kBrgemmKc) * kBrgemmKc;
-    Operation *tinfo = b.create<MojoHostOmpThreadInfo>(loc, b.getIndexType(),
-                                                       b.getIndexType());
-    Value tidV = tinfo->getResult(0), nthV = tinfo->getResult(1);
-    Value c0t = host.div(host.mul(nc_v, tidV), nthV);
-    Value c1t = host.div(host.mul(nc_v, host.add(tidV, c1)), nthV);
+    auto intervals = intentdsl::cpu::bindHostThreadPartition(
+        b, task, mb_v, nc_v, z0, c1);
+    Value c0t = intervals[0], c1t = intervals[1];
     Value bGrpBuf =
         host.allocate(host.index(tlsCg * K * nr), f32Ty, 1, "tls", 4);
     Value aTileBuf = host.allocate(host.index(mr * ldaPad), f32Ty, 0, "tls", 4);
@@ -1367,25 +1366,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     int64_t ldb = views[1].panelStrides[0];
     int64_t kLastStatic = ((K - 1) / kBrgemmKc) * kBrgemmKc;
     Value kLastV = host.index(kLastStatic);
-    Operation *tinfo = b.create<MojoHostOmpThreadInfo>(loc, b.getIndexType(),
-                                                       b.getIndexType());
-    Value tidV = tinfo->getResult(0), nthV = tinfo->getResult(1);
-    Value mod4Eq0 =
-        host.cmp(arith::CmpIPredicate::eq, host.rem(nthV, host.index(4)), z0);
-    Value mod2Eq0 =
-        host.cmp(arith::CmpIPredicate::eq, host.rem(nthV, host.index(2)), z0);
-    Value tnV =
-        ncStatic >= 4
-            ? host.select(mod4Eq0, host.index(4),
-                          host.select(mod2Eq0, host.index(2), c1))
-            : (ncStatic >= 2 ? host.select(mod2Eq0, host.index(2), c1) : c1);
-    Value tmV = host.div(nthV, tnV);
-    Value txV = host.rem(tidV, tnV);
-    Value tyV = host.div(tidV, tnV);
-    Value c0t = host.div(host.mul(nc_v, txV), tnV);
-    Value c1t = host.div(host.mul(nc_v, host.add(txV, c1)), tnV);
-    Value r0t = host.div(host.mul(mb_v, tyV), tmV);
-    Value r1t = host.div(host.mul(mb_v, host.add(tyV, c1)), tmV);
+    auto [c0t, c1t, r0t, r1t] = intentdsl::cpu::bindHostThreadPartition(
+        b, task, mb_v, nc_v, z0, c1);
     Value cMacroBuf = host.allocate(host.index(mr * nr), f32Ty, 3, "stack", 4);
     Block *ciBb = host.loop(c0t, c1t, c1);
     host.enter(ciBb);

@@ -104,6 +104,16 @@ struct PackingPanelRow : mlir::OpConversionPattern<PanelRow> {
 };
 
 template <typename Target>
+struct LowerHostThreadInfo : mlir::OpConversionPattern<HostThreadInfo> {
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      HostThreadInfo op, OpAdaptor,
+      mlir::ConversionPatternRewriter &rw) const override {
+    Target::replaceThreadInfo(rw, op);
+    return mlir::success();
+  }
+};
+template <typename Target>
 struct PackingElement : mlir::OpConversionPattern<PanelElement> {
   using OpConversionPattern::OpConversionPattern;
   mlir::LogicalResult matchAndRewrite(
@@ -143,6 +153,24 @@ struct WorkspaceRelease : mlir::OpConversionPattern<ReleaseBuffer> {
   }
 };
 } // namespace detail
+
+template <typename Target>
+void registerHostWorksharing(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate,
+                              llvm::StringRef boundary) {
+  gate.illegalOps.insert(HostThreadInfo::getOperationName().str());
+  compilerinfra::PatternContribution pattern;
+  pattern.name = "host-worksharing";
+  pattern.at = boundary.str();
+  pattern.kind = compilerinfra::PatternKind::Conversion;
+  pattern.populate = [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *types,
+                        const compilerinfra::TargetProfile &) {
+    patterns.add<detail::LowerHostThreadInfo<Target>>(*types, patterns.getContext());
+  };
+  pattern.dependentDialects = [](mlir::DialectRegistry &r) {
+    r.insert<CpuDialect, typename Target::Dialect>();
+  };
+  unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
+}
 
 template <typename Target>
 void registerHostPacking(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate,

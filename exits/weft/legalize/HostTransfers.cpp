@@ -19,6 +19,13 @@ struct MatrixPackingTarget {
   using Span = HostSpanOp;
   using Dialect = WeftHostDialect;
 
+  static void replaceThreadInfo(ConversionPatternRewriter &rw,
+                                intentdsl::cpu::HostThreadInfo op) {
+    Location loc = op.getLoc();
+    Value id = rw.create<HostOmpTidOp>(loc, rw.getIndexType());
+    Value count = rw.create<HostOmpNthOp>(loc, rw.getIndexType());
+    rw.replaceOp(op, {id, count});
+  }
   static void replaceAllocation(ConversionPatternRewriter &rw,
                                 intentdsl::cpu::AllocBuffer op, Value count,
                                 ValueRange cleanup) {
@@ -184,6 +191,8 @@ struct LowerHostAllocation : OpConversionPattern<HostAllocOp> {
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                   compilerinfra::DialectGate &gate) {
+  intentdsl::cpu::registerHostWorksharing<MatrixPackingTarget>(unit, gate,
+                                                               "weft@realized");
   gate.illegalOps.insert(intentdsl::cpu::PanelOffset::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelViewPointer::getOperationName().str());
   compilerinfra::PatternContribution panelAddresses;

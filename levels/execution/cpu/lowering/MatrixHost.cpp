@@ -337,6 +337,92 @@ LogicalResult materializeMatrixPanelViews(func::FuncOp fn, bool blockedViews) {
   return success();
 }
 
+void materializeHostThreadPartition(func::FuncOp fn, bool testColumnCount) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return;
+  Block &taskBody = task->getRegion(0).front();
+  if (!taskBody.getOps<HostThreadPartition>().empty())
+    return;
+  Operation &domain = taskBody.front();
+  bool stream = domain.hasAttr("cpu.stream_panel_group");
+  bool grid = domain.hasAttr("cpu.grid_2d") &&
+              (testColumnCount || domain.hasAttr("cpu.k_block"));
+  if (!stream && !grid)
+    return;
+
+  Location loc = fn.getLoc();
+  OpBuilder b(taskBody.getTerminator());
+  auto partition = b.create<HostThreadPartition>(loc);
+  Block &body = partition.getBody().emplaceBlock();
+  Value rowTiles = body.addArgument(b.getIndexType(), loc);
+  Value columnTiles = body.addArgument(b.getIndexType(), loc);
+  Value zero = body.addArgument(b.getIndexType(), loc);
+  Value one = body.addArgument(b.getIndexType(), loc);
+  b.setInsertionPointToStart(&body);
+  HostBuilder host(b, loc, "cpu");
+  auto info = b.create<HostThreadInfo>(loc, b.getIndexType(), b.getIndexType());
+  Value id = info.getId(), count = info.getCount();
+  auto interval = [&](Value tiles, Value thread, Value threads) {
+    Value begin = host.div(host.mul(tiles, thread), threads);
+    Value end = host.div(host.mul(tiles, host.add(thread, one)), threads);
+    return std::pair{begin, end};
+  };
+  if (stream) {
+    auto [lo, hi] = interval(columnTiles, id, count);
+    b.create<ThreadPartitionYield>(loc, ValueRange{lo, hi});
+    return;
+  }
+
+  Value columnThreads;
+  auto divisible = [&](int64_t divisor) {
+    return host.cmp(arith::CmpIPredicate::eq,
+                    host.rem(count, host.index(divisor)), zero);
+  };
+  if (testColumnCount) {
+    auto canSplit = [&](int64_t divisor) {
+      Value enough = host.cmp(arith::CmpIPredicate::sge, columnTiles,
+                              host.index(divisor));
+      return host.bitAnd(divisible(divisor), enough);
+    };
+    Value can4 = canSplit(4), can2 = canSplit(2);
+    columnThreads = host.select(can4, host.index(4),
+                                host.select(can2, host.index(2), one));
+  } else {
+    auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+    auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+    auto columns = llvm::divideCeil(extents[1], tile[1]);
+    Value can4 = divisible(4), can2 = divisible(2);
+    columnThreads =
+        columns >= 4 ? host.select(can4, host.index(4),
+                                   host.select(can2, host.index(2), one))
+                     : columns >= 2 ? host.select(can2, host.index(2), one) : one;
+  }
+  Value rowThreads = host.div(count, columnThreads);
+  Value column = host.rem(id, columnThreads);
+  Value row = host.div(id, columnThreads);
+  auto [c0, c1] = interval(columnTiles, column, columnThreads);
+  auto [r0, r1] = interval(rowTiles, row, rowThreads);
+  b.create<ThreadPartitionYield>(loc, ValueRange{c0, c1, r0, r1});
+}
+
+std::array<Value, 4> bindHostThreadPartition(OpBuilder &b, Operation *task,
+                                             Value rowTiles, Value columnTiles,
+                                             Value zero, Value one) {
+  auto partitions = task->getRegion(0).front().getOps<HostThreadPartition>();
+  auto &body = (*partitions.begin()).getBody().front();
+  IRMapping values;
+  std::array<Value, 4> arguments{rowTiles, columnTiles, zero, one};
+  for (auto [parameter, arg] : llvm::zip_equal(body.getArguments(), arguments))
+    values.map(parameter, arg);
+  for (auto &op : body.without_terminator())
+    b.clone(op, values);
+  std::array<Value, 4> bounds{};
+  for (auto [i, value] : llvm::enumerate(body.getTerminator()->getOperands()))
+    bounds[i] = values.lookup(value);
+  return bounds;
+}
+
 Value PanelAddressBindings::bind(OpBuilder &b, PanelView view, unsigned slot,
                                  Value reductionOffset) const {
   Location loc = view.getLoc();

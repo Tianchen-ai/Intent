@@ -112,6 +112,16 @@ def Cpu_PanelViewPointer : Inst<"panel_view_pointer"> {
                        BoolAttr:$is_const, I64Attr:$private_bytes);
   let results = (outs Index:$pointer);
 }
+def Cpu_HostThreadInfo : Inst<"host_thread_info"> {
+  let results = (outs Index:$id, Index:$count);
+}
+def Cpu_HostThreadPartition : Inst<"host_thread_partition",
+                                     [SingleBlock, IsolatedFromAbove]> {
+  let regions = (region SizedRegion<1>:$body);
+}
+def Cpu_ThreadPartitionYield : Inst<"thread_partition_yield", [Terminator]> {
+  let arguments = (ins Variadic<Index>:$bounds);
+}
 def Cpu_PanelSpan : Inst<"panel_span"> {
   let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op,
                        I64Attr:$elem_bytes, OptionalAttr<DenseI64ArrayAttr>:$params,

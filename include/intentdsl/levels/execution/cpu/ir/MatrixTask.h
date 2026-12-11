@@ -53,6 +53,7 @@ struct MatrixMachine {
   int64_t brgemmKBlock = 0;
   bool useStreamTailSpan = false;
   bool blockedPanelViews = false;
+  bool testGridColumnCount = false;
   bool nativePanelProduct = false;
   unsigned f32OuterRegisters = 0;
   std::vector<MatrixImplementation> contracts;
