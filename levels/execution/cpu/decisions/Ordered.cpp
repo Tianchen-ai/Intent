@@ -1221,6 +1221,9 @@ void ownerTasks(Unit &u) {
             (brg &&
              (!retained || !panel ||
               d.getEngine() != panel->engine() || !tile ||
+              !cpu::supportsPackedValueTile(*o, *p.services.get<CallFacts>(),
+                                            *p.services.get<cpu::RowMachine>(), *panel,
+                                            valuePanel, w, tile.getInt()) ||
               !cpu::acceptsScoreTile(*p.services.get<cpu::RowMachine>(),
                                      tile.getInt(), panel->tokens))) ||
             w < 2 || !llvm::isPowerOf2_64(w) ||
@@ -1287,7 +1290,8 @@ void ownerTasks(Unit &u) {
                       std::to_string(w.getInt()) +
                       (shared ? "x" + std::to_string(batch.getInt()) : "") +
                       (d.getWindow() ? "-scores" : "") +
-                      (d.getEngine() ? "-brgemm" : "") +
+                      (d.getEngine() ? (d.getEngine().getValue() == "weft-amx-bf16"
+                                           ? "-amx" : "-brgemm") : "") +
                       (tile && tw && tile.getInt() != tw
                            ? "-" + std::to_string(tile.getInt())
                            : "") +

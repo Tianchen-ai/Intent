@@ -686,21 +686,23 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
 
   // The single-instance ABI bypasses Weft's grid launcher. End the same
   // thread-local oneDNN context before returning an OpenMP worker to its pool.
-  bool managed = tkBb.walk([](Operation *op) {
-    auto engine = op->getAttrOfType<StringAttr>("engine");
-    return op->getName().getStringRef() == "weft_host.task_contract" &&
-                   engine && engine.getValue() != "vector"
-               ? WalkResult::interrupt()
-               : WalkResult::advance();
-  }).wasInterrupted();
+  bool vendor = false, checkWorker = false;
+  tkBb.walk([&](intentdsl::wefthost::TaskContractOp op) {
+    vendor |= op.getEngine().starts_with("onednn-brgemm");
+    auto impl = op->getAttrOfType<StringAttr>("ci.implementation");
+    checkWorker |= impl && impl.getValue() == "exits/weft::weft-amx-bf16";
+  });
+  bool managed = vendor || checkWorker;
   if (managed) {
     hFn->setAttr("checked_tasks", b.getUnitAttr());
     auto *team = makeOp(
         b, loc, "host_omp_parallel", {workersVal, parallelIf}, {},
         {b.getNamedAttr("has_num_threads", b.getBoolAttr(true)),
          b.getNamedAttr("has_if_cond", b.getBoolAttr(true)),
-         b.getNamedAttr("release_hw_ctx", b.getBoolAttr(true))},
+         b.getNamedAttr("release_hw_ctx", b.getBoolAttr(vendor))},
         1);
+    if (checkWorker)
+      team->setAttr("check_worker", b.getUnitAttr());
     Block &teamBb = team->getRegion(0).emplaceBlock();
     b.setInsertionPointToEnd(&teamBb);
     makeOp(b, loc, "end");
@@ -741,6 +743,11 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
     b.setInsertionPointToEnd(&pBb);
     makeOp(b, loc, "end");
     b.setInsertionPoint(pBb.getTerminator());
+    if (checkWorker) {
+      Value failed = makeOp(b, loc, "host_status_nonzero", {}, {b.getI1Type()})
+                         ->getResult(0);
+      makeOp(b, loc, "host_guard_continue", {failed});
+    }
   }
 
   Value loBase = dynamic && !direct
@@ -777,13 +784,14 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
     callOps.push_back(slotStrideArgs[sIdx][dIdx]);
   auto *call = makeOp(b, loc, "host_call_owner_task", callOps, {}, callAttrs);
 
-  if (guardValues && !managed) {
+  if (guardValues && (!managed || checkWorker)) {
     auto slot = cast<BlockArgument>(lowerer.finiteView).getArgNumber();
     auto dims = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "cpu.shape").asArrayRef();
     int64_t elements = std::accumulate(dims.begin(), dims.end(), int64_t(1),
                                        std::multiplies<>());
+    auto *dispatch = checkWorker ? pOwners->getParentOp() : pOwners;
     auto type = cast<MemRefType>(fn.getArgument(slot).getType());
-    scanInvocationValues(*pOwners, *call, hostSlotArgs[slot],
+    scanInvocationValues(*dispatch, *call, hostSlotArgs[slot],
                          cast<FloatType>(type.getElementType()), elements);
   }
 

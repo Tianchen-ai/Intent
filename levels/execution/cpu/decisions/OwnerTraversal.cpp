@@ -638,7 +638,7 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
           if (selectedPanel && batch >= maximum) {
             auto engine = b.getStringAttr(selectedPanel->engine());
             auto implementation = selectedPanel->implementation(p);
-            auto base = id + "-scores-brgemm";
+            auto base = id + (selectedPanel->matrixBf16 ? "-scores-amx" : "-scores-brgemm");
             int64_t width =
                 p.services.get<intentdsl::cpu::RowMachine>()->orderedDotTokens;
             auto value = orderedValuePanel(*op, facts, *selectedPanel);
@@ -647,10 +647,12 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
               int64_t tile = width * mult;
               if (tile > selectedPanel->tokens)
                 break;
+              if (!supportsPackedValueTile(*op, facts, machine, *selectedPanel, value, batch, tile))
+                continue;
               auto scoreTile = b.getI64IntegerAttr(tile ? tile : selectedPanel->tokens);
               auto candidate =
                   base + (mult == 1 ? "" : "-" + std::to_string(tile));
-              if (!matrixOnly && mult <= 4)
+              if (!matrixOnly && !selectedPanel->matrixBf16 && mult <= 4)
                 cs.push_back({candidate,
                               "shared-interval-owners",
                               makeChoice(window, engine, scoreTile),

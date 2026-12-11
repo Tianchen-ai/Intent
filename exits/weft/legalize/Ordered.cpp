@@ -1,9 +1,13 @@
 #include "Ordered.h"
+#include "../ir/WeftTypes.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "llvm/Support/JSON.h"
+#include "Dialect.h.inc"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
@@ -49,6 +53,12 @@ llvm::Error describeWeftOrderedPackage(func::FuncOp fn, Operation &prog,
       {"domain", intentdsl::publishDomain(fn)},
       {"rows",
        llvm::json::Array{llvm::json::Object{{"grain", grain}, {"columns", 1}}}}};
+  if (prog.walk([](intentdsl::wefthost::HostOmpParallelOp op) {
+        return op->hasAttr("check_worker")
+                   ? WalkResult::interrupt()
+                   : WalkResult::advance();
+      }).wasInterrupted())
+    obj["native_worker_check"] = true;
   auto physical=*obj.getArray("abi");bool needsSlots=false;
   for(auto [i,slot]:llvm::enumerate(physical)){
     auto dtype=slot.getAsObject()->getString("dtype");Type element=getElementTypeOrSelf(fn.getArgument(i));

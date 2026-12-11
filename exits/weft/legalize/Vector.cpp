@@ -1131,13 +1131,15 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
     }
     StringRef engine = "vector";
     StringAttr implementation = rw.getStringAttr("exits/weft::weft-simd-fma");
+    bool matrixBF16 = false;
     if (brgemm) {
       auto selected = op->getAttrOfType<StringAttr>("ci.implementation");
       auto elt = left.getElementType();
+      matrixBF16 = selected && selected.getValue() == "exits/weft::weft-amx-bf16";
       if (!selected || right.getElementType() != elt ||
           !result.getElementType().isF32() || left.getDims()[0] < 8 ||
           left.getDims()[1] < 2 || left.getDims()[1] % 2 ||
-          (elt.isBF16() ? selected != "exits/weft::onednn-brgemm-bf16"
+          (elt.isBF16() ? !matrixBF16 && selected != "exits/weft::onednn-brgemm-bf16"
                         : !elt.isF16() || selected != "exits/weft::onednn-brgemm-f16"))
         return rw.notifyMatchFailure(op, "BRGEMM requires an aligned BF16 or F16 strip");
       if (auto err = profile.checkImplementation(selected.getValue())) {
@@ -1145,7 +1147,7 @@ struct ValueContraction : OpRewritePattern<vector::ContractionOp> {
         return rw.notifyMatchFailure(op, "BRGEMM engine is unavailable");
       }
       implementation = selected;
-      engine = selected.getValue().split("::").second;
+      engine = matrixBF16 ? "auto" : selected.getValue().split("::").second;
     }
     auto loc = op.getLoc();
     if (explicitPanel) {

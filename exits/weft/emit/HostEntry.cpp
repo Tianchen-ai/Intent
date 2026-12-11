@@ -285,7 +285,7 @@ void addHostEntryRules(TerminalPrinter &p) {
                c.line("int32_t status = weft_kernel_take_status(message, sizeof(message));");
                c.line("int32_t expected = 0;");
                c.line("if (status && __atomic_compare_exchange_n(&intent_status, &expected, status, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))");
-               c.line("  memcpy(intent_error, message, sizeof(intent_error));");
+               c.line("  memcpy(intent_err_buf, message, sizeof(intent_err_buf));");
                return llvm::Error::success();
              });
 
@@ -310,13 +310,13 @@ void addHostEntryRules(TerminalPrinter &p) {
           c.indent++;
           if (checked) {
             c.line("int32_t intent_status = 0;");
-            c.line("char intent_error[512] = {0};");
+            c.line("char intent_err_buf[512] = {0};");
           }
           for (const std::string &u : unused)
             c.line("(void)" + u + ";");
         } else if (at == PrintPoint::EndBlock) {
           if (checked) {
-            c.line("memcpy(g_intent_last_error, intent_error, sizeof(intent_error));");
+            c.line("memcpy(g_intent_last_error, intent_err_buf, sizeof(intent_err_buf));");
             c.line("return intent_status;");
           } else {
             c.line("return 0;");

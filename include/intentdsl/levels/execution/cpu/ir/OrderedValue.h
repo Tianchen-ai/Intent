@@ -3,6 +3,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedDot.h"
+#include "intentdsl/levels/execution/cpu/cost/PanelLayout.h"
 
 namespace intentdsl::cpu {
 // A hardware FTZ control applies to every instruction on the worker. Check
@@ -51,6 +52,21 @@ struct ProjectionOperands {
   std::optional<OrderedValuePanel> values;
   mlir::vector::ContractionOp valueContract;
 };
+// The native tile engine consumes complete, statically sized key/value panels.
+inline bool supportsPackedValueTile(mlir::Operation &space, const CallFacts &facts,
+                                    const RowMachine &machine, const OrderedDotPanel &dot,
+                                    const std::optional<OrderedValuePanel> &value,
+                                    int64_t batch, int64_t tile) {
+  if (!dot.matrixBf16) return true;
+  if (!value || value->separate || tile <= 0 || tile % 32 || dot.tokens % tile ||
+      (value->columns > 16 && value->columns % 16))
+    return false;
+  auto pack = [&](mlir::Operation *read, bool transpose) {
+    auto arg = mlir::cast<mlir::BlockArgument>(read->getOperand(0));
+    return invocationPanelElements(space, facts, machine, arg, tile, batch, transpose);
+  };
+  return pack(dot.key, true) && pack(value->read, false);
+}
 ProjectionOperands readProjectionOperands(mlir::Operation &space);
 void bindScoreProjection(mlir::Operation &space, const OrderedDotPanel &score);
 void addOrderedProjections(mlir::OpPassManager &pm,

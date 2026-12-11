@@ -91,7 +91,7 @@ static bool validContractPacking(Operation &dot, StringRef kind,
     return inType == "f16" && (packCode == 0 || packCode == 1);
   if (impl.dtype == "bf16")
     return inType == "bf16" &&
-           (impl.arrayElementThreshold ? packCode == 1 : packCode == 4);
+           (impl.arrayElementThreshold && impl.packing.empty() ? packCode == 1 : packCode == 4);
   if (impl.dtype == "s8")
     return inType == "i8" && packCode == 4;
   return false;

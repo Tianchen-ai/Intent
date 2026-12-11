@@ -119,6 +119,7 @@ def discover(scope):
         weft_ver,
         isa,
         brg,
+        bool(facts.get("amx_bf16_vnni")),
     )
 
 
@@ -137,7 +138,7 @@ class Target:
 
     def options(self, key):
         scope, self.workers = key
-        self.info, core, bits, vec_regs, max_lmul_eighths, private_stack_bytes, weft_ver, isa, brg = discover(scope)
+        self.info, core, bits, vec_regs, max_lmul_eighths, private_stack_bytes, weft_ver, isa, brg, packed_amx = discover(scope)
         prof = machine_profile(scope, self.workers, bits, self.info.arch, isa)
         prof_isa = frozenset(prof["isa_extensions"])
         ver_nums = brg.get("version") or ()
@@ -154,6 +155,7 @@ class Target:
             amx_bf16="amx-bf16" in prof_isa,
             amx_int8="amx-int8" in prof_isa,
             weft_version=weft_ver,
+            weft_amx_vnni=packed_amx,
             weft_brgemm_available=bool(brg.get("available")),
             weft_brgemm_runtime=str(brg.get("runtime", "")),
             weft_brgemm_version=".".join(str(x) for x in ver_nums),

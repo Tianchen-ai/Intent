@@ -30,7 +30,7 @@ void dialect(DialectRegistry &);
 TerminalPrinter weftTerminalPrinter();
 void registerWeftMatrixContracts(Unit &);
 void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &, int64_t,
-                                 bool);
+                                 bool, bool);
 void publishWeftABI(OpPassManager &);
 void lower(OpPassManager &, StringRef, const intentdsl::CallFacts &,
            const RecordFields &, const TargetProfile &);
@@ -156,6 +156,8 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
         p.features.insert(feat.str());
 
     auto weftVer = options.getString("weft_version").value_or("");
+    if (options.getBoolean("weft_amx_vnni").value_or(false))
+      p.features.insert("weft_amx_vnni");
     if (isWeftAtLeastV02(weftVer)) {
       p.features.insert("triton_weft_v0_2");
       if (options.getBoolean("weft_brgemm_available").value_or(false) &&
@@ -190,7 +192,10 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   caps->l2CacheBytes = options.getInteger("l2_cache_bytes").value_or(0);
   caps->panelRowSweeps = true;
   // ConvertWeftToX86::physicalType uses private arrays above 4096 elements.
-  if (p.features.count("weft_brgemm_bf16"))
+  bool packedAMX = p.features.count("amx_bf16") && p.features.count("weft_amx_vnni");
+  if (packedAMX || p.features.count("weft_brgemm_bf16"))
+    p.features.insert("weft_native_bf16_dot");
+  if (p.features.count("weft_brgemm_bf16") || packedAMX)
     caps->maxVectorElements = 4096;
   caps->orderedDotTokens = isRvv ? std::min<int64_t>(v, intentdsl::cpu::RowMachine::streamedDotTokens)
                                  : intentdsl::cpu::RowMachine::streamedDotTokens;
@@ -199,7 +204,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   if (!isRvv) {
     // A packed contraction can cover the whole task grain. The CPU decision
     // separately checks score capacity, dot depth and shared-input bounds.
-    caps->orderedMatrixOwners = p.features.count("weft_brgemm_bf16") ||
+    caps->orderedMatrixOwners = packedAMX || p.features.count("weft_brgemm_bf16") ||
                                         p.features.count("weft_brgemm_f32") ||
                                         p.features.count("weft_brgemm_f16")
                                     ? 256 : 0;
@@ -240,7 +245,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   matrix->choices = {
       {2, v, 32, v}, {4, 2 * v, 64, v}, {8, 4 * v, 128, v}, {8, 3 * v, 64, v}};
   matrix->estimate = "exits/weft::native-panels";
-  populateWeftMatrixContracts(*matrix, v, isRvv);
+  populateWeftMatrixContracts(*matrix, v, isRvv, p.features.count("weft_amx_vnni"));
   if (auto e = p.services.provide<intentdsl::cpu::MatrixMachine>(matrix))
     return e;
   if (auto e = p.services.provide<RecordFields>(std::make_shared<RecordFields>(
@@ -263,7 +268,7 @@ void bind(Unit &u) {
       "oneDNN Data Types and Floating-point Math Mode; Intel SDM TDPBF16PS and "
       "VDPBF16PS: DAZ inputs, FTZ FP32 results independent of MXCSR. RVV BF16 "
       "extension vfwmaccbf16.vv: FP32 widening FMA, IEEE subnormals.",
-      "weft_brgemm_bf16");
+      "weft_native_bf16_dot");
   intentdsl::kir::registerDotSemantics(
       u, "weft", "f16", "oneDNN data types; RISC-V V widening FMA", "source",
       "FP16 widened to FP32 for accumulation; RISC-V V §13 vector "

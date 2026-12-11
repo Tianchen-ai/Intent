@@ -123,9 +123,11 @@ std::optional<Panel> match(BlockArgument arg, ArrayRef<int64_t> dims,
           return {};
       }
       auto *dot = *sub->getResult(0).getUsers().begin();
+      auto impl = dot->getAttrOfType<StringAttr>("ci.implementation");
       if (dot->getName().stripDialect() != "task_contract" ||
           dot->getOperand(1) != sub->getResult(0) ||
-          dot->getAttrOfType<StringAttr>("engine") != "onednn-brgemm-bf16")
+          (dot->getAttrOfType<StringAttr>("engine") != "onednn-brgemm-bf16" &&
+           (!impl || impl.getValue() != "exits/weft::weft-amx-bf16")))
         return {};
       auto over = dot->getAttrOfType<DenseI64ArrayAttr>("over");
       if (!over || over.size() != 1)

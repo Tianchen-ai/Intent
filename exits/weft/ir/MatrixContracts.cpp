@@ -217,11 +217,11 @@ void registerWeftMatrixContracts(Unit &u) {
     c.minimum = Reuse::Native;
     c.operands = matrix ? "bf16 x bf16 -> f32" :
                           "f32|f16|bf16|i8 widened to f32|i32 Weft SIMD/RVV lanes";
-    c.layout = matrix ? "complete rank-two BF16 array snapshots" :
+    c.layout = matrix ? "complete BF16 arrays or [M,K/2,2] x [K/2,N,2] VNNI panels" :
                         "row-major or arbitrary strided LHS/RHS, optional [K, nr] panels";
     c.accumulator = matrix ? "f32 AMX tiles" : "f32 or si32 Weft vector/tile registers";
     c.effects = "pure local value contraction inside task.weftir";
-    c.numerical = matrix ? "Weft guarded AMX-BF16 with SIMD for exceptional values" :
+    c.numerical = matrix ? "AMX-BF16 with resolved FTZ permission or guarded IEEE fallback" :
         "IEEE-754 f32 FMA preserving subnormals, Inf, and qNaN; exact si32 MAC";
     c.estimator = u.qualify(matrix ? "amx-panels" : "native-panels");
     c.costParameters = {"vector_bits", "vector_registers", "workers"};
@@ -246,6 +246,9 @@ void registerWeftMatrixContracts(Unit &u) {
           !ftz || (!matrix && ftz.getValue()) || op->hasAttr("kir.storage") || !kind ||
           !accAttr)
         return failure();
+      if (matrix && kind.getValue() == "contract")
+        return success(eng.getValue() == "auto" && ftz.getValue() &&
+                       validPackedOrderedBrgemm(op, op->getAttrOfType<DenseI64ArrayAttr>("over")));
       if (kind.getValue() != "outer_contract")
         return failure();
       std::string accSp = formatWeftScalar(accAttr.getValue());
@@ -253,7 +256,9 @@ void registerWeftMatrixContracts(Unit &u) {
                      !llvm::all_of(op->getOperands(), [](Value operand) {
                        auto type = dyn_cast<WeftType>(operand.getType());
                        return type && type.getKind() == WeftTypeKind::Value &&
-                              type.getElementType().isBF16() && type.getDims().size() == 2;
+                              type.getElementType().isBF16() &&
+                              (type.getDims().size() == 2 ||
+                               (type.getDims().size() == 3 && type.getDims().back() == 2));
                      })))
         return failure();
       if (accSp != "f32" && accSp != "si32")
@@ -498,7 +503,7 @@ void registerWeftMatrixContracts(Unit &u) {
 }
 
 void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
-                                 bool isRvv) {
+                                 bool isRvv, bool packedBfloat) {
   m.independentPackingTeams = true;
   m.testGridColumnCount = true;
   m.nativePanelProduct = !isRvv;
@@ -510,6 +515,10 @@ void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
     m.addContract(32, 16 * v, 32, v, "exits/weft", "weft-amx-bf16",
                   "amx-panels", "bf16", 32);
     m.contracts.back().arrayElementThreshold = 4096;
+    if (packedBfloat) {
+      m.contracts.back().packing = "vnni-pack32-panels";
+      m.contracts.back().requiresContiguousLhsK = true;
+    }
     m.contracts.back().engine = intentdsl::cpu::MatrixEngine::MatrixBFloat;
     // 24 FP32 accumulators leave eight ZMM registers for broadcasts and B.
     for (auto [rows, columns] :

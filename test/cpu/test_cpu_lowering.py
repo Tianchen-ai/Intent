@@ -1136,8 +1136,8 @@ def test_weft_native_and_explicit_ieee_bf16_dot(stage, monkeypatch):
         else:
             assert 'engine = "onednn-brgemm-bf16"' not in realized
             assert "allow_subnormal_ftz = true" not in realized
-        if not (caps.get("amx_bf16") and caps.get("weft_brgemm_bf16")):
-            pytest.skip("requires AMX BF16 and oneDNN BRGEMM")
+        if not (caps.get("amx_bf16") and (caps.get("weft_brgemm_bf16") or caps.get("weft_amx_vnni"))):
+            pytest.skip("requires the packed AMX BF16 or oneDNN BF16 engine")
         from compilerinfra_bench import ProbeSpec, assert_verdict
 
         assert_verdict(

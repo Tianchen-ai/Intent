@@ -39,8 +39,11 @@ struct OrderedDotPanel {
   mlir::Operation *dot, *query, *key;
   int64_t depth, tokens;
   mlir::Type element;
+  bool matrixBf16 = false;
 
   llvm::StringRef engine() const {
+    if (matrixBf16)
+      return "weft-amx-bf16";
     if (element.isBF16())
       return "onednn-brgemm-bf16";
     return element.isF16() ? "onednn-brgemm-f16" : "onednn-brgemm-f32";
@@ -220,7 +223,17 @@ selectOrderedDot(mlir::Operation &space, const compilerinfra::TargetProfile &p,
     return {};
   if (auto err = p.checkImplementation(panel->implementation(p))) {
     llvm::consumeError(std::move(err));
-    return {};
+    if (!p.features.count("weft_amx_vnni") || !panel->element.isBF16() ||
+        panel->depth % 32 || panel->tokens % 32 || batch % 16)
+      return {};
+    auto semantics = p.semanticDefaults.find("exits/weft::bf16-dot-denormal");
+    if (semantics != p.semanticDefaults.end() && semantics->second.value == "fp32-product")
+      return {};
+    panel->matrixBf16 = true;
+    if (auto unavailable = p.checkImplementation(panel->implementation(p))) {
+      llvm::consumeError(std::move(unavailable));
+      return {};
+    }
   }
   return panel;
 }
