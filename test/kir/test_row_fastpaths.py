@@ -1,5 +1,6 @@
 """Row ownership and algebra after projecting a specialized canonical kernel."""
 import math
+import re
 
 import intentdsl as I
 import pytest
@@ -127,7 +128,10 @@ def test_token_folds(kernel, backend):
     dims = {s: 4096 if s == "V" else 32 for a in formals(kernel) for s in a["dims"]}
     shapes = [tuple(dims[s] for s in a["dims"]) for a in formals(kernel)]
     ir = compile_package(kernel, shapes, backend, dimensions=dims, through="block@decided")
-    assert 'memory = "token"' in ir
+    assert re.search(
+        r"\bblock\.owner_choice\s*=\s*#block\.owner_choice<\s*mode\s*=\s*token\s*[,>]",
+        ir,
+    )
     assert "math.log" in ir and "kir.reassociate" in ir
 
 
