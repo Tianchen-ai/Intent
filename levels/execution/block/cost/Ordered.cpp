@@ -473,6 +473,27 @@ void orderedCost(Unit &u) {
               dependency *= panels;
               e.terms["row_member_panels"] = {double(panels), "count"};
             }
+            auto memberLoops = op->getRegion(0).front().getOps<mlir::scf::ForOp>();
+            if (!op->hasAttr("block.row_projection") &&
+                llvm::hasSingleElement(memberLoops)) {
+              auto loop = *memberLoops.begin();
+              auto extent = intentdsl::block::orderedStaticLoopExtent(loop, fnOp, f);
+              if (!loop.getNumResults() && extent && *extent > 1 &&
+                  mlir::matchPattern(loop.getLowerBound(), mlir::m_Zero()) &&
+                  mlir::matchPattern(loop.getStep(), mlir::m_One()) &&
+                  llvm::any_of(loop.getBody()->getOps<mlir::memref::StoreOp>(),
+                               [&](mlir::memref::StoreOp store) {
+                                 return !store.getIndices().empty() &&
+                                        store.getIndices().back() ==
+                                            loop.getInductionVar();
+                               })) {
+                // A row publication issues all members of each packed owner.
+                // Counting only owners can put the whole grid on one SM.
+                double groups = std::ceil(double(w) * *extent / issue);
+                dependency *= std::max(1., groups / issueGroups);
+                e.terms["map_member_issue_groups"] = {groups, "count"};
+              }
+            }
             // Count serial member panels per owner tile. Narrower owner
             // tiles can cover the entire reduction and occupy more SMs.
             double memberSteps = 1.;

@@ -189,10 +189,23 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
       if (!og)
         return false;
       if (*sg == *og && stores[i].getIndices() != stores[j].getIndices()) {
-        if (stores[i].getMemRef() != stores[j].getMemRef() ||
-            stores[i].getIndices().drop_back() !=
-                stores[j].getIndices().drop_back())
+        if (stores[i].getMemRef() != stores[j].getMemRef())
           return false;
+        auto first = stores[i].getIndices().drop_back();
+        auto second = stores[j].getIndices().drop_back();
+        if (first != second) {
+          // Separate fixed coordinates of an injective view cannot overlap,
+          // regardless of which member of each slice is being stored.
+          auto view = cast<BlockArgument>(stores[i].getMemRef());
+          bool distinct = llvm::any_of(llvm::zip_equal(first, second), [](auto pair) {
+            auto [a, b] = pair;
+            auto x = getConstantIntValue(a), y = getConstantIntValue(b);
+            return x && y && *x != *y;
+          });
+          if (!distinct || !injectiveSliceLayout(fn, view, nullptr))
+            return false;
+          continue;
+        }
         auto n = getConstantIntValue(loop.getUpperBound());
         int64_t a = *memberOffset(stores[i].getIndices().back(), loop);
         int64_t d = *memberOffset(stores[j].getIndices().back(), loop);
