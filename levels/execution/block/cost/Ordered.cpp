@@ -7,8 +7,10 @@
 #include "intentdsl/levels/execution/block/ir/MappedProduct.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
+#include "intentdsl/levels/structured/shared/analysis/ReorderableReduction.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+
 using intentdsl::iblock::OwnerChoiceAttr;
 using intentdsl::iblock::OwnerMode;
 
@@ -475,20 +477,31 @@ void orderedCost(Unit &u) {
             // tiles can cover the entire reduction and occupy more SMs.
             double memberSteps = 1.;
             op->walk([&](mlir::scf::ForOp loop) {
-              if (loop.getNumResults() != 1 || !loop.getResult(0).getType().isSignlessInteger(32) ||
+              if (loop.getNumResults() != 1 ||
                   !loop.getRegionIterArgs()[0].hasOneUse() ||
                   !mlir::matchPattern(loop.getLowerBound(), mlir::m_Zero()) ||
                   !mlir::matchPattern(loop.getStep(), mlir::m_One()))
                 return;
               auto *add = loop.getBody()->getTerminator()->getOperand(0).getDefiningOp();
-              if (!add || !(mlir::isa<mlir::arith::AddIOp>(add) ||
-                  (add->getName().getStringRef() == "kir.map" &&
-                   add->getAttrOfType<mlir::StringAttr>("opcode") == "add")) ||
+              if (!add ||
                   !llvm::is_contained(add->getOperands(), loop.getRegionIterArgs()[0]) ||
                   loop.getBody()->getOps<mlir::memref::LoadOp>().empty())
                 return;
+              auto type = loop.getResult(0).getType();
+              bool integerSum =
+                  type.isSignlessInteger(32) &&
+                  (mlir::isa<mlir::arith::AddIOp>(add) ||
+                   (add->getName().getStringRef() == "kir.map" &&
+                    add->getAttrOfType<mlir::StringAttr>("opcode") == "add"));
+              bool nestedFloatSum =
+                  mlir::isa<mlir::FloatType>(type) &&
+                  loop->getParentOfType<mlir::scf::ForOp>() &&
+                  intentdsl::shared::isReorderableSum(add, loop);
+              if (!integerSum && !nestedFloatSum)
+                return;
               auto extent = intentdsl::block::orderedStaticLoopExtent(loop, fnOp, f);
-              if (extent && *extent >= 16 && *extent <= 4096) {
+              if (extent && *extent >= 16 &&
+                  *extent <= (nestedFloatSum ? INT32_MAX : 4096)) {
                 auto width = intentdsl::block::memberStripWidth(
                     loop, *op, *extent, w, ctx.target);
                 if (width >= 4)
