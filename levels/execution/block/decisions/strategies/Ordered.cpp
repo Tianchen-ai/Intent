@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/ir/OwnerChoice.h"
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
 #include "compilerinfra/Proofs.h"
@@ -18,6 +19,9 @@
 #include "mlir/Pass/Pass.h"
 using namespace mlir;
 using namespace compilerinfra;
+using intentdsl::iblock::OwnerChoiceAttr;
+using intentdsl::iblock::OwnerMode;
+
 namespace intentdsl::block {
 int64_t ownerCount(Operation *space, const CallFacts &facts) {
   auto fn = space->getParentOfType<func::FuncOp>();
@@ -36,10 +40,10 @@ int64_t ownerCount(Operation *space, const CallFacts &facts) {
 }
 
 static bool validColumnChoice(Operation *o, const TargetProfile &p,
-                              DictionaryAttr d) {
-  if (!d || d.getAs<StringAttr>("memory") != "split-column")
+                              OwnerChoiceAttr d) {
+  if (!d || d.getMode() != OwnerMode::SplitColumn)
     return false;
-  auto h = d.getAs<IntegerAttr>("height"), w = d.getAs<IntegerAttr>("width");
+  auto h = d.getHeight(), w = d.getWidth();
   auto plan = columnFold(*o, *p.services.get<CallFacts>());
   return h && w && plan &&
          fitsColumnFold(*plan, *p.services.get<OwnerMachine>(), w.getInt(),
@@ -314,7 +318,7 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
   if (owners < 0)
     return space.emitError("owner space exceeds signed index range");
   auto tile = space.getAttrOfType<IntegerAttr>("block.owner_tile");
-  auto choice = space.getAttrOfType<DictionaryAttr>("block.owner_choice");
+  auto choice = space.getAttrOfType<OwnerChoiceAttr>("block.owner_choice");
   if (phase == "formed")
     return success(!tile && !choice && !space.hasAttr("block.fold_split") &&
                    !space.hasAttr("block.column_fold"));
@@ -324,34 +328,33 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
     return success(
         !tile && choice && !space.hasAttr("block.fold_split") &&
         !space.hasAttr("block.column_fold") &&
-        legalWidth(choice.getAs<IntegerAttr>("width"), owners,
-                   choice.getAs<StringAttr>("memory") == "direct"
+        legalWidth(choice.getWidth(), owners,
+                   choice.getMode() == OwnerMode::Direct
                        ? maxDirectWidth
                        : 128) &&
-        choice.getAs<StringAttr>("memory") &&
-        (choice.getAs<StringAttr>("memory") == "direct" ||
+        (choice.getMode() == OwnerMode::Direct ||
          validColumnChoice(&space, p, choice) ||
-         (choice.getAs<StringAttr>("memory") == "scatter-fold" &&
-          choice.getAs<IntegerAttr>("split") &&
-          canSplitAtomicFold(&space, choice.getAs<IntegerAttr>("split").getInt())) ||
-         (choice.getAs<StringAttr>("memory") == "matrix-fold" &&
-          validPair(choice.getAs<IntegerAttr>("width"),
-                    choice.getAs<IntegerAttr>("span"),
-                    choice.getAs<IntegerAttr>("axis"))) ||
-         (choice.getAs<StringAttr>("memory") == "token" &&
-          choice.getAs<IntegerAttr>("span") &&
-          choice.getAs<IntegerAttr>("width").getInt() == 1 &&
-          hasParallelFold(&space, p, choice.getAs<IntegerAttr>("span").getInt())) ||
-         (choice.getAs<StringAttr>("memory") == "shared" &&
+         (choice.getMode() == OwnerMode::ScatterFold &&
+          choice.getSplit() &&
+          canSplitAtomicFold(&space, choice.getSplit().getInt())) ||
+         (choice.getMode() == OwnerMode::MatrixFold &&
+          validPair(choice.getWidth(),
+                    choice.getSpan(),
+                    choice.getAxis())) ||
+         (choice.getMode() == OwnerMode::Token &&
+          choice.getSpan() &&
+          choice.getWidth().getInt() == 1 &&
+          hasParallelFold(&space, p, choice.getSpan().getInt())) ||
+         (choice.getMode() == OwnerMode::Shared &&
           legalSharedReads(&space, p, choice)) ||
-         (choice.getAs<StringAttr>("memory") == "forward" &&
+         (choice.getMode() == OwnerMode::Forward &&
           canForwardOwners(&space, p)) ||
-         (choice.getAs<StringAttr>("memory") == "prefetch" &&
-          choice.getAs<IntegerAttr>("prefetch") &&
-          (choice.getAs<IntegerAttr>("prefetch").getInt() == 4 ||
-           choice.getAs<IntegerAttr>("prefetch").getInt() == 16) &&
+         (choice.getMode() == OwnerMode::Prefetch &&
+          choice.getPrefetch() &&
+          (choice.getPrefetch().getInt() == 4 ||
+           choice.getPrefetch().getInt() == 16) &&
           canGroupReads(&space, p,
-                        choice.getAs<IntegerAttr>("prefetch").getInt()))));
+                        choice.getPrefetch().getInt()))));
   if (auto fs = space.getAttrOfType<IntegerAttr>("block.fold_split"))
     if (!tile || !canSplitAtomicFold(&space, fs.getInt()))
       return space.emitError("invalid associative scatter fold split");
@@ -495,58 +498,58 @@ void registerOrdered(Unit &u) {
   f.verify = [](Operation *o, Attribute a,
                 const TargetProfile &p) -> llvm::Error {
     auto count = block::ownerCount(o, *p.services.get<CallFacts>());
-    auto d = dyn_cast<DictionaryAttr>(a);
+    auto d = dyn_cast<OwnerChoiceAttr>(a);
     if (block::validColumnChoice(o, p, d))
       return llvm::Error::success();
-    if (d && d.getAs<StringAttr>("memory") == "matrix-fold") {
-      auto w = d.getAs<IntegerAttr>("width"), s = d.getAs<IntegerAttr>("span"),
-           ax = d.getAs<IntegerAttr>("axis");
+    if (d && d.getMode() == OwnerMode::MatrixFold) {
+      auto w = d.getWidth(), s = d.getSpan(),
+           ax = d.getAxis();
       if (w && s && ax) {
         auto allowed = block::issueAxis(o, p, w.getInt(), s.getInt());
         if (allowed && *allowed == ax.getInt())
           return llvm::Error::success();
       }
     }
-    if (d && d.getAs<StringAttr>("memory") == "token" &&
-        d.getAs<IntegerAttr>("width") &&
-        d.getAs<IntegerAttr>("width").getInt() == 1 &&
-        d.getAs<IntegerAttr>("span") &&
-        block::hasParallelFold(o, p, d.getAs<IntegerAttr>("span").getInt()))
+    if (d && d.getMode() == OwnerMode::Token &&
+        d.getWidth() &&
+        d.getWidth().getInt() == 1 &&
+        d.getSpan() &&
+        block::hasParallelFold(o, p, d.getSpan().getInt()))
       return llvm::Error::success();
-    if (d && d.getAs<StringAttr>("memory") == "scatter-fold" &&
-        count >= 0 && block::legalWidth(d.getAs<IntegerAttr>("width"), count) &&
-        d.getAs<IntegerAttr>("split") &&
-        block::canSplitAtomicFold(o, d.getAs<IntegerAttr>("split").getInt()))
+    if (d && d.getMode() == OwnerMode::ScatterFold &&
+        count >= 0 && block::legalWidth(d.getWidth(), count) &&
+        d.getSplit() &&
+        block::canSplitAtomicFold(o, d.getSplit().getInt()))
       return llvm::Error::success();
     int64_t maxDirectW =
         block::directWidth(o, p, count);
-    if (count < 0 || !d || !d.getAs<StringAttr>("memory") ||
-        !block::legalWidth(d.getAs<IntegerAttr>("width"), count,
-                           d.getAs<StringAttr>("memory") == "direct"
+    if (count < 0 || !d ||
+        !block::legalWidth(d.getWidth(), count,
+                           d.getMode() == OwnerMode::Direct
                                ? maxDirectW
                                : 128) ||
-        !(d.getAs<StringAttr>("memory") == "direct" ||
-          (d.getAs<StringAttr>("memory") == "shared" &&
+        !(d.getMode() == OwnerMode::Direct ||
+          (d.getMode() == OwnerMode::Shared &&
            block::legalSharedReads(o, p, d)) ||
-          (d.getAs<StringAttr>("memory") == "forward" &&
+          (d.getMode() == OwnerMode::Forward &&
            block::canForwardOwners(o, p)) ||
-          (d.getAs<StringAttr>("memory") == "prefetch" &&
-           d.getAs<IntegerAttr>("prefetch") &&
-           (d.getAs<IntegerAttr>("prefetch").getInt() == 4 ||
-            d.getAs<IntegerAttr>("prefetch").getInt() == 16) &&
+          (d.getMode() == OwnerMode::Prefetch &&
+           d.getPrefetch() &&
+           (d.getPrefetch().getInt() == 4 ||
+            d.getPrefetch().getInt() == 16) &&
            block::canGroupReads(o, p,
-                                d.getAs<IntegerAttr>("prefetch").getInt()))))
+                                d.getPrefetch().getInt()))))
       return llvm::createStringError("invalid owner geometry or storage");
     return llvm::Error::success();
   };
   f.verifyCandidate = [](Operation *op, const StructuralCandidate &c,
                          const TargetProfile &profile) -> llvm::Error {
-    auto d = dyn_cast<DictionaryAttr>(c.value);
-    auto w = d ? d.getAs<IntegerAttr>("width") : IntegerAttr();
-    if (!d || !d.getAs<StringAttr>("memory"))
-      return llvm::createStringError("missing owner memory mode");
-    if (d.getAs<StringAttr>("memory") == "split-column") {
-      auto h = d.getAs<IntegerAttr>("height");
+    auto d = dyn_cast<OwnerChoiceAttr>(c.value);
+    if (!d)
+      return llvm::createStringError("expected a typed block owner choice");
+    auto w = d.getWidth();
+    if (d.getMode() == OwnerMode::SplitColumn) {
+      auto h = d.getHeight();
       if (block::validColumnChoice(op, profile, d) &&
           c.topology == "split-column-fold" &&
           c.id == "partial-" + std::to_string(h.getInt()) + "x" +
@@ -556,8 +559,8 @@ void registerOrdered(Unit &u) {
         return llvm::Error::success();
       return llvm::createStringError("invalid split column candidate");
     }
-    if (d.getAs<StringAttr>("memory") == "matrix-fold") {
-      auto span = d.getAs<IntegerAttr>("span");
+    if (d.getMode() == OwnerMode::MatrixFold) {
+      auto span = d.getSpan();
       if (w && span && c.topology == "fold-matrix-issue" &&
           c.id == "pair-" + std::to_string(w.getInt()) + "x" +
                       std::to_string(span.getInt()) &&
@@ -565,8 +568,8 @@ void registerOrdered(Unit &u) {
         return llvm::Error::success();
       return llvm::createStringError("invalid cooperative fold candidate");
     }
-    if (d.getAs<StringAttr>("memory") == "token") {
-      auto span = d.getAs<IntegerAttr>("span");
+    if (d.getMode() == OwnerMode::Token) {
+      auto span = d.getSpan();
       if (w && w.getInt() == 1 && span &&
           c.topology == "parallel-fold-contributions" &&
           c.id == "tokens-" + std::to_string(span.getInt()) &&
@@ -574,8 +577,8 @@ void registerOrdered(Unit &u) {
         return llvm::Error::success();
       return llvm::createStringError("invalid fold candidate");
     }
-    if (d.getAs<StringAttr>("memory") == "scatter-fold") {
-      auto split = d.getAs<IntegerAttr>("split");
+    if (d.getMode() == OwnerMode::ScatterFold) {
+      auto split = d.getSplit();
       if (w && split && c.topology == "parallel-scatter-fold" &&
           c.id == "scatter-" + std::to_string(w.getInt()) + "x" +
                       std::to_string(split.getInt()) &&
@@ -585,9 +588,9 @@ void registerOrdered(Unit &u) {
         return llvm::Error::success();
       return llvm::createStringError("invalid scatter fold candidate");
     }
-    bool forward = d.getAs<StringAttr>("memory") == "forward";
-    bool shared = d.getAs<StringAttr>("memory") == "shared";
-    auto fetch = d ? d.getAs<IntegerAttr>("prefetch") : IntegerAttr();
+    bool forward = d.getMode() == OwnerMode::Forward;
+    bool shared = d.getMode() == OwnerMode::Shared;
+    auto fetch = d.getPrefetch();
     if (!w ||
         c.topology != (fetch     ? "grouped-reads"
                        : shared  ? "shared-owner-reads"
@@ -618,10 +621,9 @@ void registerOrdered(Unit &u) {
       for (int64_t h : {32, 64, 128, 256, 512})
         for (int64_t w : {16, 32, 64, 128})
           if (block::fitsColumnFold(*plan, machine, w, h)) {
-            auto d = b.getDictionaryAttr(
-                {b.getNamedAttr("width", b.getI64IntegerAttr(w)),
-                 b.getNamedAttr("height", b.getI64IntegerAttr(h)),
-                 b.getNamedAttr("memory", b.getStringAttr("split-column"))});
+            auto d = OwnerChoiceAttr::get(
+                b.getContext(), OwnerMode::SplitColumn, b.getI64IntegerAttr(w),
+                b.getI64IntegerAttr(h), {}, {}, {}, {});
             cs.push_back(
                 {"partial-" + std::to_string(h) + "x" + std::to_string(w),
                  "split-column-fold",
@@ -643,10 +645,9 @@ void registerOrdered(Unit &u) {
       if (w <= 32)
         if (auto groups = o->getAttrOfType<DenseI64ArrayAttr>("block.prefetch_widths"))
           for (auto group : groups.asArrayRef()) {
-            auto d = b.getDictionaryAttr(
-                {b.getNamedAttr("width", a),
-                 b.getNamedAttr("memory", b.getStringAttr("prefetch")),
-                 b.getNamedAttr("prefetch", b.getI64IntegerAttr(group))});
+            auto d = OwnerChoiceAttr::get(b.getContext(), OwnerMode::Prefetch,
+                                          a, {}, {}, {}, {},
+                                          b.getI64IntegerAttr(group));
             cs.push_back(
                 {"prefetch" + std::to_string(group) + "-" + std::to_string(w),
                  "grouped-reads",
@@ -656,10 +657,9 @@ void registerOrdered(Unit &u) {
       for (bool local : {false, true}) {
         if (local && (!eligible || w > 8))
           continue;
-        auto d = b.getDictionaryAttr(
-            {b.getNamedAttr("width", a),
-             b.getNamedAttr("memory",
-                            b.getStringAttr(local ? "forward" : "direct"))});
+        auto mode = local ? OwnerMode::Forward : OwnerMode::Direct;
+        auto d = OwnerChoiceAttr::get(b.getContext(), mode, a,
+                                      {}, {}, {}, {}, {});
         cs.push_back({(local ? "resident-" : "owners-") + std::to_string(w),
                       local ? "resident-owner-slab" : "ordered-owner-tile",
                       d,
@@ -669,10 +669,8 @@ void registerOrdered(Unit &u) {
         for (int64_t split : {16, 64, 256, 512, 1024, 2048}) {
           if (!block::canSplitAtomicFold(o, split))
             continue;
-          auto sd = b.getDictionaryAttr(
-              {b.getNamedAttr("width", a),
-               b.getNamedAttr("memory", b.getStringAttr("scatter-fold")),
-               b.getNamedAttr("split", b.getI64IntegerAttr(split))});
+          auto sd = OwnerChoiceAttr::get(b.getContext(), OwnerMode::ScatterFold,
+                                         a, {}, {}, {}, b.getI64IntegerAttr(split), {});
           cs.push_back(
               {"scatter-" + std::to_string(w) + "x" + std::to_string(split),
                "parallel-scatter-fold",
@@ -716,9 +714,9 @@ void registerOrdered(Unit &u) {
           fn.setArgAttr(arg.getArgNumber(), "block.alias_group",
                         b.getI64IntegerAttr(*ag));
       }
-    auto d = cast<DictionaryAttr>(a);
+    auto d = cast<OwnerChoiceAttr>(a);
     o->removeAttr("block.owner_choice");
-    o->setAttr("block.owner_tile", d.getAs<IntegerAttr>("width"));
+    o->setAttr("block.owner_tile", d.getWidth());
     o->setAttr("block.owners", b.getI64IntegerAttr(block::ownerCount(o, *f)));
     // A scalar owner that sweeps members can use the launch alternatives
     // registered by the target for that single-row width. Target-specific
@@ -743,42 +741,42 @@ void registerOrdered(Unit &u) {
       if (!configs.empty())
         fn->setAttr("block.owner_native_options", b.getArrayAttr(configs));
     }
-    if (d.getAs<StringAttr>("memory") == "split-column") {
+    if (d.getMode() == OwnerMode::SplitColumn) {
       auto plan = block::columnFold(*o, *f);
       o->setAttr(
           "block.column_fold",
           b.getDenseI64ArrayAttr({plan->rows, plan->columns,
-                                  d.getAs<IntegerAttr>("height").getInt(),
-                                  d.getAs<IntegerAttr>("width").getInt()}));
+                                  d.getHeight().getInt(),
+                                  d.getWidth().getInt()}));
     }
-    if (d.getAs<StringAttr>("memory") == "scatter-fold")
-      o->setAttr("block.fold_split", d.get("split"));
-    if (d.getAs<StringAttr>("memory") == "matrix-fold")
-      o->setAttr("block.pair_axis", d.get("axis"));
-    if (d.getAs<StringAttr>("memory") == "token" ||
-        d.getAs<StringAttr>("memory") == "matrix-fold") {
-      o->setAttr("block.token_span", d.get("span"));
+    if (d.getMode() == OwnerMode::ScatterFold)
+      o->setAttr("block.fold_split", d.getSplit());
+    if (d.getMode() == OwnerMode::MatrixFold)
+      o->setAttr("block.pair_axis", d.getAxis());
+    if (d.getMode() == OwnerMode::Token ||
+        d.getMode() == OwnerMode::MatrixFold) {
+      o->setAttr("block.token_span", d.getSpan());
       if(o->hasAttr("block.pair_axis"))
-        block::partitionOwnerFolds(o,d.getAs<IntegerAttr>("axis").getInt(),d.getAs<IntegerAttr>("width").getInt(),d.getAs<IntegerAttr>("span").getInt());
+        block::partitionOwnerFolds(o,d.getAxis().getInt(),d.getWidth().getInt(),d.getSpan().getInt());
       for (auto loop : o->getRegion(0).front().getOps<scf::ForOp>())
         if (auto fold = block::analyzeFold(loop, o->hasAttr("block.pair_axis"))) {
-          loop->setAttr("block.contribution_width", d.get("span"));
+          loop->setAttr("block.contribution_width", d.getSpan());
           for (auto &op : loop.getBody()->without_terminator()) {
             if (block::rectangularTokenLoad(dyn_cast<kir::OwnerSlice>(&op), loop))
               op.setAttr("block.rectangular_tokens", b.getUnitAttr());
             if (auto page = block::alignedPageExtent(
                     dyn_cast<kir::OwnerSlice>(&op), loop, *f,
-                    d.getAs<IntegerAttr>("span").getInt()))
+                    d.getSpan().getInt()))
               op.setAttr("block.page_extent", b.getI64IntegerAttr(page));
           }
           if (o->hasAttr("block.pair_axis")) {
             if (block::countedPanel(loop, *f))
               loop->setAttr("block.counted_panels", b.getUnitAttr());
-            if (block::sharedBounds(loop, d.getAs<IntegerAttr>("axis").getInt(),
-                                    d.getAs<IntegerAttr>("width").getInt())) {
+            if (block::sharedBounds(loop, d.getAxis().getInt(),
+                                    d.getWidth().getInt())) {
               loop->setAttr("block.uniform_tokens", b.getUnitAttr());
               if (block::fullFoldPanels(
-                      loop, *f, d.getAs<IntegerAttr>("span").getInt()))
+                      loop, *f, d.getSpan().getInt()))
                 loop->setAttr("block.full_panels", b.getUnitAttr());
             } else if (llvm::any_of(
                          loop.getBody()->getTerminator()->getOperands(),
@@ -799,18 +797,18 @@ void registerOrdered(Unit &u) {
           }
         }
     }
-    if (d.getAs<StringAttr>("memory") == "shared") {
+    if (d.getMode() == OwnerMode::Shared) {
       auto reads = block::sharedReads(o, *f);
-      o->setAttr("block.group_axis", d.get("axis"));
+      o->setAttr("block.group_axis", d.getAxis());
       for (auto *s : reads->slices)
         s->setAttr("block.broadcast_read", b.getUnitAttr());
     }
-    if (d.getAs<StringAttr>("memory") == "forward") {
+    if (d.getMode() == OwnerMode::Forward) {
       o->setAttr("block.forward_slab", b.getUnitAttr());
       if (failed(block::forwardOwners(fn)))
         return llvm::createStringError("invalid forward owner plan");
     }
-    if (auto group = d.getAs<IntegerAttr>("prefetch"))
+    if (auto group = d.getPrefetch())
       if (failed(block::groupReads(fn, group.getInt(), *f)))
         return llvm::createStringError("cannot unroll selected read group");
     auto machine = p.services.get<block::OwnerMachine>();

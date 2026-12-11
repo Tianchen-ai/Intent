@@ -56,8 +56,9 @@ std::optional<IndexedRows>
 planUpdates(Operation *space, const compilerinfra::TargetProfile &profile) {
   auto caps = profile.services.get<LocalSupply>();
   auto axes = space->getAttrOfType<DenseI64ArrayAttr>("axes");
+  auto choice = space->getAttrOfType<OwnerChoiceAttr>("dsa.owner_choice");
   if (!caps || caps->consumers <= 0 || caps->alignment <= 0 ||
-      !profile.features.count("row_atomic_add") || !isDirectOwnerSupply(space) ||
+      !profile.features.count("row_atomic_add") || !choice || choice.getMode() != OwnerSupplyMode::Direct ||
       !axes || axes.asArrayRef() != ArrayRef<int64_t>{1} ||
       space->getNumOperands() != 1)
     return {};

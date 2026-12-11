@@ -299,36 +299,36 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
     return failure();
   auto &space = fn.front().front();
   if (!supplied) {
-    auto d = space.getAttrOfType<DictionaryAttr>("dsa.owner_choice");
-    if (d && d.contains("library_impl"))
-      return success(planLibrary(fn, p) == d);
-    auto b = d ? d.getAs<IntegerAttr>("bytes") : IntegerAttr();
-    auto m = d ? d.getAs<StringAttr>("mode") : StringAttr();
-    if (!b || !m)
-      return space.emitError("missing supply decision");
-    if (m == "owner-batch")
+    auto d = space.getAttrOfType<OwnerChoiceAttr>("dsa.owner_choice");
+    if (!d)
+      return space.emitError("missing typed supply decision");
+    auto m = d.getMode();
+    if (m == OwnerSupplyMode::Library)
+      return success(planLibrary(fn, p) == d.getLibraryLayout());
+    auto b = d.getBytes();
+    if (m == OwnerSupplyMode::Batch)
       return bindOwnerBatch(fn, p, d, false);
-    if (m == "private-rows") {
+    if (m == OwnerSupplyMode::PrivateRows) {
       auto plan = privateRows(fn, p);
       return success(plan && plan->bytes == b.getInt());
     }
-    if (m == "reserved-owner-tickets") {
+    if (m == OwnerSupplyMode::Tickets) {
       auto plan = ownerTicketBatch(fn, p);
       return success(plan && plan->bytes == b.getInt());
     }
-    if (m == "panel-fold") {
+    if (m == OwnerSupplyMode::PanelFold) {
       auto pf = panelFoldSupply(fn, p);
       return success(pf && b.getInt() == pf->wramBytes &&
                      fits(fn, p, b.getInt(), true));
     }
-    auto streams = m == "streamed-owner-views" ? ownerStreams(fn, p)
+    auto streams = m == OwnerSupplyMode::Streamed ? ownerStreams(fn, p)
                                                : OwnerStreams{};
     if (!fits(fn, p, b.getInt(), false))
       return space.emitError("insufficient private capacity for supply choice");
-    return success((m == "direct" && b.getInt() == 0) ||
-                   (m == "stage-slab" && b.getInt() > 0 &&
+    return success((m == OwnerSupplyMode::Direct && b.getInt() == 0) ||
+                   (m == OwnerSupplyMode::Slab && b.getInt() > 0 &&
                     b.getInt() == privateBytes(fn, p)) ||
-                   (m == "streamed-owner-views" && b.getInt() > 0 &&
+                   (m == OwnerSupplyMode::Streamed && b.getInt() > 0 &&
                     b.getInt() == streams.bytes));
   }
 
@@ -344,7 +344,7 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
     return success(choice && bytes.getInt() == 0 &&
                    space.getAttrOfType<StringAttr>("dsa.schedule") ==
                        "participant-stride" &&
-                   succeeded(bindOwnerBatch(fn, p, choice, false)) &&
+                   succeeded(bindOwnerBatch(fn, p, choice)) &&
                    succeeded(memberStorage(fn, p, false, false)));
   }
 
@@ -407,12 +407,14 @@ LogicalResult verifyOwners(func::FuncOp fn, const TargetProfile &p,
 
 namespace CI_UNIT_NAMESPACE {
 using namespace intentdsl;
+using dsa::OwnerChoiceAttr;
+using dsa::OwnerSupplyMode;
 namespace {
-StructuralCandidate batchCandidate(DictionaryAttr choice, int64_t participants) {
-  int64_t depth = choice.getAs<IntegerAttr>("depth").getInt();
-  int64_t batch = choice.getAs<IntegerAttr>("batch").getInt();
+StructuralCandidate batchCandidate(OwnerChoiceAttr choice, int64_t participants) {
+  int64_t depth = choice.getDepth().getInt();
+  int64_t batch = choice.getBatch().getInt();
   std::string topology = depth == 1 ? "direct" : "double-buffer";
-  if (choice.getAs<BoolAttr>("shared").getValue())
+  if (choice.getShared().getValue())
     topology += "-shared";
   std::string id = topology + "-" + std::to_string(participants);
   if (batch > 1)
@@ -435,37 +437,36 @@ void ownerSupply(Unit &u) {
   };
   f.verify = [](Operation *o, Attribute a,
                 const TargetProfile &p) -> llvm::Error {
-    auto d = dyn_cast<DictionaryAttr>(a);
-    if (d && d.contains("library_impl")) {
-      auto fn = o->getParentOfType<func::FuncOp>();
-      if (dsa::planLibrary(fn, p) != d)
+    auto d = dyn_cast<OwnerChoiceAttr>(a);
+    if (!d)
+      return llvm::createStringError("expected a typed DSA owner choice");
+    auto fn = o->getParentOfType<func::FuncOp>();
+    auto mode = d.getMode();
+    if (mode == OwnerSupplyMode::Library) {
+      if (dsa::planLibrary(fn, p) != d.getLibraryLayout())
         return llvm::createStringError("owner publication differs from the library ABI");
       return p.checkImplementationForOp(
-          d.getAs<StringAttr>("library_impl").getValue(), fn);
+          d.getLibraryLayout().getAs<StringAttr>("library_impl").getValue(), fn);
     }
-    auto b = d ? d.getAs<IntegerAttr>("bytes") : IntegerAttr();
-    auto fn = o->getParentOfType<func::FuncOp>();
-    auto mode = d ? d.getAs<StringAttr>("mode") : StringAttr();
-    if (!b || !mode)
-      return llvm::createStringError("missing ordered supply mode");
-    if (mode == "owner-batch") {
+    auto b = d.getBytes();
+    if (mode == OwnerSupplyMode::Batch) {
       if (failed(dsa::bindOwnerBatch(fn, p, d, false)))
         return llvm::createStringError("invalid owner batch working set");
       return llvm::Error::success();
     }
-    if (mode == "reserved-owner-tickets") {
+    if (mode == OwnerSupplyMode::Tickets) {
       auto plan = dsa::ownerTicketBatch(fn, p);
       if (!plan || b.getInt() != plan->bytes)
         return llvm::createStringError("invalid owner ticket batch");
       return llvm::Error::success();
     }
-    if (mode == "private-rows") {
+    if (mode == OwnerSupplyMode::PrivateRows) {
       auto plan = dsa::privateRows(fn, p);
       if (!plan || plan->bytes != b.getInt())
         return llvm::createStringError("invalid private row selection or scan");
       return llvm::Error::success();
     }
-    if (mode == "panel-fold") {
+    if (mode == OwnerSupplyMode::PanelFold) {
       auto pf = dsa::panelFoldSupply(fn, p);
       if (!pf || b.getInt() != pf->wramBytes ||
           !dsa::fits(fn, p, b.getInt(), true))
@@ -473,13 +474,13 @@ void ownerSupply(Unit &u) {
       return llvm::Error::success();
     }
     auto streams =
-        mode == "streamed-owner-views" ? dsa::ownerStreams(fn, p)
+        mode == OwnerSupplyMode::Streamed ? dsa::ownerStreams(fn, p)
                                        : dsa::OwnerStreams{};
     if (!dsa::fits(fn, p, b.getInt(), false) ||
-        !((mode == "direct" && !b.getInt()) ||
-          (mode == "stage-slab" && b.getInt() > 0 &&
+        !((mode == OwnerSupplyMode::Direct && !b.getInt()) ||
+          (mode == OwnerSupplyMode::Slab && b.getInt() > 0 &&
            b.getInt() == dsa::privateBytes(fn, p)) ||
-          (mode == "streamed-owner-views" && b.getInt() > 0 &&
+          (mode == OwnerSupplyMode::Streamed && b.getInt() > 0 &&
            b.getInt() == streams.bytes)))
       return llvm::createStringError(
           "insufficient private capacity or noncontiguous owner");
@@ -487,24 +488,24 @@ void ownerSupply(Unit &u) {
   };
   f.verifyCandidate = [](Operation *, const StructuralCandidate &c,
                          const TargetProfile &p) -> llvm::Error {
-    auto d = dyn_cast<DictionaryAttr>(c.value);
-    if (d && d.contains("library_impl") && c.id == "library-cnnl" &&
+    auto d = dyn_cast<OwnerChoiceAttr>(c.value);
+    if (!d)
+      return llvm::createStringError("expected a typed DSA owner choice");
+    if (d.getMode() == OwnerSupplyMode::Library && c.id == "library-cnnl" &&
         c.topology == "external-library" &&
         c.preconditions == std::vector<std::string>{"exact-library-abi"} &&
         c.implementations == std::vector<std::string>{
-            d.getAs<StringAttr>("library_impl").getValue().str()})
+            d.getLibraryLayout().getAs<StringAttr>("library_impl").getValue().str()})
       return llvm::Error::success();
-    if (d && d.getAs<StringAttr>("mode") == "owner-batch" &&
-        d.getAs<IntegerAttr>("depth") && d.getAs<IntegerAttr>("batch") &&
-        d.getAs<BoolAttr>("shared")) {
+    if (d.getMode() == OwnerSupplyMode::Batch) {
       auto expected =
           batchCandidate(d, p.services.get<dsa::LocalSupply>()->consumers);
       if (c.id == expected.id && c.topology == expected.topology &&
           c.preconditions == expected.preconditions && c.implementations.empty())
         return llvm::Error::success();
     }
-    if (!d || !d.getAs<StringAttr>("mode") ||
-        d.getAs<StringAttr>("mode") != c.id || c.topology != c.id ||
+    if (dsa::stringifyOwnerSupplyMode(d.getMode()) != c.id ||
+        c.topology != c.id ||
         c.preconditions != std::vector<std::string>{"exclusive-owner"})
       return llvm::createStringError("invalid ordered supply candidate");
     return llvm::Error::success();
@@ -519,14 +520,13 @@ void ownerSupply(Unit &u) {
       -> llvm::Expected<std::vector<StructuralCandidate>> {
     auto b = Builder(o->getContext());
     std::vector<StructuralCandidate> choices;
-    auto add = [&](std::string mode, int64_t bytes) {
-      choices.push_back(
-          {mode,
-           mode,
-           b.getDictionaryAttr(
-               {b.getNamedAttr("mode", b.getStringAttr(mode)),
-                b.getNamedAttr("bytes", b.getI64IntegerAttr(bytes))}),
-           {"exclusive-owner"}});
+    auto add = [&](OwnerSupplyMode mode, int64_t bytes) {
+      auto id = dsa::stringifyOwnerSupplyMode(mode).str();
+      choices.push_back({id, id,
+                         OwnerChoiceAttr::get(b.getContext(), mode,
+                                              b.getI64IntegerAttr(bytes),
+                                              {}, {}, {}, {}),
+                         {"exclusive-owner"}});
     };
     auto fn = o->getParentOfType<func::FuncOp>();
     if (auto plan = dsa::ownerBatchFacts(fn, p)) {
@@ -550,12 +550,11 @@ void ownerSupply(Unit &u) {
               (capacity - fixed) / (plan->stagedBytes() - fixed));
           auto addBatch = [&](int64_t batch) {
             plan->batch = batch;
-            auto d = b.getDictionaryAttr(
-                {b.getNamedAttr("mode", b.getStringAttr("owner-batch")),
-                 b.getNamedAttr("batch", b.getI64IntegerAttr(batch)),
-                 b.getNamedAttr("depth", b.getI64IntegerAttr(depth)),
-                 b.getNamedAttr("shared", b.getBoolAttr(shared)),
-                 b.getNamedAttr("bytes", b.getI64IntegerAttr(plan->stagedBytes()))});
+            auto d = OwnerChoiceAttr::get(
+                b.getContext(), OwnerSupplyMode::Batch,
+                b.getI64IntegerAttr(plan->stagedBytes()),
+                b.getI64IntegerAttr(batch), b.getI64IntegerAttr(depth),
+                b.getBoolAttr(shared), {});
             choices.push_back(batchCandidate(d, caps.consumers));
           };
           for (int64_t batch = 1; batch < maxBatch; batch *= 2)
@@ -566,24 +565,27 @@ void ownerSupply(Unit &u) {
       }
       return choices;
     }
-    add("direct", 0);
+    add(OwnerSupplyMode::Direct, 0);
     if (auto library = dsa::planLibrary(fn, p))
       choices.push_back({
-          "library-cnnl", "external-library", *library, {"exact-library-abi"},
+          "library-cnnl", "external-library",
+          OwnerChoiceAttr::get(b.getContext(), OwnerSupplyMode::Library,
+                               {}, {}, {}, {}, *library),
+          {"exact-library-abi"},
           {library->getAs<StringAttr>("library_impl").getValue().str()}});
     if (auto batch = dsa::ownerTicketBatch(fn, p))
-      add("reserved-owner-tickets", batch->bytes);
+      add(OwnerSupplyMode::Tickets, batch->bytes);
     if (auto rows = dsa::privateRows(fn, p))
-      add("private-rows", rows->bytes);
+      add(OwnerSupplyMode::PrivateRows, rows->bytes);
     if (auto bytes = dsa::privateBytes(fn, p);
         bytes && dsa::fits(fn, p, bytes))
-      add("stage-slab", bytes);
+      add(OwnerSupplyMode::Slab, bytes);
     if (auto streams = dsa::ownerStreams(fn, p);
         streams.bytes && dsa::fits(fn, p, streams.bytes))
-      add("streamed-owner-views", streams.bytes);
+      add(OwnerSupplyMode::Streamed, streams.bytes);
     if (auto pf = dsa::panelFoldSupply(fn, p);
         pf && dsa::fits(fn, p, pf->wramBytes, true))
-      add("panel-fold", pf->wramBytes);
+      add(OwnerSupplyMode::PanelFold, pf->wramBytes);
     return choices;
   };
   u.strategies.push_back({std::move(s), COMPILERINFRA_SOURCE});
@@ -594,11 +596,11 @@ void ownerSupply(Unit &u) {
   r.apply = [](Operation *o, Attribute a, const TargetProfile &p,
                RewriterBase &b) -> llvm::Error {
     auto fn = o->getParentOfType<func::FuncOp>();
-    auto d = cast<DictionaryAttr>(a);
-    if (d.contains("library_impl"))
-      return dsa::stageTransfers(fn, d, p, b);
-    auto mode = d.getAs<StringAttr>("mode");
-    auto bytes = d.getAs<IntegerAttr>("bytes");
+    auto d = cast<OwnerChoiceAttr>(a);
+    auto mode = d.getMode();
+    if (mode == OwnerSupplyMode::Library)
+      return dsa::stageTransfers(fn, d.getLibraryLayout(), p, b);
+    auto bytes = d.getBytes();
 
     auto finish = [&]() -> llvm::Error {
       auto caps = p.services.get<dsa::LocalSupply>();
@@ -610,15 +612,12 @@ void ownerSupply(Unit &u) {
       return llvm::Error::success();
     };
 
-    auto supply = dsa::symbolizeOwnerSupplyMode(mode.getValue());
-    if (!supply)
-      return llvm::createStringError("unknown ordered supply mode");
-    auto supplyAttr = dsa::OwnerSupplyModeAttr::get(o->getContext(), *supply);
+    auto supplyAttr = dsa::OwnerSupplyModeAttr::get(o->getContext(), mode);
 
-    if (mode == "owner-batch" && failed(dsa::bindOwnerBatch(fn, p, d, true)))
+    if (mode == OwnerSupplyMode::Batch && failed(dsa::bindOwnerBatch(fn, p, d, true)))
       return llvm::createStringError("cannot bind owner batch transfers");
 
-    if (mode == "panel-fold") {
+    if (mode == OwnerSupplyMode::PanelFold) {
       auto pf = dsa::panelFoldSupply(fn, p);
       if (!pf || failed(dsa::memberStorage(fn, p, true, true)))
         return llvm::createStringError("cannot place panel fold fragments");
@@ -639,14 +638,14 @@ void ownerSupply(Unit &u) {
     }
 
     auto streams =
-        mode == "streamed-owner-views" ? dsa::ownerStreams(fn, p)
+        mode == OwnerSupplyMode::Streamed ? dsa::ownerStreams(fn, p)
                                        : dsa::OwnerStreams{};
     if (failed(dsa::memberStorage(fn, p, false, true)))
       return llvm::createStringError("cannot place carried member values");
     o->setAttr("dsa.owner_bytes",
-               mode == "stage-slab" ? bytes : b.getI64IntegerAttr(0));
+               mode == OwnerSupplyMode::Slab ? bytes : b.getI64IntegerAttr(0));
     o->removeAttr("dsa.owner_choice");
-    if (mode == "streamed-owner-views") {
+    if (mode == OwnerSupplyMode::Streamed) {
       auto caps = p.services.get<dsa::LocalSupply>();
       if (o->getAttrOfType<IntegerAttr>("dsa.member_bytes").getInt() >
           std::min(caps->capacity, caps->budget) - bytes.getInt())
@@ -662,7 +661,7 @@ void ownerSupply(Unit &u) {
     o->setAttr("dsa.owner_supply", supplyAttr);
     if (auto error = finish())
       return error;
-    if (*supply == dsa::OwnerSupplyMode::Direct) {
+    if (mode == OwnerSupplyMode::Direct) {
       if (failed(dsa::materializeProductOwnerSchedule(fn, p, b)))
         return llvm::createStringError("invalid supplied matrix product");
       if (!dsa::hasOwnerSchedule(fn) &&

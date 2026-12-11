@@ -1,6 +1,7 @@
 #pragma once
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 
+namespace intentdsl::iblock { class OwnerChoiceAttr; }
 namespace intentdsl::block {
 // The owner axis divided by a constant identifies a group with identical
 // read coordinates. Only slices whose entire address is group-invariant can
@@ -12,6 +13,6 @@ struct SharedReads {
 };
 std::optional<SharedReads> sharedReads(mlir::Operation *, const CallFacts &);
 bool legalSharedReads(mlir::Operation *, const compilerinfra::TargetProfile &,
-                      mlir::DictionaryAttr);
+                      iblock::OwnerChoiceAttr);
 mlir::LogicalResult verifySharedReads(mlir::Operation *, const CallFacts &);
 } // namespace intentdsl::block

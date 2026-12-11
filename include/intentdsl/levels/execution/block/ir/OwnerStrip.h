@@ -3,8 +3,7 @@
 #include "intentdsl/levels/structured/shared/ir/OwnerStrip.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#define GET_ATTRDEF_CLASSES
-#include "intentdsl/levels/execution/block/Attrs.h.inc"
+#include "intentdsl/levels/execution/block/ir/OwnerChoice.h"
 
 namespace compilerinfra { struct TargetProfile; }
 namespace intentdsl::block {

@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/ir/OwnerChoice.h"
 #include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/execution/block/ir/AtomicFolds.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
@@ -8,6 +9,9 @@
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+using intentdsl::iblock::OwnerChoiceAttr;
+using intentdsl::iblock::OwnerMode;
+
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 void orderedCost(Unit &u) {
@@ -17,8 +21,8 @@ void orderedCost(Unit &u) {
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
           auto n = intentdsl::block::ownerCount(op, *f);
-          auto choice = mlir::cast<mlir::DictionaryAttr>(c.value);
-          auto w = choice.getAs<mlir::IntegerAttr>("width").getInt();
+          auto choice = mlir::cast<OwnerChoiceAttr>(c.value);
+          auto w = choice.getWidth().getInt();
           auto caps = ctx.target.services.get<intentdsl::block::OwnerMachine>();
           int64_t lanes = 1;
           op->walk([&](mlir::Operation *inst) {
@@ -47,12 +51,12 @@ void orderedCost(Unit &u) {
           e.terms["issue_waves"] = {waves, "count"};
           auto launch = intentdsl::quantity(ctx, "launch", "ns"),
                sync = intentdsl::quantity(ctx, "sync", "ns");
-          auto span = choice.getAs<mlir::IntegerAttr>("span");
+          auto span = choice.getSpan();
           if (auto fold = intentdsl::block::columnFold(*op, *f);
               fold && launch) {
             auto bw = intentdsl::quantity(ctx, "read_1", "B/ns");
             if (bw) {
-              auto h = choice.getAs<mlir::IntegerAttr>("height");
+              auto h = choice.getHeight();
               int64_t parts = h ? fold->rows / h.getInt() : 1;
               double groups = blocks * parts;
               double sm = std::max<int64_t>(1, f->participants);
@@ -91,7 +95,7 @@ void orderedCost(Unit &u) {
             }
           }
           bool isMatrixFoldEarly =
-              choice.getAs<mlir::StringAttr>("memory") == "matrix-fold";
+              choice.getMode() == OwnerMode::MatrixFold;
           double issueGroups = std::ceil(
               double(w) *
               (span && !isMatrixFoldEarly ? foldLanes
@@ -205,9 +209,9 @@ void orderedCost(Unit &u) {
           }
           if (sweepBytesPerOwner)
             e.terms["sweep_bytes_per_owner"] = {sweepBytesPerOwner, "B"};
-          bool isSharedMode = choice.getAs<mlir::StringAttr>("memory") == "shared";
+          bool isSharedMode = choice.getMode() == OwnerMode::Shared;
           bool isMatrixFold =
-              choice.getAs<mlir::StringAttr>("memory") == "matrix-fold";
+              choice.getMode() == OwnerMode::MatrixFold;
           double panelBytes =
               sweepBytesPerOwner * ((isSharedMode || isMatrixFold) ? blocks : n),
                  spillBytes = 0;
@@ -217,7 +221,7 @@ void orderedCost(Unit &u) {
             // than a warp's register budget add register-pressure cost.
             dependency *=
                 (1. + std::max(0., lanesPerPanel / 4096. - 1.)) / span.getInt();
-            if (choice.getAs<mlir::StringAttr>("memory") == "matrix-fold") {
+            if (choice.getMode() == OwnerMode::MatrixFold) {
               issueGroups =
                   std::ceil(double(w) / 16.) * std::ceil(double(lanes) / 32.);
               double physicalRows = std::max<int64_t>(w, 16);
@@ -336,11 +340,11 @@ void orderedCost(Unit &u) {
             }
           }
           if (auto gain = op->getAttrOfType<mlir::FloatAttr>("block.forward_candidate");
-              gain && choice.getAs<mlir::StringAttr>("memory") != "forward")
+              gain && choice.getMode() != OwnerMode::Forward)
             dependency *= gain.getValueAsDouble();
           e.terms["member_issue_groups"] = {issueGroups, "count"};
           if (intentdsl::block::canGroupReads(op, ctx.target, 4)) {
-            auto fetch = choice.getAs<mlir::IntegerAttr>("prefetch");
+            auto fetch = choice.getPrefetch();
             double span = fetch ? fetch.getInt() : 1;
             double independentLoads = 0, wordsPerStep = 0, carryWords = 0;
             double loopSteps = 16.0;
@@ -427,10 +431,10 @@ void orderedCost(Unit &u) {
             e.terms["group_input_bytes"] = {readCost, "B"};
           }
           double waveSetup = 0;
-          auto memory = choice.getAs<mlir::StringAttr>("memory");
+          auto memory = choice.getMode();
           int64_t foldExtent = intentdsl::block::atomicFoldExtent(op);
-          if (memory == "scatter-fold" || (foldExtent && memory == "direct")) {
-            auto splitAttr = choice.getAs<mlir::IntegerAttr>("split");
+          if (memory == OwnerMode::ScatterFold || (foldExtent && memory == OwnerMode::Direct)) {
+            auto splitAttr = choice.getSplit();
             int64_t split = splitAttr ? splitAttr.getInt() : 1;
             double totalBlocks = blocks * double(split);
             double residentPerSm =
@@ -457,7 +461,7 @@ void orderedCost(Unit &u) {
             readCost += atomicBytes;
             panelBytes = 0;
           }
-          if (!span && choice.getAs<mlir::StringAttr>("memory") == "direct") {
+          if (!span && choice.getMode() == OwnerMode::Direct) {
             auto fnOp = op->getParentOfType<mlir::func::FuncOp>();
             if (auto width = intentdsl::block::projectedRowStripWidth(*op, w, ctx.target);
                 width && *width) {
@@ -628,7 +632,7 @@ void orderedCost(Unit &u) {
           if (ctx.target.name == "triton" || ctx.target.name == "cutile") {
             if (auto product = intentdsl::block::mappedProductShape(*op, f)) {
               auto [rows, cols] = product->tile(w);
-              bool native = choice.getAs<mlir::StringAttr>("memory") == "direct" && rows;
+              bool native = choice.getMode() == OwnerMode::Direct && rows;
               auto stages = native ? product->k / 32 : product->k;
               dependency = stages;
               issueGroups = native ? 1. : std::max<double>(1, w / 32);

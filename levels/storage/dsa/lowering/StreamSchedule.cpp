@@ -566,14 +566,28 @@ ownerBatchFacts(func::FuncOp fn, const compilerinfra::TargetProfile &profile) {
 
 LogicalResult bindOwnerBatch(func::FuncOp fn,
                              const compilerinfra::TargetProfile &profile,
-                             DictionaryAttr choice, bool install) {
-  auto facts = ownerBatchFacts(fn, profile);
-  auto depth = choice.getAs<IntegerAttr>("depth");
-  auto batch = choice.getAs<IntegerAttr>("batch");
-  auto shared = choice.getAs<BoolAttr>("shared");
+                             DictionaryAttr choice) {
   auto bytes = choice.getAs<IntegerAttr>("bytes");
+  auto batch = choice.getAs<IntegerAttr>("batch");
+  auto depth = choice.getAs<IntegerAttr>("depth");
+  auto shared = choice.getAs<BoolAttr>("shared");
+  if (!bytes || !batch || !depth || !shared)
+    return failure();
+  return bindOwnerBatch(fn, profile,
+      OwnerChoiceAttr::get(fn.getContext(), OwnerSupplyMode::Batch,
+                           bytes, batch, depth, shared, {}), false);
+}
+
+LogicalResult bindOwnerBatch(func::FuncOp fn,
+                             const compilerinfra::TargetProfile &profile,
+                             OwnerChoiceAttr choice, bool install) {
+  auto facts = ownerBatchFacts(fn, profile);
+  auto depth = choice.getDepth();
+  auto batch = choice.getBatch();
+  auto shared = choice.getShared();
+  auto bytes = choice.getBytes();
   auto *caps = profile.services.get<LocalSupply>();
-  if (!facts || !depth || !batch || !shared || !bytes ||
+  if (!facts ||
       (depth.getInt() != 1 && (depth.getInt() != 2 || !caps->asynchronous)) ||
       batch.getInt() <= 0 || batch.getInt() > facts->owners ||
       (shared.getValue() && !llvm::any_of(facts->views, [](OwnerBatch::View v) {
@@ -602,12 +616,17 @@ LogicalResult bindOwnerBatch(func::FuncOp fn,
         {cast<BlockArgument>(view.value).getArgNumber(), view.width,
          view.invariant, view.output}));
   auto placement = b.getArrayAttr(views);
+  auto layout = b.getDictionaryAttr({
+      b.getNamedAttr("mode", b.getStringAttr(stringifyOwnerSupplyMode(choice.getMode()))),
+      b.getNamedAttr("batch", batch), b.getNamedAttr("depth", depth),
+      b.getNamedAttr("shared", shared), b.getNamedAttr("bytes", bytes),
+  });
   if (install) {
-    space.setAttr("dsa.owner_batch", choice);
+    space.setAttr("dsa.owner_batch", layout);
     space.setAttr("dsa.owner_batch_views", placement);
   }
   return success(!space.hasAttr("dsa.owner_batch") ||
-                 (space.getAttr("dsa.owner_batch") == choice &&
+                 (space.getAttr("dsa.owner_batch") == layout &&
                   space.getAttr("dsa.owner_batch_views") == placement));
 }
 

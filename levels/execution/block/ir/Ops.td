@@ -1,5 +1,5 @@
 include "mlir/IR/OpBase.td"
-include "mlir/IR/AttrTypeBase.td"
+include "intentdsl/levels/structured/shared/ir/OwnerChoice.td"
 include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.td"
@@ -8,6 +8,27 @@ def Iblock_Dialect : Dialect {
   let cppNamespace = "::intentdsl::iblock";
   let useDefaultAttributePrinterParser = 1;
 }
+def OwnerMode : I32EnumAttr<"OwnerMode", "ordered owner mapping", [
+    I32EnumAttrCase<"Direct", 0, "direct">,
+    I32EnumAttrCase<"Forward", 1, "forward">,
+    I32EnumAttrCase<"Shared", 2, "shared">,
+    I32EnumAttrCase<"Prefetch", 3, "prefetch">,
+    I32EnumAttrCase<"SplitColumn", 4, "split-column">,
+    I32EnumAttrCase<"ScatterFold", 5, "scatter-fold">,
+    I32EnumAttrCase<"MatrixFold", 6, "matrix-fold">,
+    I32EnumAttrCase<"Token", 7, "token">
+]> {
+  let cppNamespace = "::intentdsl::iblock";
+  let genSpecializedAttr = 0;
+}
+def BlockOwnerChoice : OwnerChoice<Iblock_Dialect, OwnerMode,
+    (ins "::mlir::IntegerAttr":$width,
+         OptionalParameter<"::mlir::IntegerAttr">:$height,
+         OptionalParameter<"::mlir::IntegerAttr">:$axis,
+         OptionalParameter<"::mlir::IntegerAttr">:$span,
+         OptionalParameter<"::mlir::IntegerAttr">:$split,
+         OptionalParameter<"::mlir::IntegerAttr">:$prefetch)>;
+
 def MemberStripAttr : AttrDef<Iblock_Dialect, "MemberStrip"> {
   let mnemonic = "member_strip";
   let parameters = (ins "int64_t":$width);

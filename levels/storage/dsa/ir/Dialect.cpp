@@ -41,3 +41,26 @@ void dialect(mlir::DialectRegistry &r) {
   mlir::memref::registerValueBoundsOpInterfaceExternalModels(r);
 }
 } // namespace CI_UNIT_NAMESPACE
+
+mlir::LogicalResult intentdsl::dsa::OwnerChoiceAttr::verify(
+    llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
+    OwnerSupplyMode mode, mlir::IntegerAttr bytes, mlir::IntegerAttr batch,
+    mlir::IntegerAttr depth, mlir::BoolAttr shared,
+    mlir::DictionaryAttr libraryLayout) {
+  if (!symbolizeOwnerSupplyMode(static_cast<uint32_t>(mode)))
+    return emitError() << "invalid DSA owner mode";
+  bool library = mode == OwnerSupplyMode::Library;
+  bool batched = mode == OwnerSupplyMode::Batch;
+  if (bool(bytes) == library || bool(libraryLayout) != library ||
+      bool(batch) != batched || bool(depth) != batched || bool(shared) != batched)
+    return emitError() << "owner choice fields do not match its mode";
+  for (auto field : {bytes, batch, depth})
+    if (field && !field.getType().isSignlessInteger(64))
+      return emitError() << "owner choice sizes must be i64";
+  if (library &&
+      (!libraryLayout.getAs<mlir::StringAttr>("library_impl") ||
+       !libraryLayout.getAs<mlir::StringAttr>("library_kind") ||
+       !libraryLayout.getAs<mlir::DenseI64ArrayAttr>("library_slots")))
+    return emitError() << "missing library implementation, kind, or ABI slots";
+  return mlir::success();
+}

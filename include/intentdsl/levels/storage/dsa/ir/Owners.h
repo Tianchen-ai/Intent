@@ -19,6 +19,7 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp, bool assign,
 mlir::LogicalResult scheduleStreams(mlir::func::FuncOp,
                                     const compilerinfra::TargetProfile &,
                                     int64_t privateBytes, bool install);
+class OwnerChoiceAttr;
 struct OwnerBatch {
   struct View {
     mlir::Value value;
@@ -35,7 +36,10 @@ std::optional<OwnerBatch>
 ownerBatchFacts(mlir::func::FuncOp, const compilerinfra::TargetProfile &);
 mlir::LogicalResult bindOwnerBatch(mlir::func::FuncOp,
                                    const compilerinfra::TargetProfile &,
-                                   mlir::DictionaryAttr, bool install);
+                                   mlir::DictionaryAttr);
+mlir::LogicalResult bindOwnerBatch(mlir::func::FuncOp,
+                                   const compilerinfra::TargetProfile &,
+                                   OwnerChoiceAttr, bool install);
 std::optional<OwnerBatch> readOwnerBatch(mlir::Operation &space);
 bool ownerValueDependsOn(mlir::Value v, mlir::Value target);
 

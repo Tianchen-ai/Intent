@@ -1,9 +1,13 @@
+#include "intentdsl/levels/execution/block/ir/OwnerChoice.h"
 #include "intentdsl/levels/execution/block/ir/FoldAnalysis.h"
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 using namespace mlir;
 using namespace compilerinfra;
+using intentdsl::iblock::OwnerChoiceAttr;
+using intentdsl::iblock::OwnerMode;
+
 namespace CI_UNIT_NAMESPACE {
 void registerMixedOwners(Unit &u) {
   Strategy s;
@@ -19,21 +23,18 @@ void registerMixedOwners(Unit &u) {
         if (!tile || tile.size() != 3)
           return llvm::createStringError("invalid paired fold tile");
         auto rows = tile[0], span = tile[1], axis = tile[2];
-        auto d = b.getDictionaryAttr(
-            {b.getNamedAttr("memory", b.getStringAttr("matrix-fold")),
-             b.getNamedAttr("width", b.getI64IntegerAttr(rows)),
-             b.getNamedAttr("span", b.getI64IntegerAttr(span)),
-             b.getNamedAttr("axis", b.getI64IntegerAttr(axis))});
+        auto d = OwnerChoiceAttr::get(
+            b.getContext(), OwnerMode::MatrixFold, b.getI64IntegerAttr(rows),
+            {}, b.getI64IntegerAttr(axis), b.getI64IntegerAttr(span), {}, {});
         candidates.push_back(
             {"pair-" + std::to_string(rows) + "x" + std::to_string(span),
              "fold-matrix-issue", d, {"disjoint-owners"}});
       }
     for (int span : {16, 32, 64, 128, 256, 512, 1024, 2048, 4096})
       if (intentdsl::block::hasParallelFold(o, p, span)) {
-        auto d = b.getDictionaryAttr(
-            {b.getNamedAttr("memory", b.getStringAttr("token")),
-             b.getNamedAttr("width", b.getI64IntegerAttr(1)),
-             b.getNamedAttr("span", b.getI64IntegerAttr(span))});
+        auto d = OwnerChoiceAttr::get(
+            b.getContext(), OwnerMode::Token, b.getI64IntegerAttr(1),
+            {}, {}, b.getI64IntegerAttr(span), {}, {});
         candidates.push_back({"tokens-" + std::to_string(span),
                               "parallel-fold-contributions",
                               d,
@@ -57,10 +58,9 @@ void registerMixedOwners(Unit &u) {
     if (!dot || !vectorCarry)
       return candidates;
     for (int w = 2; w <= 32; w *= 2) {
-      auto d = b.getDictionaryAttr(
-          {b.getNamedAttr("memory", b.getStringAttr("shared")),
-           b.getNamedAttr("axis", b.getI64IntegerAttr(reads->axis)),
-           b.getNamedAttr("width", b.getI64IntegerAttr(w))});
+      auto d = OwnerChoiceAttr::get(
+          b.getContext(), OwnerMode::Shared, b.getI64IntegerAttr(w),
+          {}, b.getI64IntegerAttr(reads->axis), {}, {}, {});
       if (intentdsl::block::legalSharedReads(o, p, d))
         candidates.push_back({"shared-" + std::to_string(w),
                               "shared-owner-reads",

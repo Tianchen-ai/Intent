@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/ir/OwnerChoice.h"
 #include "intentdsl/levels/execution/block/ir/SharedReads.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -101,10 +102,10 @@ std::optional<SharedReads> sharedReads(Operation *op, const CallFacts &facts) {
   return std::nullopt;
 }
 bool legalSharedReads(Operation *o, const compilerinfra::TargetProfile &p,
-                      DictionaryAttr d) {
+                      iblock::OwnerChoiceAttr d) {
   auto machine = p.services.get<OwnerMachine>();
   auto facts = p.services.get<CallFacts>();
-  auto w = d.getAs<IntegerAttr>("width"), ax = d.getAs<IntegerAttr>("axis");
+  auto w = d.getWidth(), ax = d.getAxis();
   if (!machine || machine->parallelMembers <= 1 || !facts || !w || !ax ||
       w.getInt() < 2 || w.getInt() > machine->parallelMembers ||
       !llvm::isPowerOf2_64(w.getInt()))

@@ -2,8 +2,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "llvm/ADT/TypeSwitch.h"
-#define GET_ATTRDEF_CLASSES
-#include "Attrs.h.inc"
+#include "intentdsl/levels/execution/block/ir/OwnerChoice.h"
 #define GET_ATTRDEF_CLASSES
 #include "Attrs.cpp.inc"
 #include "Dialect.cpp.inc"
@@ -11,7 +10,6 @@
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "Enums.h.inc"
 #include "Enums.cpp.inc"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
@@ -173,7 +171,10 @@ struct PanelFoldIndexedRegionModel
 } // namespace
 
 void intentdsl::iblock::IblockDialect::initialize() {
-  addAttributes<MemberStripAttr>();
+  addAttributes<
+#define GET_ATTRDEF_LIST
+#include "Attrs.cpp.inc"
+      >();
   addOperations<
 #define GET_OP_LIST
 #include "Ops.cpp.inc"
@@ -185,4 +186,22 @@ void intentdsl::iblock::IblockDialect::initialize() {
       SliceTiledAccessModel<OrderedSliceRead, false>>(*ctx);
   OrderedSliceWrite::attachInterface<
       SliceTiledAccessModel<OrderedSliceWrite, true>>(*ctx);
+}
+
+mlir::LogicalResult intentdsl::iblock::OwnerChoiceAttr::verify(
+    llvm::function_ref<mlir::InFlightDiagnostic()> emitError, OwnerMode mode,
+    mlir::IntegerAttr width, mlir::IntegerAttr height, mlir::IntegerAttr axis,
+    mlir::IntegerAttr span, mlir::IntegerAttr split, mlir::IntegerAttr prefetch) {
+  if (!symbolizeOwnerMode(static_cast<uint32_t>(mode)))
+    return emitError() << "invalid block owner mode";
+  if (!width || bool(height) != (mode == OwnerMode::SplitColumn) ||
+      bool(axis) != (mode == OwnerMode::MatrixFold || mode == OwnerMode::Shared) ||
+      bool(span) != (mode == OwnerMode::MatrixFold || mode == OwnerMode::Token) ||
+      bool(split) != (mode == OwnerMode::ScatterFold) ||
+      bool(prefetch) != (mode == OwnerMode::Prefetch))
+    return emitError() << "owner choice fields do not match its mode";
+  for (auto field : {width, height, axis, span, split, prefetch})
+    if (field && !field.getType().isSignlessInteger(64))
+      return emitError() << "owner choice fields must be i64";
+  return mlir::success();
 }

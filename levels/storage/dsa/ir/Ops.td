@@ -1,5 +1,5 @@
 include "mlir/IR/OpBase.td"
-include "mlir/IR/EnumAttr.td"
+include "intentdsl/levels/structured/shared/ir/OwnerChoice.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 
 def SupplyDialect : Dialect {
@@ -15,10 +15,18 @@ def OwnerSupplyModePrivateRows : I32EnumAttrCase<"PrivateRows", 3, "private-rows
 def OwnerSupplyModeBatch : I32EnumAttrCase<"Batch", 4, "owner-batch">;
 def OwnerSupplyModeTickets : I32EnumAttrCase<"Tickets", 5, "reserved-owner-tickets">;
 def OwnerSupplyModePanelFold : I32EnumAttrCase<"PanelFold", 6, "panel-fold">;
+def OwnerSupplyModeLibrary : I32EnumAttrCase<"Library", 7, "library-cnnl">;
 def OwnerSupplyMode : I32EnumAttr<"OwnerSupplyMode", "ordered owner supply",
-    [OwnerSupplyModeDirect, OwnerSupplyModeSlab, OwnerSupplyModeStreamed, OwnerSupplyModePrivateRows, OwnerSupplyModeBatch, OwnerSupplyModeTickets, OwnerSupplyModePanelFold]> {
+    [OwnerSupplyModeDirect, OwnerSupplyModeSlab, OwnerSupplyModeStreamed, OwnerSupplyModePrivateRows, OwnerSupplyModeBatch, OwnerSupplyModeTickets, OwnerSupplyModePanelFold, OwnerSupplyModeLibrary]> {
   let cppNamespace = "::intentdsl::dsa";
 }
+
+def DsaOwnerChoice : OwnerChoice<SupplyDialect, OwnerSupplyMode,
+    (ins OptionalParameter<"::mlir::IntegerAttr">:$bytes,
+         OptionalParameter<"::mlir::IntegerAttr">:$batch,
+         OptionalParameter<"::mlir::IntegerAttr">:$depth,
+         OptionalParameter<"::mlir::BoolAttr">:$shared,
+         OptionalParameter<"::mlir::DictionaryAttr">:$libraryLayout)>;
 
 def MemberModePoolMembers : I32EnumAttrCase<"PoolMembers", 0, "pool-members">;
 def MemberModeReduceProduct : I32EnumAttrCase<"ReduceProduct", 1, "reduce32-reuse-product">;

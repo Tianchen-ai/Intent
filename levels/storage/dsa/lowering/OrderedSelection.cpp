@@ -26,9 +26,10 @@ struct MaterializeSelection : RewritePattern {
     auto caps = profile.services.get<LocalSupply>();
     auto axes = space->getAttrOfType<DenseI64ArrayAttr>("axes");
     auto ownersAttr = space->getAttrOfType<IntegerAttr>("block.owners");
+    auto choice = space->getAttrOfType<OwnerChoiceAttr>("dsa.owner_choice");
     if (!caps || caps->alignment <= 0 || caps->consumers <= 0 ||
         !axes || axes.asArrayRef() != ArrayRef<int64_t>{0} ||
-        !isDirectOwnerSupply(space) ||
+        !choice || choice.getMode() != OwnerSupplyMode::Direct ||
         !ownersAttr || ownersAttr.getInt() <= 0)
       return failure();
     auto fn = space->getParentOfType<func::FuncOp>();

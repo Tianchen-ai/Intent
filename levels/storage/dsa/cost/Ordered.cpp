@@ -4,18 +4,20 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
 namespace CI_UNIT_NAMESPACE {
+using intentdsl::dsa::OwnerChoiceAttr;
+using intentdsl::dsa::OwnerSupplyMode;
 namespace {
 compilerinfra::CostEstimate
-costOwnerBatch(mlir::func::FuncOp fn, mlir::DictionaryAttr choice,
+costOwnerBatch(mlir::func::FuncOp fn, OwnerChoiceAttr choice,
                compilerinfra::CostContext &ctx) {
   using namespace compilerinfra;
   using namespace mlir;
   using intentdsl::quantity;
   auto plan = *intentdsl::dsa::ownerBatchFacts(fn, ctx.target);
   auto &caps = *ctx.target.services.get<intentdsl::dsa::LocalSupply>();
-  plan.batch = choice.getAs<IntegerAttr>("batch").getInt();
-  plan.depth = choice.getAs<IntegerAttr>("depth").getInt();
-  plan.shared = choice.getAs<BoolAttr>("shared").getValue();
+  plan.batch = choice.getBatch().getInt();
+  plan.depth = choice.getDepth().getInt();
+  plan.shared = choice.getShared().getValue();
   int64_t groups = llvm::divideCeil(plan.owners, plan.batch);
   int64_t active = std::min(groups, caps.consumers);
   int64_t steps = llvm::divideCeil(groups, active);
@@ -92,13 +94,14 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto fn = o->getParentOfType<mlir::func::FuncOp>();
-          auto decision = mlir::cast<mlir::DictionaryAttr>(c.value);
+          auto decision = mlir::cast<OwnerChoiceAttr>(c.value);
           auto *supply = ctx.target.services.get<intentdsl::dsa::LocalSupply>();
-          if (decision.contains("library_impl"))
+          auto mode = decision.getMode();
+          if (mode == OwnerSupplyMode::Library)
             return ctx.local(supply->ownerLibraryEstimator);
-          if (decision.getAs<mlir::StringAttr>("mode") == "owner-batch")
+          if (mode == OwnerSupplyMode::Batch)
             return costOwnerBatch(fn, decision, ctx);
-          auto b = decision.getAs<mlir::IntegerAttr>("bytes").getInt();
+          auto b = decision.getBytes().getInt();
           int reads = 0, writes = 0, slices = 0;
           int64_t foldSteps = 1;
           o->walk([&](mlir::Operation *v) {
@@ -147,7 +150,7 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
           if (auto plan = intentdsl::dsa::ownerTicketBatch(fn, ctx.target)) {
             double width = plan->width;
             double scalar = width * (reads + writes + 1);
-            double issues = c.id == "reserved-owner-tickets"
+            double issues = mode == OwnerSupplyMode::Tickets
                                 ? scalar - 2 * width +
                                       (plan->bins + 1.) / plan->rows
                                 : scalar;
@@ -183,27 +186,27 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
                 c.id != "private-rows"
                     ? double(reads + writes) * foldSteps
                     : double(plan->views.size() + plan->writes.size());
-            if (c.id == "streamed-owner-views")
+            if (mode == OwnerSupplyMode::Streamed)
               issues = reads + writes;
-            if (c.id == "private-rows" && plan->lanes > 1)
+            if (mode == OwnerSupplyMode::PrivateRows && plan->lanes > 1)
               issues = double(plan->views.size()) / plan->lanes;
             e.terms["row_transfer_issues"] = {issues, "count"};
             if (bw && lat) {
               e.timeNs = issues * *lat +
-                         (c.id == "direct" ? 4 * issues
+                         (mode == OwnerSupplyMode::Direct ? 4 * issues
                                            : 2.0 * plan->bytes / plan->lanes) /
                              *bw;
             }
             return e;
           }
           auto pf = intentdsl::dsa::panelFoldSupply(fn, ctx.target);
-          if (pf && (c.id == "panel-fold" || c.id == "direct")) {
+          if (pf && (mode == OwnerSupplyMode::PanelFold || mode == OwnerSupplyMode::Direct)) {
             double m = pf->rows;
             double transfers =
                 (pf->ownerTransferSites + pf->stripTransferSites) / m;
             double bytesPerOwner =
                 (pf->ownerTransferBytes + pf->stripTransferBytes) / m;
-            if (c.id == "direct") {
+            if (mode == OwnerSupplyMode::Direct) {
               transfers =
                   pf->ownerTransferSites + pf->stripTransferSites * pf->span;
               bytesPerOwner =
@@ -225,7 +228,7 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
           if (!streams.transfers.empty()) {
             transfers = 0;
             for (auto t : streams.transfers)
-              transfers += c.id == "streamed-owner-views"
+              transfers += mode == OwnerSupplyMode::Streamed
                                ? 1.0
                                : t.steps;
             totalBytes = streams.bytes;
