@@ -260,6 +260,19 @@ MatrixEngine matrixEngine(Operation &domain) {
       .Case("exits/mojo::avx512-bf16-dot", MatrixEngine::Bf16Dot)
       .Default(MatrixEngine::Software);
 }
+MatrixPanelKernel matrixPanelKernel(Operation &domain, const MatrixMachine *matrix) {
+  if (auto kind = domain.getAttrOfType<IntegerAttr>("cpu.matrix_panel_kernel"))
+    return static_cast<MatrixPanelKernel>(kind.getInt());
+  auto id = domain.getAttrOfType<StringAttr>("cpu.implementation");
+  if (matrix && id) {
+    auto match = llvm::find_if(matrix->contracts, [&](const auto &contract) {
+      return contract.id == id.getValue();
+    });
+    if (match != matrix->contracts.end())
+      return match->panelKernel;
+  }
+  return MatrixPanelKernel::WholeTile;
+}
 static Type brgemmElementType(StringRef name, Builder &b) {
   return llvm::StringSwitch<Type>(name)
       .Case("f32", b.getF32Type())
@@ -611,6 +624,8 @@ void matrixTasks(Unit &u) {
       op->setAttr("cpu.implementation", b.getStringAttr(impl.id));
       op->setAttr("cpu.matrix_engine",
                   b.getI32IntegerAttr(static_cast<int32_t>(impl.selectedEngine())));
+      op->setAttr("cpu.matrix_panel_kernel",
+                  b.getI32IntegerAttr(static_cast<int32_t>(impl.panelKernel)));
       if (impl.registerFma)
         op->setAttr("cpu.register_fma", b.getUnitAttr());
       staticRoutedRows = g->routed && impl.arrayElementThreshold > 0;

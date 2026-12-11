@@ -109,16 +109,6 @@ struct MatrixPackingTarget {
   }
 };
 
-struct LowerPanelOffset : OpConversionPattern<intentdsl::cpu::PanelOffset> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelOffset op, OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<AddressOp>(op, op.getType(), args.getIndices(),
-                                     op.getStridesAttr(), op.getIndexBitsAttr());
-    return success();
-  }
-};
-
 struct LowerPanelInvoke : OpConversionPattern<intentdsl::cpu::PanelInvoke> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(intentdsl::cpu::PanelInvoke op, OpAdaptor args,
@@ -162,14 +152,20 @@ struct LowerPanelWorkspaceRelease
     return success();
   }
 };
-struct LowerPanelViewPointer
-    : OpConversionPattern<intentdsl::cpu::PanelViewPointer> {
+struct LowerPanelBind : OpConversionPattern<intentdsl::cpu::BindPanel> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelViewPointer op,
+  LogicalResult matchAndRewrite(intentdsl::cpu::BindPanel op,
                                 OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
+    SmallVector<Value, 2> inputs;
+    if (!op.getPrivateBytes())
+      inputs.push_back(args.getBase());
+    if (!args.getCoordinates().empty())
+      inputs.push_back(rw.create<AddressOp>(
+          op.getLoc(), rw.getIndexType(), args.getCoordinates(),
+          op.getStridesAttr(), op.getIndexBitsAttr()));
     rw.replaceOpWithNewOp<HostViewPtrOp>(
-        op, op.getType(), args.getInputs(), op.getElementTypeAttr(),
+        op, op.getType(), inputs, op.getElementTypeAttr(),
         op.getIsConstAttr(), op.getPrivateBytesAttr(),
         op.getPrivateBytes() ? rw.getUnitAttr() : UnitAttr{});
     return success();
@@ -310,8 +306,7 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   gate.illegalOps.insert(intentdsl::cpu::Mx8StoreProduct::getOperationName().str());
   intentdsl::cpu::registerHostWorksharing<MatrixPackingTarget>(unit, gate,
                                                                "weft@realized");
-  gate.illegalOps.insert(intentdsl::cpu::PanelOffset::getOperationName().str());
-  gate.illegalOps.insert(intentdsl::cpu::PanelViewPointer::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::BindPanel::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelInvoke::getOperationName().str());
   compilerinfra::PatternContribution panelAddresses;
   panelAddresses.name = "panel-addresses";
@@ -319,7 +314,7 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   panelAddresses.kind = compilerinfra::PatternKind::Conversion;
   panelAddresses.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                                 const compilerinfra::TargetProfile &) {
-    patterns.add<LowerPanelOffset, LowerPanelViewPointer, LowerPanelInvoke>(*types,
+    patterns.add<LowerPanelBind, LowerPanelInvoke>(*types,
                                                           patterns.getContext());
   };
   unit.patterns.push_back({std::move(panelAddresses), COMPILERINFRA_SOURCE});

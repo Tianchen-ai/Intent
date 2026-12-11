@@ -555,24 +555,29 @@ void registerMatrixContracts(Unit &u) {
 }
 
 void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v) {
+  using intentdsl::cpu::MatrixPanelKernel;
   for (auto [r, c, d] : std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
            {2, v, 32}, {4, 2 * v, 64}, {8, 2 * v, 64}, {8, 4 * v, 64},
            {8, 3 * v, 128}, {12, 2 * v, 128}}) {
     m.addContract(r, c, d, v, "exits/mojo", "simd-fma", "register-block",
                   "any");
+    m.contracts.back().panelKernel = MatrixPanelKernel::RegisterBlock;
     if (!m.integerPacking.empty()) {
       m.addContract(r, c, d, v, "exits/mojo", "vnni-dot4", "register-block",
                     "vnni-dot4", 4, true, false);
       m.contracts.back().engine = intentdsl::cpu::MatrixEngine::VnniDot4;
+      m.contracts.back().panelKernel = MatrixPanelKernel::RegisterBlock;
     }
     if (v == 16 && r * c / v <= 24) {
       m.addContract(r, c, d, v, "exits/mojo", "avx512-bf16-dot",
                     "register-block", "bf16", 2, true, true);
       m.contracts.back().engine = intentdsl::cpu::MatrixEngine::Bf16Dot;
+      m.contracts.back().panelKernel = MatrixPanelKernel::RegisterBlock;
     }
   }
   m.brgemmKBlock = 512;
   m.useStreamTailSpan = true;
-  m.populateVendorBrgemmContracts("exits/mojo", "brgemm-tile", v);
+  m.populateVendorBrgemmContracts("exits/mojo", "brgemm-tile", v,
+                                   MatrixPanelKernel::PreparedBrgemm);
 }
 } // namespace CI_UNIT_NAMESPACE

@@ -181,7 +181,7 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
       }
     }
     if (hasPanelLoop(prepKind))
-      buildPanelLoop(prep, M, N, K, nr, tiles);
+      buildPanelLoop(prep, M, K, nr, tiles);
     OperationState j(loc, "cpu.join");
     j.addOperands(prep->getResult(0));
     rw.create(j);

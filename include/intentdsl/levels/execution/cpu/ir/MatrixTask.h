@@ -23,6 +23,8 @@ enum class MatrixEngine : int32_t {
   VnniDot4,
   Bf16Dot,
 };
+// Controls how the selected engine consumes a tile independently of storage.
+enum class MatrixPanelKernel { WholeTile, RegisterBlock, PreparedBrgemm };
 MatrixEngine matrixEngine(mlir::Operation &domain);
 mlir::Type brgemmElementType(mlir::Operation &domain);
 
@@ -39,6 +41,7 @@ struct MatrixImplementation {
   int64_t arrayElementThreshold = 0;
   bool registerFma = false;
   MatrixEngine engine = MatrixEngine::Software;
+  MatrixPanelKernel panelKernel = MatrixPanelKernel::WholeTile;
   MatrixEngine selectedEngine() const {
     if (brgemm)
       return MatrixEngine::Brgemm;
@@ -52,7 +55,8 @@ struct MatrixMachine {
   std::string integerPacking, estimate;
   int64_t brgemmKBlock = 0;
   bool useStreamTailSpan = false;
-  bool blockedPanelViews = false;
+  // A preparation can launch a team with its own worker count and predicate.
+  bool independentPackingTeams = false;
   bool testGridColumnCount = false;
   bool nativePanelProduct = false;
   unsigned f32OuterRegisters = 0;
@@ -77,7 +81,9 @@ struct MatrixMachine {
     contracts.push_back(std::move(impl));
   }
   void populateVendorBrgemmContracts(llvm::StringRef unitId,
-                                     llvm::StringRef est, int64_t v) {
+                                     llvm::StringRef est, int64_t v,
+                                     MatrixPanelKernel kernel = MatrixPanelKernel::WholeTile) {
+    size_t firstContract = contracts.size();
     for (auto [r, c, d] :
          std::initializer_list<std::tuple<int64_t, int64_t, int64_t>>{
              {6, 4 * v, 64}, {12, 4 * v, 64}, {8, 3 * v, 64}, {12, 3 * v, 64},
@@ -95,8 +101,11 @@ struct MatrixMachine {
       addContract(r, c, d, v, unitId, "onednn-brgemm-s8", est, "s8", 4, true,
                   false, true);
     }
+    for (auto &contract : llvm::drop_begin(contracts, firstContract))
+      contract.panelKernel = kernel;
   }
 };
+MatrixPanelKernel matrixPanelKernel(mlir::Operation &domain, const MatrixMachine *);
 void schedulePanelMaps(mlir::func::FuncOp fn);
 void materializeRegisterTile(mlir::func::FuncOp fn);
 void materializePanelPreparations(mlir::func::FuncOp fn, bool zeroTailSpan);

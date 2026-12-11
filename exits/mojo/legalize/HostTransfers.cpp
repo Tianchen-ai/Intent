@@ -12,6 +12,90 @@ using namespace mlir;
 using namespace intentdsl::rowmojo;
 
 namespace {
+struct LowerPanelBind : OpConversionPattern<intentdsl::cpu::BindPanel> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::BindPanel op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    using intentdsl::cpu::HostBuilder;
+    using Mode = intentdsl::cpu::PanelAddressMode;
+    Location loc = op.getLoc();
+    HostBuilder index(rw, loc);
+    Value base = args.getBase();
+    auto coordinates = args.getCoordinates();
+    auto strides = op.getStrides();
+    Type u8 = rw.getIntegerType(8, false);
+    auto offset = [&](Type element, Value displacement) {
+      rw.replaceOpWithNewOp<MojoHostPtrOffset>(
+          op, op.getType(), base, displacement, element, false);
+    };
+    auto linear = [&] {
+      Value result = args.getZero();
+      for (auto [coordinate, stride] : llvm::zip_equal(coordinates, strides)) {
+        if (stride) {
+          if (auto scale = coordinate.getDefiningOp<arith::MulIOp>();
+              scale && scale->hasAttr("cpu.panel_origin_scale") &&
+              scale->hasOneUse()) {
+            coordinate = index.mul(scale.getLhs(), scale.getRhs());
+            rw.eraseOp(scale);
+          }
+          result = index.add(result, index.mul(coordinate, index.index(stride)));
+        }
+      }
+      return result;
+    };
+    switch (static_cast<Mode>(op.getLayout())) {
+    case Mode::SourceBytes:
+      offset(u8, index.mul(linear(), index.index(op.getElementBytes())));
+      return success();
+    case Mode::FloatElements:
+      offset(rw.getF32Type(), linear());
+      return success();
+    case Mode::WordElements:
+      offset(rw.getIntegerType(16, false), linear());
+      return success();
+    case Mode::WholeRows:
+    case Mode::ColumnPanels: {
+      bool rows = static_cast<Mode>(op.getLayout()) == Mode::WholeRows;
+      Value panel = coordinates.back();
+      arith::DivSIOp tileIndex;
+      if (!rows)
+        tileIndex = panel.getDefiningOp<arith::DivSIOp>();
+      if (tileIndex && args.getPanelWidth())
+        panel = index.div(tileIndex.getLhs(), args.getPanelWidth());
+      if (coordinates.size() == 2)
+        panel = index.add(index.mul(coordinates.front(), args.getGroupExtent()),
+                          panel);
+      offset(rows ? Type(rw.getF32Type()) : u8,
+             index.mul(panel, index.index(op.getAddressScale())));
+      if (tileIndex && args.getPanelWidth() && tileIndex->hasOneUse()) {
+        Operation *tileWidth = tileIndex.getRhs().getDefiningOp();
+        bool dropWidth = tileWidth && tileWidth->hasOneUse();
+        rw.eraseOp(tileIndex);
+        if (dropWidth)
+          rw.eraseOp(tileWidth);
+      }
+      return success();
+    }
+    case Mode::Members:
+      offset(u8, index.mul(coordinates.front(), index.index(op.getAddressScale())));
+      return success();
+    case Mode::PrivateOutput:
+      rw.replaceOpWithNewOp<MojoHostAlloc>(
+          op, op.getType(), index.index(op.getPrivateBytes()), ValueRange{},
+          TypeAttr::get(u8), rw.getI64IntegerAttr(3), rw.getStringAttr("stack"),
+          rw.getI64IntegerAttr(1), DenseI64ArrayAttr{});
+      return success();
+    case Mode::StreamLeft:
+      rw.replaceOp(op, base);
+      return success();
+    case Mode::StreamRight:
+      offset(rw.getF32Type(), index.mul(coordinates.front(), index.index(strides.front())));
+      return success();
+    }
+    return rw.notifyMatchFailure(op, "unknown panel storage layout");
+  }
+};
+
 struct LowerPanelInvoke : OpConversionPattern<intentdsl::cpu::PanelInvoke> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(intentdsl::cpu::PanelInvoke op, OpAdaptor args,
@@ -320,6 +404,7 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   };
   unit.patterns.push_back({std::move(hostSchedule), COMPILERINFRA_SOURCE});
   gate.illegalOps.insert(PanelInvoke::getOperationName().str());
+  gate.illegalOps.insert(BindPanel::getOperationName().str());
   gate.illegalOps.insert(BrgemmPlanDecl::getOperationName().str());
   gate.illegalOps.insert(BrgemmLookup::getOperationName().str());
   gate.illegalOps.insert(BrgemmMarkRows::getOperationName().str());
@@ -330,7 +415,7 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   calls.kind = compilerinfra::PatternKind::Conversion;
   calls.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                       const compilerinfra::TargetProfile &) {
-    patterns.add<LowerPanelInvoke, LowerBrgemmPlanDecl, LowerBrgemmLookup,
+    patterns.add<LowerPanelBind, LowerPanelInvoke, LowerBrgemmPlanDecl, LowerBrgemmLookup,
                  LowerBrgemmSelect,
                  intentdsl::cpu::detail::LowerPackingPrimitive<BrgemmMarkRows,
                                                                MojoHostBrgemmMarkRows>>(

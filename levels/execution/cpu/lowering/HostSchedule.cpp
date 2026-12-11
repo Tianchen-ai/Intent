@@ -52,6 +52,86 @@ LogicalResult bindHostPreparations(
   }
   return success();
 }
+
+// A group of column panels lives across all row tiles on its owning worker.
+struct StreamedTile {
+  Value left, right, accumulator;
+  Value rowOrdinal, columnBegin, columnOrdinal, row, liveRows;
+  Block *columns;
+};
+
+struct StreamPanelBounds {
+  Value zero, one, rows, columns, depth, rowStep, columnStep;
+  Value rowTiles, columnTiles;
+};
+
+FailureOr<StreamedTile> streamPanelTiles(
+    OpBuilder &b, HostBuilder &host, Operation *task, const MatrixBuffers &buffers,
+    ValueRange arguments, StreamPanelBounds bounds, bool reduceStatus,
+    int64_t accumulatorSize) {
+  auto &domain = task->getRegion(0).front().front();
+  Location loc = task->getLoc();
+  auto [zero, one, M, N, K, mr, nr, mb, nc] = bounds;
+  auto size = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+  int64_t group = domain.getAttrOfType<IntegerAttr>("cpu.stream_panel_group").getInt();
+  auto slot = [&](Operation *prep) {
+    return arguments[cast<BlockArgument>(prep->getOperand(0)).getArgNumber()];
+  };
+  auto intervals = bindHostThreadPartition(b, task, mb, nc, zero, one);
+  auto allocate = [&](int64_t elements, int64_t workspaceSlot) {
+    return host.allocate(host.index(elements), b.getF32Type(), workspaceSlot,
+                         "tls", 4, reduceStatus ? std::nullopt
+                                                 : std::optional(elements));
+  };
+  Value right = allocate(group * size[2] * tile[1], 1);
+  Value left = allocate(tile[0] * readPackedPanelGeometry(domain).lhsRowStride, 0);
+  Value accumulator;
+  if (accumulatorSize)
+    accumulator = host.allocate(host.index(accumulatorSize), b.getF32Type(),
+                                3, "stack", 4);
+  using Pred = arith::CmpIPredicate;
+  Value ready;
+  if (reduceStatus) {
+    ready = host.bitAnd(
+        host.bitAnd(b.create<HostWorkerOk>(loc, b.getI1Type()).getOk(),
+                    b.create<HostPointerValid>(loc, b.getI1Type(), right).getValid()),
+        b.create<HostPointerValid>(loc, b.getI1Type(), left).getValid());
+  } else {
+    ready = host.bitAnd(host.cmp(Pred::ne, right, zero),
+                        host.cmp(Pred::ne, left, zero));
+  }
+  host.enter(host.guard(ready));
+  Block *groups = host.loop(intervals[0], intervals[1], host.index(group));
+  host.enter(groups);
+  Value begin = groups->getArgument(0);
+  Value end = host.min(host.add(begin, host.index(group)), intervals[1]);
+  if (failed(inlinePanelLoop(b, *buffers.streamRight, slot(buffers.streamRight),
+                             right, {begin, zero, one, end, N, K, nr, nc}, 1)))
+    return failure();
+  auto skipFailed = [&] {
+    Value failed = reduceStatus
+                       ? host.logicalNot(b.create<HostWorkerOk>(loc, b.getI1Type()).getOk())
+                       : b.create<HostErrorPending>(loc, b.getI1Type()).getPending();
+    b.create<HostContinueIf>(loc, failed);
+  };
+  host.enter(groups);
+  Block *rows = host.loop(zero, mb, one);
+  host.enter(rows);
+  Value ri = rows->getArgument(0);
+  skipFailed();
+  Value row = host.mul(ri, mr);
+  Value liveRows = host.min(host.sub(M, row), mr);
+  if (failed(inlinePanelLoop(b, *buffers.streamLeft, slot(buffers.streamLeft),
+                             left, {row, zero, one, liveRows, N, K, nr, nc}, 1)))
+    return failure();
+  host.enter(rows);
+  Block *columns = host.loop(begin, end, one);
+  host.enter(columns);
+  skipFailed();
+  return StreamedTile{left, right, accumulator, ri, begin,
+                      columns->getArgument(0), row, liveRows, columns};
+}
 } // namespace
 
 MatrixJobCounts matrixJobCounts(Operation &domain) {
@@ -62,53 +142,88 @@ MatrixJobCounts matrixJobCounts(Operation &domain) {
   return {rows, columns, size[3] * rows * columns};
 }
 
-LogicalResult materializeValuePanelHost(func::FuncOp fn) {
-  auto *task = findMatrixTask(fn);
-  if (!task)
-    return success();
-  Block &taskBody = task->getRegion(0).front();
-  Operation &domain = taskBody.front();
-  if (!domain.hasAttr("cpu.implementation") ||
-      !taskBody.getOps<HostSchedule>().empty())
-    return success();
+namespace {
+unsigned slotOf(Value value) {
+  return cast<BlockArgument>(value).getArgNumber();
+}
 
-  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
-  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+struct MatrixHostSchedule {
+  MatrixHostSchedule(func::FuncOp fn, Operation *task)
+      : fn(fn), task(task), taskBody(task->getRegion(0).front()),
+        domain(taskBody.front()), buffers(fn), b(taskBody.getTerminator()),
+        hBb(b.create<HostSchedule>(loc).getBody().emplaceBlock()) {
+    for (unsigned i = 0; i < fn.getNumArguments(); ++i)
+      hostArgs.push_back(hBb.addArgument(b.getIndexType(), loc));
+    workersVal = hBb.addArgument(b.getIndexType(), loc);
+    b.setInsertionPointToEnd(&hBb);
+    b.create<end>(loc);
+    llvm::append_range(views, taskBody.getOps<PanelView>());
+    if (windowed) {
+      auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slotOf(dstArg), "cpu.shape");
+      headExt = std::max<int64_t>(1, shape[2]);
+      chunkExt = std::max<int64_t>(1, shape[1]);
+    }
+    host.enter(&hBb);
+    z0 = host.index(0);
+    c1 = host.index(1);
+    M_v = host.index(M);
+    N_v = host.index(N);
+    K_v = host.index(K);
+    G_v = host.index(G);
+    mr_v = host.index(mr);
+    nr_v = host.index(nr);
+    mb_v = host.index(mbStatic);
+    nc_v = host.index(ncStatic);
+    jobs_v = host.index(jobsStatic);
+    workspace = buffers.bindWorkspace(b);
+  }
+
+  LogicalResult scheduleWithIndependentPacking();
+  LogicalResult scheduleWithCooperativePacking();
+
+  func::FuncOp fn;
+  Operation *task;
+  Block &taskBody;
+  Operation &domain;
+  MatrixBuffers buffers;
+  Location loc = fn.getLoc();
+  OpBuilder b;
+  Block &hBb;
+  HostBuilder host{b, loc};
+  SmallVector<PanelView> views;
+  SmallVector<Value> hostArgs;
+  Value workersVal;
+  MatrixWorkspace workspace;
+
+  ArrayRef<int64_t> extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
+  ArrayRef<int64_t> tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
   int64_t M = extents[0], N = extents[1], K = extents[2], G = extents[3];
   int64_t mr = tile[0], nr = tile[1];
-  auto geometry = readPackedPanelGeometry(domain);
-  auto engine = matrixEngine(domain);
-  bool usesBrgemm = engine == MatrixEngine::Brgemm;
-  bool matrixBF16 = engine == MatrixEngine::MatrixBFloat;
-  bool routed = domain.hasAttr("cpu.route_storage");
-  bool padRoutedRows = routed && matrixBF16;
-  auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] =
-      matrixRouting(domain);
-  bool grouped = offsetsSlot >= 0;
-  auto slotOf = [](Value v) { return cast<BlockArgument>(v).getArgNumber(); };
+  MatrixJobCounts counts = matrixJobCounts(domain);
+  int64_t mbStatic = counts.rows, ncStatic = counts.columns, jobsStatic = counts.jobs;
+  Value z0, c1, M_v, N_v, K_v, G_v, mr_v, nr_v, mb_v, nc_v, jobs_v;
+
   Value dstArg = domain.getOperand(0);
-  auto argShape = [&](unsigned slot) {
-    return fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "cpu.shape");
-  };
+  bool routed = domain.hasAttr("cpu.route_storage");
   bool windowed = isa<MatrixWindowContract>(calculation(domain));
-  MatrixBuffers buffers(fn);
+  bool useTlsPanelStream = domain.hasAttr("cpu.stream_panel_group");
+  bool usesBrgemm = matrixEngine(domain) == MatrixEngine::Brgemm;
+  MatrixRouting routing = matrixRouting(domain);
+  int64_t offsetsSlot = routing.offsetsSlot, offsetsStride = routing.offsetsStride;
+  int64_t routesSlot = routing.routesSlot, routesStride = routing.routesStride;
+  int64_t multiplicity = routing.multiplicity;
+  bool grouped = routing.offsetsSlot >= 0;
+  int64_t headExt = 1, chunkExt = 1;
+  Type i32Ty = b.getI32Type(), f32Ty = b.getF32Type();
+};
 
-  Location loc = fn.getLoc();
-  auto *ctx = fn.getContext();
-  OpBuilder b(taskBody.getTerminator());
-  auto schedule = b.create<HostSchedule>(loc);
-  Block &hBb = schedule.getBody().emplaceBlock();
-  SmallVector<Value> hostArgs;
-  for (unsigned i = 0; i < fn.getNumArguments(); ++i)
-    hostArgs.push_back(hBb.addArgument(b.getIndexType(), loc));
-  Value workersVal = hBb.addArgument(b.getIndexType(), loc);
-  b.setInsertionPointToEnd(&hBb);
-  b.create<end>(loc);
-  Type f32Ty = b.getF32Type(), i32Ty = b.getI32Type();
-
-  HostBuilder host(b, loc);
-
-  Type u16Ty = IntegerType::get(ctx, 16, IntegerType::Unsigned);
+LogicalResult MatrixHostSchedule::scheduleWithIndependentPacking() {
+  bool matrixBF16 = matrixEngine(domain) == MatrixEngine::MatrixBFloat;
+  bool padRoutedRows = routed && matrixBF16;
+  int64_t tlsCg = useTlsPanelStream
+                      ? domain.getAttrOfType<IntegerAttr>("cpu.stream_panel_group").getInt()
+                      : 0;
+  Type u16Ty = IntegerType::get(b.getContext(), 16, IntegerType::Unsigned);
 
   auto emitDef = [&](Value input, int64_t bound, bool mutableValue = false) -> Value {
     auto old = input.getDefiningOp<HostIndexVar>();
@@ -123,21 +238,6 @@ LogicalResult materializeValuePanelHost(func::FuncOp fn) {
     b.create<HostContinueIf>(loc, pending.getPending());
   };
 
-  auto *tlsLhsPrep = buffers.streamLeft, *tlsRhsPrep = buffers.streamRight;
-  auto [mbStatic, ncStatic, jobsStatic] = matrixJobCounts(domain);
-  auto stream = domain.getAttrOfType<IntegerAttr>("cpu.stream_panel_group");
-  bool useTlsPanelStream = bool(stream);
-  int64_t tlsCg = stream ? stream.getInt() : 0;
-
-  host.enter(&hBb);
-  Value z0 = host.index(0), c1 = host.index(1);
-  Value M_v = host.index(M), N_v = host.index(N), K_v = host.index(K),
-        G_v = host.index(G);
-  Value mr_v = host.index(mr), nr_v = host.index(nr);
-  Value mb_v = host.index(mbStatic), nc_v = host.index(ncStatic),
-        jobs_v = host.index(jobsStatic);
-
-  auto workspace = buffers.bindWorkspace(b);
   Value routedTailBuffer;
   constexpr int64_t tailSlot = 3;
   if (padRoutedRows)
@@ -175,13 +275,6 @@ LogicalResult materializeValuePanelHost(func::FuncOp fn) {
           K, nr, true, fuseHostParallel)))
     return failure();
 
-  int64_t headExt = 1, chunkExt = 1;
-  if (windowed) {
-    auto outSh = argShape(slotOf(dstArg));
-    headExt = std::max<int64_t>(1, outSh[2]);
-    chunkExt = std::max<int64_t>(1, outSh[1]);
-  }
-
   host.enter(teamRootBb);
   auto extentHi = [](int64_t e) -> int64_t {
     return e < 0 ? -1 : (e == 0 ? 0 : e - 1);
@@ -193,46 +286,18 @@ LogicalResult materializeValuePanelHost(func::FuncOp fn) {
   Value tlsATileBuf, tlsBGrpBuf;
   Value vG, vC, vR, vCiLocal, vEnd;
   if (useTlsPanelStream) {
-    int64_t ldaPad = geometry.lhsRowStride;
     Value ntVal = host.min(nc_v, workersVal);
     tlsParBb = host.team(ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1),
                         usesBrgemm, matrixBF16);
     host.enter(tlsParBb);
-    auto intervals = bindHostThreadPartition(
-        b, task, mb_v, nc_v, z0, c1);
-    Value c0_t = intervals[0], c1_t = intervals[1];
-    tlsBGrpBuf = host.allocate(host.index(tlsCg * K * nr), f32Ty, 1, "tls", 4,
-                               tlsCg * K * nr);
-    tlsATileBuf =
-        host.allocate(host.index(mr * ldaPad), f32Ty, 0, "tls", 4, mr * ldaPad);
-    Block *okIf = host.guard(
-        host.bitAnd(host.cmp(arith::CmpIPredicate::ne, tlsBGrpBuf, z0),
-                    host.cmp(arith::CmpIPredicate::ne, tlsATileBuf, z0)));
-    host.enter(okIf);
-    Block *cbBb = host.loop(c0_t, c1_t, host.index(tlsCg));
-    host.enter(cbBb);
-    Value cbIv = cbBb->getArgument(0);
-    Value ceVal = host.min(host.add(cbIv, host.index(tlsCg)), c1_t);
-    if (failed(inlinePanelLoop(
-            b, *tlsRhsPrep, hostArgs[slotOf(tlsRhsPrep->getOperand(0))],
-            tlsBGrpBuf, {cbIv, z0, c1, ceVal, N_v, K_v, nr_v, nc_v}, 1)))
+    auto streamed = streamPanelTiles(
+        b, host, task, buffers, hostArgs, {z0, c1, M_v, N_v, K_v, mr_v, nr_v, mb_v, nc_v},
+        false, 0);
+    if (failed(streamed))
       return failure();
-    host.enter(cbBb);
-    Block *riBb = host.loop(z0, mb_v, c1);
-    host.enter(riBb);
-    Value riIv = riBb->getArgument(0);
-    emitGuardStatus();
-    Value rW = host.mul(riIv, mr_v);
-    Value RW = host.min(host.sub(M_v, rW), mr_v);
-    if (failed(inlinePanelLoop(
-            b, *tlsLhsPrep, hostArgs[slotOf(tlsLhsPrep->getOperand(0))],
-            tlsATileBuf, {rW, z0, c1, RW, N_v, K_v, nr_v, nc_v}, 1)))
-      return failure();
-    host.enter(riBb);
-    Block *ciBb = host.loop(cbIv, ceVal, c1);
-    host.enter(ciBb);
-    Value ciIv = ciBb->getArgument(0);
-    emitGuardStatus();
+    auto [aTile, bGroup, accumulator, riIv, cbIv, ciIv, row, liveRows, columns] = *streamed;
+    tlsATileBuf = aTile;
+    tlsBGrpBuf = bGroup;
     vG = emitDef(z0, 0);
     vC = emitDef(host.mul(ciIv, nr_v), extentHi(N));
     vR = emitDef(host.mul(riIv, mr_v), extentHi(M));
@@ -387,55 +452,10 @@ LogicalResult materializeValuePanelHost(func::FuncOp fn) {
   return success();
 }
 
-LogicalResult materializePointerPanelHost(func::FuncOp fn) {
-  auto *task = findMatrixTask(fn);
-  if (!task)
-    return success();
-  Block &taskBody = task->getRegion(0).front();
-  Operation &domain = taskBody.front();
-  if (!domain.hasAttr("cpu.implementation") ||
-      !taskBody.getOps<HostSchedule>().empty())
-    return success();
-
-  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
-  auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
-  int64_t M = extents[0], N = extents[1], K = extents[2], G = extents[3];
-  int64_t mr = tile[0], nr = tile[1];
-  auto geometry = readPackedPanelGeometry(domain);
-  bool usesBrgemm = matrixEngine(domain) == MatrixEngine::Brgemm;
+LogicalResult MatrixHostSchedule::scheduleWithCooperativePacking() {
   auto kBlock = domain.getAttrOfType<IntegerAttr>("cpu.k_block");
   bool useKcMacro = bool(kBlock);
   int64_t kBrgemmKc = kBlock ? kBlock.getInt() : K;
-  bool routed = domain.hasAttr("cpu.route_storage");
-  auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] =
-      matrixRouting(domain);
-  bool grouped = offsetsSlot >= 0;
-  auto slotOf = [](Value v) { return cast<BlockArgument>(v).getArgNumber(); };
-  Value dstArg = domain.getOperand(0);
-  auto argShape = [&](unsigned slot) {
-    return fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "cpu.shape");
-  };
-  bool windowed = isa<MatrixWindowContract>(calculation(domain));
-  MatrixBuffers buffers(fn);
-  SmallVector<PanelView> views;
-  llvm::append_range(views, taskBody.getOps<PanelView>());
-
-  Location loc = fn.getLoc();
-  OpBuilder b(taskBody.getTerminator());
-  auto schedule = b.create<HostSchedule>(loc);
-  Block &hBb = schedule.getBody().emplaceBlock();
-  SmallVector<Value> hostArgs;
-  for (unsigned i = 0; i < fn.getNumArguments(); ++i)
-    hostArgs.push_back(hBb.addArgument(b.getIndexType(), loc));
-  Value workersVal = hBb.addArgument(b.getIndexType(), loc);
-  b.setInsertionPointToEnd(&hBb);
-  b.create<end>(loc);
-
-  HostBuilder host(b, loc);
-
-  Type f32Ty = b.getF32Type();
-  Type i32Ty = b.getI32Type();
-
   auto switchBrgemmContext = [&](Value rows, Value cols, Value reductionOffset = {},
                                 bool enterOnce = false) -> Value {
     return b.create<BrgemmSelect>(
@@ -447,21 +467,6 @@ LogicalResult materializePointerPanelHost(func::FuncOp fn) {
     b.create<HostContinueIf>(loc, host.logicalNot(ok));
   };
 
-  auto *tlsLhsPrep = buffers.streamLeft, *tlsRhsPrep = buffers.streamRight;
-  auto [mbStatic, ncStatic, jobsStatic] = matrixJobCounts(domain);
-  auto stream = domain.getAttrOfType<IntegerAttr>("cpu.stream_panel_group");
-  bool useTlsPanelStream = bool(stream);
-  int64_t tlsCg = stream ? stream.getInt() : 0;
-
-  host.enter(&hBb);
-  Value z0 = host.index(0), c1 = host.index(1);
-  Value M_v = host.index(M), N_v = host.index(N), K_v = host.index(K),
-        G_v = host.index(G);
-  Value mr_v = host.index(mr), nr_v = host.index(nr);
-  Value mb_v = host.index(mbStatic), nc_v = host.index(ncStatic),
-        jobs_v = host.index(jobsStatic);
-
-  auto workspace = buffers.bindWorkspace(b);
 
   host.enter(&hBb);
   if (usesBrgemm)
@@ -470,12 +475,6 @@ LogicalResult materializePointerPanelHost(func::FuncOp fn) {
         grouped ? hostArgs[offsetsSlot] : Value{}, workspace.heapBuffers);
 
   host.enter(&hBb);
-  int64_t headExt = 1, chunkExt = 1;
-  if (windowed) {
-    auto outSh = argShape(slotOf(dstArg));
-    headExt = std::max<int64_t>(1, outSh[2]);
-    chunkExt = std::max<int64_t>(1, outSh[1]);
-  }
   Block *jobsIf = host.guard(host.cmp(arith::CmpIPredicate::sgt, jobs_v, z0));
   host.enter(jobsIf);
   Value ntVal;
@@ -523,6 +522,18 @@ LogicalResult materializePointerPanelHost(func::FuncOp fn) {
                                 extCVal);
   };
 
+  auto bindPanelSlots = [&](HostCoordEnv &env, Value lastK = {},
+                            int64_t lastRight = 0) {
+    SmallVector<Value> parameters;
+    for (size_t i = 0; i < views.size(); ++i) {
+      Value offset;
+      if (lastK)
+        offset = i == 0 ? lastK : i == 1 ? host.index(lastRight) : Value{};
+      parameters.push_back(emitViewPtrVal(i, env, offset));
+    }
+    return parameters;
+  };
+
   host.enter(parBb);
   Value brgScratchVal;
   if (usesBrgemm) {
@@ -536,84 +547,43 @@ LogicalResult materializePointerPanelHost(func::FuncOp fn) {
     b.create<BrgemmContextBegin>(loc);
   }
 
+  auto accumulatePrefix = [&](HostCoordEnv &tile, Value lastK, Value output,
+                              int64_t ldb, bool enterOnce) {
+    Block *k0Bb = host.loop(z0, lastK, host.index(kBrgemmKc));
+    host.enter(k0Bb);
+    Value k0 = k0Bb->getArgument(0);
+    Value lhs = emitViewPtrVal(0, tile);
+    Value aSub = host.address(f32Ty, true, lhs, k0);
+    Value rhs = emitViewPtrVal(1, tile);
+    Value bSub = host.address(f32Ty, true, rhs, host.mul(k0, host.index(ldb)));
+    Value handle = switchBrgemmContext(tile.R, tile.C, k0, enterOnce);
+    b.create<BrgemmAccumulate>(loc, TypeRange{},
+        ValueRange{handle, aSub, bSub, output, brgScratchVal});
+  };
+
   if (useTlsPanelStream) {
-    int64_t ldaPad = geometry.lhsRowStride;
     int64_t ldb = views[1].getStrides()[0];
     int64_t kLastStatic = ((K - 1) / kBrgemmKc) * kBrgemmKc;
-    auto intervals = bindHostThreadPartition(
-        b, task, mb_v, nc_v, z0, c1);
-    Value c0t = intervals[0], c1t = intervals[1];
-    Value bGrpBuf =
-        host.allocate(host.index(tlsCg * K * nr), f32Ty, 1, "tls", 4);
-    Value aTileBuf = host.allocate(host.index(mr * ldaPad), f32Ty, 0, "tls", 4);
-    Value cMacroBuf;
-    if (useKcMacro)
-      cMacroBuf = host.allocate(host.index(mr * nr), f32Ty, 3, "stack", 4);
-    Value okCond = host.bitAnd(
-        host.bitAnd(b.create<HostWorkerOk>(loc, b.getI1Type())->getResult(0),
-                    b.create<HostPointerValid>(loc, b.getI1Type(), bGrpBuf)
-                        ->getResult(0)),
-        b.create<HostPointerValid>(loc, b.getI1Type(), aTileBuf)->getResult(0));
-    Block *okIf = host.guard(okCond);
-    host.enter(okIf);
-    Block *cbBb = host.loop(c0t, c1t, host.index(tlsCg));
-    host.enter(cbBb);
-    Value cbIv = cbBb->getArgument(0);
-    Value ceV = host.min(host.add(cbIv, host.index(tlsCg)), c1t);
-    if (failed(inlinePanelLoop(
-            b, *tlsRhsPrep, hostArgs[slotOf(tlsRhsPrep->getOperand(0))],
-            bGrpBuf, {cbIv, z0, c1, ceV, N_v, K_v, nr_v, nc_v}, 1)))
+    auto streamed = streamPanelTiles(
+        b, host, task, buffers, hostArgs, {z0, c1, M_v, N_v, K_v, mr_v, nr_v, mb_v, nc_v},
+        true, useKcMacro ? mr * nr : 0);
+    if (failed(streamed))
       return failure();
-    host.enter(cbBb);
-    Block *riBb = host.loop(z0, mb_v, c1);
-    host.enter(riBb);
-    Value riIv = riBb->getArgument(0);
-    emitGuardNotThrOk();
-    Value rV = host.mul(riIv, mr_v);
-    Value RV = host.min(host.sub(M_v, rV), mr_v);
-    if (failed(inlinePanelLoop(
-            b, *tlsLhsPrep, hostArgs[slotOf(tlsLhsPrep->getOperand(0))],
-            aTileBuf, {rV, z0, c1, RV, N_v, K_v, nr_v, nc_v}, 1)))
-      return failure();
-    host.enter(riBb);
-    Block *ciBb = host.loop(cbIv, ceV, c1);
-    host.enter(ciBb);
-    Value ciIv = ciBb->getArgument(0);
-    emitGuardNotThrOk();
+    auto [aTileBuf, bGrpBuf, cMacroBuf, riIv, cbIv, ciIv, rV, RV, ciBb] = *streamed;
     Value cV = host.mul(ciIv, nr_v);
     Value CV = host.min(host.sub(N_v, cV), nr_v);
     HostCoordEnv env{z0, cV, rV, rV, rV, RV, CV, z0, z0, z0,
                      ciIv, cbIv, aTileBuf, bGrpBuf, {}};
     if (useKcMacro) {
       Value kLastV = host.index(kLastStatic);
-      {
-        Block *k0Bb = host.loop(z0, kLastV, host.index(kBrgemmKc));
-        host.enter(k0Bb);
-        Value k0Iv = k0Bb->getArgument(0);
-        Value p0 = emitViewPtrVal(0, env);
-        Value aSub = host.address(f32Ty, true, p0, k0Iv);
-        Value p1 = emitViewPtrVal(1, env);
-        Value bSub =
-            host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
-        Value bh = switchBrgemmContext(RV, CV, k0Iv, true);
-        b.create<BrgemmAccumulate>(
-            loc, TypeRange{},
-            ValueRange{bh, aSub, bSub, cMacroBuf, brgScratchVal});
-      }
+      accumulatePrefix(env, kLastV, cMacroBuf, ldb, true);
       host.enter(ciBb);
       Value bh = switchBrgemmContext(RV, CV, {}, true);
-      SmallVector<Value> pVals;
-      for (size_t i = 0; i < views.size(); ++i)
-        pVals.push_back(emitViewPtrVal(
-            i, env,
-            i == 0 ? kLastV
-                   : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
+      auto pVals = bindPanelSlots(env, kLastV, kLastStatic * ldb);
       emitCallPanel(pVals, RV, CV, bh, brgScratchVal, cMacroBuf);
     } else {
       Value bh = switchBrgemmContext(RV, CV, {}, true);
-      SmallVector<Value> pVals;
-      for (size_t i = 0; i < views.size(); ++i)
-        pVals.push_back(emitViewPtrVal(i, env));
+      auto pVals = bindPanelSlots(env);
       emitCallPanel(pVals, RV, CV, bh, brgScratchVal);
     }
     host.enter(parBb);
@@ -638,28 +608,10 @@ LogicalResult materializePointerPanelHost(func::FuncOp fn) {
     Value rV = host.mul(riIv, mr_v);
     Value RV = host.min(host.sub(M_v, rV), mr_v);
     HostCoordEnv env{z0, cV, rV, rV, rV, RV, CV, z0, z0, z0, {}, {}, {}, {}, {}};
-    {
-      Block *k0Bb = host.loop(z0, kLastV, host.index(kBrgemmKc));
-      host.enter(k0Bb);
-      Value k0Iv = k0Bb->getArgument(0);
-      Value p0 = emitViewPtrVal(0, env);
-      Value aSub = host.address(f32Ty, true, p0, k0Iv);
-      Value p1 = emitViewPtrVal(1, env);
-      Value bSub =
-          host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
-      Value bh = switchBrgemmContext(RV, CV, k0Iv);
-      b.create<BrgemmAccumulate>(
-          loc, TypeRange{},
-          ValueRange{bh, aSub, bSub, cMacroBuf, brgScratchVal});
-    }
+    accumulatePrefix(env, kLastV, cMacroBuf, ldb, false);
     host.enter(riBb);
     Value bh = switchBrgemmContext(RV, CV);
-    SmallVector<Value> pVals;
-    for (size_t i = 0; i < views.size(); ++i)
-      pVals.push_back(emitViewPtrVal(
-          i, env,
-          i == 0 ? kLastV
-                 : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
+    auto pVals = bindPanelSlots(env, kLastV, kLastStatic * ldb);
     emitCallPanel(pVals, RV, CV, bh, brgScratchVal, cMacroBuf);
   } else if (useKcMacro) {
     int64_t cb = ncStatic >= 4 ? 4 : (ncStatic >= 2 ? 2 : 1);
@@ -731,12 +683,7 @@ LogicalResult materializePointerPanelHost(func::FuncOp fn) {
       Value RV = host.min(host.sub(M_v, rV), mr_v);
       HostCoordEnv env{gV, cV, rV, rV, rV, RV, CV, z0, z0, z0, {}, {}, {}, {}, {}};
       Value bh = switchBrgemmContext(RV, CV);
-      SmallVector<Value> pVals;
-      for (size_t i = 0; i < views.size(); ++i)
-        pVals.push_back(emitViewPtrVal(
-            i, env,
-            i == 0 ? kLastV
-                   : (i == 1 ? host.index(kLastStatic * ldb) : Value{})));
+      auto pVals = bindPanelSlots(env, kLastV, kLastStatic * ldb);
       Value cSub =
           host.address(f32Ty, false, cMacroBuf,
                        host.mul(host.add(host.mul(riIv, host.index(cb)), ciIv),
@@ -798,9 +745,7 @@ LogicalResult materializePointerPanelHost(func::FuncOp fn) {
 
     HostCoordEnv env{gV, cV, rV, destV, srcV, RV, CV, batchV, chunkV, headV,
                      {}, {}, {}, {}, {}};
-    SmallVector<Value> pVals;
-    for (size_t i = 0; i < views.size(); ++i)
-      pVals.push_back(emitViewPtrVal(i, env));
+    auto pVals = bindPanelSlots(env);
 
     emitCallPanel(pVals, RV, CV, bhVal, brgScratchVal);
     if (routed)
@@ -821,6 +766,24 @@ LogicalResult materializePointerPanelHost(func::FuncOp fn) {
   host.enter(&hBb);
   buffers.releaseWorkspace(b, workspace);
   return success();
+}
+
+} // namespace
+
+LogicalResult materializeMatrixHostSchedule(func::FuncOp fn, bool independentPacking) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return success();
+  Block &body = task->getRegion(0).front();
+  if (!body.front().hasAttr("cpu.implementation") ||
+      !body.getOps<HostSchedule>().empty())
+    return success();
+  if (!independentPacking)
+    materializeBrgemmPlan(fn);
+  MatrixHostSchedule schedule(fn, task);
+  if (independentPacking)
+    return schedule.scheduleWithIndependentPacking();
+  return schedule.scheduleWithCooperativePacking();
 }
 
 } // namespace intentdsl::cpu

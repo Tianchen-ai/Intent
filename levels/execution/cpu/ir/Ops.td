@@ -103,15 +103,16 @@ def Cpu_PanelAddress : Inst<"panel_address", [Pure]> {
                        BoolAttr:$is_const, OptionalAttr<TypeAttr>:$element_type);
   let results = (outs AnyTypeOf<[AnyMemRef, Index]>:$pointer);
 }
-def Cpu_PanelOffset : Inst<"panel_offset", [Pure]> {
-  let arguments = (ins Variadic<Index>:$indices, DenseI64ArrayAttr:$strides,
-                       I32Attr:$index_bits);
-  let results = (outs Index:$offset);
-}
-def Cpu_PanelViewPointer : Inst<"panel_view_pointer"> {
-  let arguments = (ins Variadic<AnyType>:$inputs, TypeAttr:$element_type,
-                       BoolAttr:$is_const, I64Attr:$private_bytes);
-  let results = (outs Index:$pointer);
+def Cpu_BindPanel : Inst<"bind_panel", [AttrSizedOperandSegments]> {
+  let summary = "Bind a panel to its backing storage and logical origin";
+  let arguments = (ins AnyType:$base, Index:$zero, Optional<Index>:$group_extent,
+                       Optional<Index>:$panel_width,
+                       Variadic<Index>:$coordinates, TypeAttr:$element_type,
+                       BoolAttr:$is_const, I64Attr:$private_bytes,
+                       DenseI64ArrayAttr:$strides, I32Attr:$index_bits, I32Attr:$layout,
+                       I64Attr:$element_bytes, I64Attr:$address_scale);
+  let results = (outs Index:$binding);
+  let hasVerifier = 1;
 }
 def Cpu_HostThreadInfo : Inst<"host_thread_info"> {
   let results = (outs Index:$id, Index:$count);
@@ -305,15 +306,6 @@ def Cpu_PanelSlice : Inst<"panel_slice", [Pure]> {
 }
 def Cpu_PanelAssume : Inst<"panel_assume"> {
   let arguments = (ins Index:$value, Index:$bound, BoolAttr:$upper);
-}
-def Cpu_PanelFullTile : Inst<"panel_full_tile", [SingleBlock]> {
-  let arguments = (ins I64:$rows_val, I64:$cols_val, I64Attr:$rows,
-                       I64Attr:$cols, BoolAttr:$check_cols);
-  let regions = (region SizedRegion<1>:$body);
-}
-def Cpu_PanelTailLoop : Inst<"panel_tail_loop", [SingleBlock]> {
-  let arguments = (ins Index:$init, Index:$bound, Index:$step, BoolAttr:$check_step);
-  let regions = (region SizedRegion<1>:$body);
 }
 def Cpu_PanelAccumulatorBuffer : Inst<"panel_accumulator_buffer"> {
   let arguments = (ins TypeAttr:$dtype, I64Attr:$count, I64Attr:$alignment);

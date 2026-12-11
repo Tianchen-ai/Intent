@@ -90,17 +90,74 @@ bool hasPanelLoop(StringRef kind) {
          kind == "gather-routed-lhs" || kind == "gather-widen-routed-lhs-f32";
 }
 
-static void buildPanelRegion(Operation *pop, int64_t M, int64_t N, int64_t K,
-                             int64_t nr, int64_t ncStatic, bool stream,
-                             bool zeroTailSpan) {
-  OpBuilder b(pop);
+namespace {
+// Each preparation gives one ordinal a disjoint part of the packed buffer.
+// The host later places this region in its worksharing loop.
+struct PackingLoop {
+  Operation *pop;
+  int64_t M, K, nr, ncStatic;
+  bool stream, zeroTailSpan;
+  OpBuilder b{pop};
   Location loc = pop->getLoc();
-  StringRef kind = pop->getAttrOfType<StringAttr>("kind").getValue();
+  HostBuilder host{b, loc};
+  StringRef kind = cast<PreparePanels>(pop).getKind();
   bool lhs = kind == "widen-lhs-f32";
   bool gather = kind.starts_with("gather-");
   bool decodeLeft = kind == "decode-quant-block-lhs";
   bool decodeRight = kind == "decode-quant-block-rhs";
   bool indexed = gather || decodeLeft || decodeRight;
+  BlockArgument source = cast<BlockArgument>(pop->getOperand(0));
+  Value dstBuf = pop->getOperands().back();
+  func::FuncOp fn = pop->getParentOfType<func::FuncOp>();
+  DenseI64ArrayAttr st = strides(0);
+  Type elem = cast<MemRefType>(source.getType()).getElementType();
+  int64_t bytes = elem.getIntOrFloatBitWidth() / 8;
+  Type u8Ty = b.getIntegerType(8, false), u16Ty = b.getIntegerType(16, false);
+  Type f32Ty = b.getF32Type();
+  Block &body = pop->getRegion(stream ? 1 : 0).emplaceBlock();
+  Value ordinal, z0, c1, M_v, N_v, K_v, nr_v, nc_v;
+  int64_t kAxis = -1, batchAxis = -1, freeAxis = -1;
+
+  DenseI64ArrayAttr strides(unsigned operand) {
+    auto arg = cast<BlockArgument>(pop->getOperand(operand));
+    return fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), "cpu.strides");
+  }
+
+  Block *makeFor(Value lo, Value hi, Value step, bool simd = false) {
+    auto loop = b.create<scf::ForOp>(loc, lo, hi, step);
+    if (simd)
+      loop->setAttr("cpu.vectorize", b.getUnitAttr());
+    return loop.getBody();
+  }
+
+  Block *makeIf(Value condition) {
+    return &b.create<scf::IfOp>(loc, condition, false).getThenRegion().front();
+  }
+
+  Value emitPtr(Type type, bool isConst, Value base, Value displacement) {
+    return host.address(type, isConst, base, displacement);
+  }
+  void emitSpan(StringRef op, ValueRange operands, int64_t width) {
+    host.span(op, operands, width);
+  }
+  void emitElemAssign(StringRef op, Value dst, Value di, Type dt, Value src,
+                      Value si, Type st, int64_t width) {
+    host.element(op, dst, di, dt, src, si, st, width);
+  }
+  void emitElemMemcpy(Value dst, Value src, int64_t width) {
+    host.copyElement(dst, src, width);
+  }
+
+  void build();
+  void decode();
+  void gatherRows();
+  void packStream();
+  void widenRows();
+  void packColumns();
+  void interleaveColumns();
+};
+
+void PackingLoop::build() {
   if (!stream) {
     auto banks = pop->getAttrOfType<IntegerAttr>("cpu.banks");
     int64_t iterations = indexed ? (decodeRight ? ncStatic : M)
@@ -116,466 +173,369 @@ static void buildPanelRegion(Operation *pop, int64_t M, int64_t N, int64_t K,
     if (parallel)
       pop->setAttr("cpu.parallel_pack", b.getUnitAttr());
   }
-  auto source = cast<BlockArgument>(pop->getOperand(0));
-  Value dstBuf = pop->getOperands().back();
-  auto fn = pop->getParentOfType<func::FuncOp>();
-  auto strides = [&](unsigned operand) {
-    auto arg = cast<BlockArgument>(pop->getOperand(operand));
-    return fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(),
-                                                 "cpu.strides");
-  };
-  auto st = strides(0);
-  Type elem = cast<MemRefType>(source.getType()).getElementType();
-  int64_t bytes = elem.getIntOrFloatBitWidth() / 8;
-  Block &body = pop->getRegion(stream ? 1 : 0).emplaceBlock();
-  // The host worksharing loop supplies its ordinal and invariant bounds.
+  // The caller supplies invariant bounds and its worksharing ordinal.
   for (unsigned i = 0; i < (kind == "pack-vnni" ? 11u : 8u); ++i)
     body.addArgument(b.getIndexType(), loc);
   b.setInsertionPointToEnd(&body);
   b.create<end>(loc);
-  auto enterBlock = [&](Block *bb) {
-    b.setInsertionPoint(bb->getTerminator());
-  };
-  enterBlock(&body);
-  Value ordinal = body.getArgument(0), z0 = body.getArgument(1),
-        c1 = body.getArgument(2), M_v = body.getArgument(3),
-        N_v = body.getArgument(4), K_v = body.getArgument(5),
-        nr_v = body.getArgument(6), nc_v = body.getArgument(7);
-  Type u8Ty = b.getIntegerType(8, false), u16Ty = b.getIntegerType(16, false),
-       f32Ty = b.getF32Type();
-  auto makeFor = [&](Value lo, Value hi, Value step, bool simd = false) {
-    auto loop = b.create<scf::ForOp>(loc, lo, hi, step);
-    if (simd)
-      loop->setAttr("cpu.vectorize", b.getUnitAttr());
-    return loop.getBody();
-  };
-  auto makeIf = [&](Value cond) {
-    return &b.create<scf::IfOp>(loc, cond, false).getThenRegion().front();
-  };
-  auto hConst = [&](int64_t v) -> Value {
-    return b.create<arith::ConstantIndexOp>(loc, v);
-  };
-  auto hAdd = [&](Value x, Value y) -> Value {
-    return b.create<arith::AddIOp>(loc, x, y);
-  };
-  auto hSub = [&](Value x, Value y) -> Value {
-    return b.create<arith::SubIOp>(loc, x, y);
-  };
-  auto hMul = [&](Value x, Value y) -> Value {
-    return b.create<arith::MulIOp>(loc, x, y);
-  };
-  auto hDiv = [&](Value x, Value y) -> Value {
-    return b.create<arith::DivSIOp>(loc, x, y);
-  };
-  auto hRem = [&](Value x, Value y) -> Value {
-    return b.create<arith::RemSIOp>(loc, x, y);
-  };
-  auto hMin = [&](Value x, Value y) -> Value {
-    return b.create<arith::MinSIOp>(loc, x, y);
-  };
-  auto hCmp = [&](arith::CmpIPredicate p, Value x, Value y) -> Value {
-    return b.create<arith::CmpIOp>(loc, p, x, y);
-  };
-  auto hOr = [&](Value x, Value y) -> Value {
-    return b.create<arith::OrIOp>(loc, x, y);
-  };
+  host.enter(&body);
+  ordinal = body.getArgument(0);
+  z0 = body.getArgument(1);
+  c1 = body.getArgument(2);
+  M_v = body.getArgument(3);
+  N_v = body.getArgument(4);
+  K_v = body.getArgument(5);
+  nr_v = body.getArgument(6);
+  nc_v = body.getArgument(7);
+  if (decodeLeft || decodeRight)
+    return decode();
+  if (gather)
+    return gatherRows();
+  kAxis = pop->getAttrOfType<IntegerAttr>(lhs ? "lhs_k" : "rhs_k").getInt();
+  batchAxis = pop->getAttrOfType<IntegerAttr>(lhs ? "lhs_batch" : "rhs_batch").getInt();
+  freeAxis = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
+  if (stream)
+    return packStream();
+  if (lhs)
+    return widenRows();
+  if (kind == "pack-vnni")
+    return interleaveColumns();
+  packColumns();
+}
 
-  auto emitPtr = [&](Type type, bool isConst, Value base, Value offset) {
-    return b.create<PanelAddress>(loc, b.getIndexType(), base, offset,
-                                      b.getBoolAttr(isConst), TypeAttr::get(type))
-        .getPointer();
+void PackingLoop::decode() {
+  auto scales = pop->getOperand(1);
+  auto scaleStrides = strides(1);
+  Type scale = cast<MemRefType>(scales.getType()).getElementType();
+  int64_t scaleCode = scale.isF16() ? 1 : scale.isBF16() ? 2 : 0;
+  auto decode = [&](StringRef instruction, ValueRange operands,
+                    ArrayRef<int64_t> parameters) {
+    b.create<PanelSpan>(loc, operands, b.getStringAttr(instruction),
+                        b.getI64IntegerAttr(4),
+                        b.getDenseI64ArrayAttr(parameters),
+                        pop->getAttrOfType<StringAttr>("format"));
   };
-  auto emitSpan = [&](StringRef op, ValueRange operands, int64_t width) {
-    b.create<PanelSpan>(loc, operands, b.getStringAttr(op),
-                       b.getI64IntegerAttr(width), DenseI64ArrayAttr{},
-                       StringAttr{});
-  };
-  auto emitElemAssign = [&](StringRef op, Value dst, Value di, Type dt,
-                            Value src, Value si, Type st, int64_t width) {
-    b.create<PanelElement>(loc, ValueRange{dst, di, src, si},
-                               b.getStringAttr(op), b.getI64IntegerAttr(width),
-                               TypeAttr::get(dt), TypeAttr::get(st));
-  };
-  auto emitElemMemcpy = [&](Value dst, Value src, int64_t width) {
-    b.create<PanelElement>(loc, ValueRange{dst, src},
-                               b.getStringAttr("memcpy"), b.getI64IntegerAttr(width),
-                               TypeAttr{}, TypeAttr{});
-  };
-  if (decodeLeft || decodeRight) {
-    auto scales = pop->getOperand(1);
-    auto scaleStrides = strides(1);
-    Type scale = cast<MemRefType>(scales.getType()).getElementType();
-    int64_t scaleCode = scale.isF16() ? 1 : scale.isBF16() ? 2 : 0;
-    auto decode = [&](StringRef instruction, ValueRange operands,
-                      ArrayRef<int64_t> parameters) {
-      b.create<PanelSpan>(loc, operands, b.getStringAttr(instruction),
-                          b.getI64IntegerAttr(4),
-                          b.getDenseI64ArrayAttr(parameters),
-                          pop->getAttrOfType<StringAttr>("format"));
-    };
-    if (decodeLeft) {
-      int64_t scaleBytes = scale.getIntOrFloatBitWidth() / 8;
-      Value dst = emitPtr(f32Ty, false, dstBuf, hMul(ordinal, K_v));
-      Value src = emitPtr(u8Ty, true, source, hMul(ordinal, hConst(st[0])));
-      Value sc = emitPtr(u8Ty, true, scales,
-                         hMul(ordinal, hConst(scaleStrides[0] * scaleBytes)));
-      decode("decode_quant_block_lhs", {dst, src, sc, K_v},
-             {st[1], st[2], scaleStrides[1], scaleCode});
-    } else {
-      int64_t columnAxis =
-          pop->getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
-      Value column = hMul(ordinal, nr_v);
-      Value valid = hMin(hSub(N_v, column), nr_v);
-      Value dst = emitPtr(f32Ty, false, dstBuf, hMul(ordinal, hConst(K * nr)));
-      decode("decode_quant_block_rhs",
-             {dst, source, scales, column, valid, nr_v, K_v},
-             {st[0], st[1], st[2], scaleStrides[0], scaleStrides[1], scaleCode,
-              columnAxis});
-    }
-    return;
+  if (decodeLeft) {
+    int64_t scaleBytes = scale.getIntOrFloatBitWidth() / 8;
+    Value dst = emitPtr(f32Ty, false, dstBuf, host.mul(ordinal, K_v));
+    Value src = emitPtr(u8Ty, true, source, host.mul(ordinal, host.index(st[0])));
+    Value sc = emitPtr(u8Ty, true, scales,
+                       host.mul(ordinal, host.index(scaleStrides[0] * scaleBytes)));
+    decode("decode_quant_block_lhs", {dst, src, sc, K_v},
+           {st[1], st[2], scaleStrides[1], scaleCode});
+  } else {
+    int64_t columnAxis =
+        pop->getAttrOfType<IntegerAttr>("scale_column_axis").getInt();
+    Value column = host.mul(ordinal, nr_v);
+    Value valid = host.min(host.sub(N_v, column), nr_v);
+    Value dst = emitPtr(f32Ty, false, dstBuf, host.mul(ordinal, host.index(K * nr)));
+    decode("decode_quant_block_rhs",
+           {dst, source, scales, column, valid, nr_v, K_v},
+           {st[0], st[1], st[2], scaleStrides[0], scaleStrides[1], scaleCode,
+            columnAxis});
   }
-  if (gather) {
-    using Pred = arith::CmpIPredicate;
-    bool wide = kind == "gather-widen-routed-lhs-f32";
-    auto routes = pop->getOperand(2);
-    int64_t ak = pop->getAttrOfType<IntegerAttr>("lhs_k").getInt();
-    int64_t mult = pop->getAttrOfType<IntegerAttr>("multiplicity").getInt();
-    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(source.getArgNumber(),
-                                                       "cpu.shape");
-    Value offset = hMul(ordinal, hConst(strides(2)[0]));
-    Value route = b.create<PanelLoadScalar>(
-        loc, b.getIndexType(), routes, offset, TypeAttr::get(b.getI32Type()));
-    Value inBounds = hCmp(Pred::slt, route, hConst(shape[1 - ak] * mult));
-    Value nonnegative = hCmp(Pred::sge, route, hConst(0));
-    Value live = b.create<arith::AndIOp>(loc, nonnegative, inBounds);
-    Value multiplicity = hConst(mult);
-    Value safe = b.create<arith::SelectOp>(loc, live, route, z0);
-    Value row = b.create<PanelRow>(loc, b.getIndexType(), safe, multiplicity);
-    if (wide) {
-      Value src = emitPtr(u16Ty, true, source, hMul(row, hConst(st[1 - ak])));
-      Value dst = emitPtr(f32Ty, false, dstBuf, hMul(ordinal, K_v));
+}
+
+void PackingLoop::gatherRows() {
+  using Pred = arith::CmpIPredicate;
+  bool wide = kind == "gather-widen-routed-lhs-f32";
+  auto routes = pop->getOperand(2);
+  int64_t ak = pop->getAttrOfType<IntegerAttr>("lhs_k").getInt();
+  int64_t mult = pop->getAttrOfType<IntegerAttr>("multiplicity").getInt();
+  auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(source.getArgNumber(),
+                                                     "cpu.shape");
+  Value offset = host.mul(ordinal, host.index(strides(2)[0]));
+  Value route = b.create<PanelLoadScalar>(
+      loc, b.getIndexType(), routes, offset, TypeAttr::get(b.getI32Type()));
+  Value inBounds = host.cmp(Pred::slt, route, host.index(shape[1 - ak] * mult));
+  Value nonnegative = host.cmp(Pred::sge, route, host.index(0));
+  Value live = b.create<arith::AndIOp>(loc, nonnegative, inBounds);
+  Value multiplicity = host.index(mult);
+  Value safe = b.create<arith::SelectOp>(loc, live, route, z0);
+  Value row = b.create<PanelRow>(loc, b.getIndexType(), safe, multiplicity);
+  if (wide) {
+    Value src = emitPtr(u16Ty, true, source, host.mul(row, host.index(st[1 - ak])));
+    Value dst = emitPtr(f32Ty, false, dstBuf, host.mul(ordinal, K_v));
+    auto *loop = makeFor(z0, K_v, c1);
+    host.enter(loop);
+    Value k = loop->getArgument(0);
+    emitElemAssign(elem.isBF16() ? "expand_bf" : "expand_f16", dst, k, f32Ty,
+                   src, host.mul(k, host.index(st[ak])), u16Ty, 4);
+  } else {
+    Value src = emitPtr(u8Ty, true, source,
+                        host.mul(row, host.index(st[1 - ak] * bytes)));
+    Value dst = emitPtr(u8Ty, false, dstBuf,
+                        host.mul(ordinal, host.index(K * bytes)));
+    if (st[ak] == 1) {
+      emitSpan("memcpy", {dst, src, K_v}, bytes);
+    } else {
       auto *loop = makeFor(z0, K_v, c1);
-      enterBlock(loop);
+      host.enter(loop);
       Value k = loop->getArgument(0);
-      emitElemAssign(elem.isBF16() ? "expand_bf" : "expand_f16", dst, k, f32Ty,
-                     src, hMul(k, hConst(st[ak])), u16Ty, 4);
-    } else {
-      Value src = emitPtr(u8Ty, true, source,
-                          hMul(row, hConst(st[1 - ak] * bytes)));
-      Value dst = emitPtr(u8Ty, false, dstBuf,
-                          hMul(ordinal, hConst(K * bytes)));
-      if (st[ak] == 1) {
-        emitSpan("memcpy", {dst, src, K_v}, bytes);
-      } else {
-        auto *loop = makeFor(z0, K_v, c1);
-        enterBlock(loop);
-        Value k = loop->getArgument(0);
-        emitElemMemcpy(emitPtr(u8Ty, false, dst, hMul(k, hConst(bytes))),
-                       emitPtr(u8Ty, true, src, hMul(k, hConst(st[ak] * bytes))),
-                       bytes);
-      }
-    }
-    return;
-  }
-
-  int64_t kAxis =
-      pop->getAttrOfType<IntegerAttr>(lhs ? "lhs_k" : "rhs_k").getInt();
-  int64_t batchAxis =
-      pop->getAttrOfType<IntegerAttr>(lhs ? "lhs_batch" : "rhs_batch").getInt();
-  int64_t freeAxis = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
-  if (stream) {
-    StringRef widen = elem.isBF16() ? "widen_bf16" : "widen_f16";
-    if (lhs) {
-      // ordinal is the first row, M_v is the active row count.
-      int64_t rowStride = pop->getAttrOfType<IntegerAttr>("row_stride").getInt();
-      auto *loop = makeFor(z0, M_v, c1);
-      enterBlock(loop);
-      Value row = loop->getArgument(0);
-      Value sourceStride = hConst(st[freeAxis]);
-      Value sourceRow = hAdd(ordinal, row);
-      Value src = emitPtr(u16Ty, true, source, hMul(sourceRow, sourceStride));
-      Value dst = emitPtr(f32Ty, false, dstBuf, hMul(row, hConst(rowStride)));
-      emitSpan(widen, {dst, src, K_v}, 4);
-      return;
-    }
-    // ordinal and M_v bound a contiguous group of column tiles.
-    auto *panels = makeFor(ordinal, M_v, c1);
-    enterBlock(panels);
-    Value tile = panels->getArgument(0);
-    Value column = hMul(tile, nr_v);
-    Value valid = hMin(hSub(N_v, column), nr_v);
-    if (pop->hasAttr("cpu.transpose_panel")) {
-      Value src = emitPtr(u16Ty, true, source, hMul(column, hConst(st[freeAxis])));
-      Value panelSize = hConst(K * nr);
-      Value local = hSub(tile, ordinal);
-      Value dst = emitPtr(f32Ty, false, dstBuf, hMul(local, panelSize));
-      emitSpan(elem.isBF16() ? "widen_transpose_bf16" : "widen_transpose_f16",
-               {dst, src, K_v, valid, nr_v, hConst(st[freeAxis])}, 4);
-      return;
-    }
-    auto *depth = makeFor(z0, K_v, c1);
-    enterBlock(depth);
-    Value k = depth->getArgument(0);
-    Value columnOffset = zeroTailSpan && st[freeAxis] == 1
-                             ? column
-                             : hMul(column, hConst(st[freeAxis]));
-    Value sourceOffset = hAdd(hMul(k, hConst(st[kAxis])), columnOffset);
-    Value src = emitPtr(u16Ty, true, source, sourceOffset);
-    Value panelRow = hAdd(hMul(hSub(tile, ordinal), K_v), k);
-    Value dst = emitPtr(f32Ty, false, dstBuf, hMul(panelRow, nr_v));
-    if (st[freeAxis] == 1) {
-      emitSpan(widen, {dst, src, valid}, 4);
-    } else {
-      auto *lanes = makeFor(z0, valid, c1);
-      enterBlock(lanes);
-      Value lane = lanes->getArgument(0);
-      emitElemAssign(elem.isBF16() ? "expand_bf" : "expand_f16", dst, lane,
-                     f32Ty, src, hMul(lane, hConst(st[freeAxis])), u16Ty, 4);
-      enterBlock(depth);
-    }
-    if (zeroTailSpan) {
-      enterBlock(makeIf(hCmp(arith::CmpIPredicate::slt, valid, nr_v)));
-      Value tail = emitPtr(f32Ty, false, dst, valid);
-      emitSpan("zero", {tail, hSub(nr_v, valid)}, 4);
-    } else {
-      auto *tail = makeFor(valid, nr_v, c1);
-      enterBlock(tail);
-      Value zero = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0));
-      b.create<PanelElement>(
-          loc, ValueRange{dst, tail->getArgument(0), zero}, b.getStringAttr("assign"),
-          b.getI64IntegerAttr(4), TypeAttr::get(f32Ty), TypeAttr{});
-    }
-    return;
-  }
-  if (kind == "widen-lhs-f32") {
-    int64_t ak = kAxis, am = freeAxis, ab = batchAxis;
-    Value rowIv = ordinal;
-    Value gV = M ? hDiv(rowIv, M_v) : z0;
-    Value mV = M ? hRem(rowIv, M_v) : z0;
-    int64_t rowStride = K;
-    if (auto rs = pop->getAttrOfType<IntegerAttr>("row_stride"))
-      rowStride = rs.getInt();
-    Value outPtr =
-        emitPtr(f32Ty, false, dstBuf, hMul(rowIv, hConst(rowStride)));
-    Value baseOff =
-        hAdd(hMul(gV, hConst(ab < 0 ? 0 : st[ab])), hMul(mV, hConst(st[am])));
-    if (elem.isF32()) {
-      Value srcPtr = emitPtr(f32Ty, true, source, baseOff);
-      if (st[ak] == 1) {
-        emitSpan("memcpy", {outPtr, srcPtr, K_v}, 4);
-      } else {
-        Block *kBb = makeFor(z0, K_v, c1);
-        enterBlock(kBb);
-        Value kIv = kBb->getArgument(0);
-        emitElemAssign("assign", outPtr, kIv, f32Ty, srcPtr,
-                       hMul(kIv, hConst(st[ak])), f32Ty, 4);
-      }
-    } else {
-      Value srcPtr = emitPtr(u16Ty, true, source, baseOff);
-      if (st[ak] == 1) {
-        emitSpan(elem.isBF16() ? "widen_bf16" : "widen_f16",
-                 {outPtr, srcPtr, K_v}, 4);
-      } else {
-        Block *kBb = makeFor(z0, K_v, c1);
-        enterBlock(kBb);
-        Value kIv = kBb->getArgument(0);
-        emitElemAssign(elem.isBF16() ? "expand_bf" : "expand_f16", outPtr, kIv,
-                       f32Ty, srcPtr, hMul(kIv, hConst(st[ak])), u16Ty, 4);
-      }
-    }
-  } else if (kind == "widen-pack-rhs-f32") {
-    int64_t bk = kAxis, bn = freeAxis, bb = batchAxis;
-    Value pIv = ordinal;
-    Value gV = ncStatic ? hDiv(pIv, nc_v) : z0;
-    Value cV = ncStatic ? hMul(hRem(pIv, nc_v), nr_v) : z0;
-    Value validV = hMin(hSub(N_v, cV), nr_v);
-    if (st[bn] == 1) {
-      Block *kBb = makeFor(z0, K_v, c1);
-      enterBlock(kBb);
-      Value kIv = kBb->getArgument(0);
-      Value srcOff = hAdd(hAdd(hMul(gV, hConst(bb < 0 ? 0 : st[bb])),
-                               hMul(kIv, hConst(st[bk]))),
-                          cV);
-      Value srcPtr = emitPtr(u16Ty, true, source, srcOff);
-      Value outPtr =
-          emitPtr(f32Ty, false, dstBuf, hMul(hAdd(hMul(pIv, K_v), kIv), nr_v));
-      emitSpan(elem.isBF16() ? "widen_bf16" : "widen_f16",
-               {outPtr, srcPtr, validV}, 4);
-      Block *zIf = makeIf(hCmp(arith::CmpIPredicate::slt, validV, nr_v));
-      enterBlock(zIf);
-      emitSpan("zero",
-               {emitPtr(f32Ty, false, outPtr, validV), hSub(nr_v, validV)}, 4);
-    } else if (st[bk] == 1) {
-      Value srcOff =
-          hAdd(hMul(gV, hConst(bb < 0 ? 0 : st[bb])), hMul(cV, hConst(st[bn])));
-      Value srcPtr = emitPtr(u16Ty, true, source, srcOff);
-      Value outPtr = emitPtr(f32Ty, false, dstBuf, hMul(pIv, hConst(K * nr)));
-      emitSpan(elem.isBF16() ? "widen_transpose_bf16" : "widen_transpose_f16",
-               {outPtr, srcPtr, K_v, validV, nr_v, hConst(st[bn])}, 4);
-    } else {
-      Block *kBb = makeFor(z0, K_v, c1);
-      enterBlock(kBb);
-      Value kIv = kBb->getArgument(0);
-      Value srcOff = hAdd(hAdd(hMul(gV, hConst(bb < 0 ? 0 : st[bb])),
-                               hMul(kIv, hConst(st[bk]))),
-                          hMul(cV, hConst(st[bn])));
-      Value srcPtr = emitPtr(u16Ty, true, source, srcOff);
-      Value outPtr =
-          emitPtr(f32Ty, false, dstBuf, hMul(hAdd(hMul(pIv, K_v), kIv), nr_v));
-      Block *jBb = makeFor(z0, validV, c1);
-      enterBlock(jBb);
-      Value jIv = jBb->getArgument(0);
-      emitElemAssign(elem.isBF16() ? "expand_bf" : "expand_f16", outPtr, jIv,
-                     f32Ty, srcPtr, hMul(jIv, hConst(st[bn])), u16Ty, 4);
-      enterBlock(kBb);
-      Block *zIf = makeIf(hCmp(arith::CmpIPredicate::slt, validV, nr_v));
-      enterBlock(zIf);
-      emitSpan("zero",
-               {emitPtr(f32Ty, false, outPtr, validV), hSub(nr_v, validV)}, 4);
-    }
-  } else if (kind == "pack-rhs-panels") {
-    int64_t bk = kAxis, bn = freeAxis, bb = batchAxis;
-    Value pIv = ordinal;
-    Value gV = ncStatic ? hDiv(pIv, nc_v) : z0;
-    Value cV = ncStatic ? hMul(hRem(pIv, nc_v), nr_v) : z0;
-    Value validV = hMin(hSub(N_v, cV), nr_v);
-    if (bytes == 2 && pop->hasAttr("cpu.transpose_panel")) {
-      Value srcOff =
-          hAdd(hMul(gV, hConst(bb < 0 ? 0 : st[bb])), hMul(cV, hConst(st[bn])));
-      Value srcPtr = emitPtr(u16Ty, true, source, srcOff);
-      Value outPtr = emitPtr(u16Ty, false, dstBuf, hMul(pIv, hConst(K * nr)));
-      emitSpan("pack_transpose_u16",
-               {outPtr, srcPtr, K_v, validV, nr_v, hConst(st[bn])}, 2);
-    } else {
-      Block *kBb = makeFor(z0, K_v, c1);
-      enterBlock(kBb);
-      Value kIv = kBb->getArgument(0);
-      Value outPtr =
-          emitPtr(u8Ty, false, dstBuf,
-                  hMul(hAdd(hMul(pIv, K_v), kIv), hConst(nr * bytes)));
-      if (st[bn] == 1) {
-        Value srcOff = hMul(hAdd(hAdd(hMul(gV, hConst(bb < 0 ? 0 : st[bb])),
-                                      hMul(kIv, hConst(st[bk]))),
-                                 cV),
-                            hConst(bytes));
-        Value srcPtr = emitPtr(u8Ty, true, source, srcOff);
-        emitSpan("memcpy", {outPtr, srcPtr, validV}, bytes);
-      } else {
-        Value srcOff = hMul(hAdd(hAdd(hMul(gV, hConst(bb < 0 ? 0 : st[bb])),
-                                      hMul(kIv, hConst(st[bk]))),
-                                 hMul(cV, hConst(st[bn]))),
-                            hConst(bytes));
-        Value srcPtr = emitPtr(u8Ty, true, source, srcOff);
-        Block *jBb = makeFor(z0, validV, c1);
-        enterBlock(jBb);
-        Value jIv = jBb->getArgument(0);
-        emitElemMemcpy(
-            emitPtr(u8Ty, false, outPtr, hMul(jIv, hConst(bytes))),
-            emitPtr(u8Ty, true, srcPtr, hMul(jIv, hConst(st[bn] * bytes))),
-            bytes);
-        enterBlock(kBb);
-      }
-      Block *zIf = makeIf(hCmp(arith::CmpIPredicate::slt, validV, nr_v));
-      enterBlock(zIf);
-      emitSpan("zero",
-               {emitPtr(u8Ty, false, outPtr, hMul(validV, hConst(bytes))),
-                hSub(nr_v, validV)},
-               bytes);
-    }
-  } else if (kind == "pack-vnni") {
-    int64_t bk = kAxis, bn = freeAxis, bb = batchAxis;
-    Type packElemTy = bytes == 1 ? u8Ty : u16Ty;
-    int64_t kBlk = pop->getAttrOfType<IntegerAttr>("k_block").getInt();
-    int64_t kPad = llvm::alignTo(K, kBlk);
-    Value kPadV = body.getArgument(8), kFullV = body.getArgument(9),
-          kBlkV = body.getArgument(10);
-    Value pIv = ordinal;
-    Value gV = ncStatic ? hDiv(pIv, nc_v) : z0;
-    Value cV = ncStatic ? hMul(hRem(pIv, nc_v), nr_v) : z0;
-    Value validV = hMin(hSub(N_v, cV), nr_v);
-    Value outPtr =
-        emitPtr(packElemTy, false, dstBuf, hMul(pIv, hConst(kPad * nr)));
-    {
-      Block *zIf = makeIf(hOr(hCmp(arith::CmpIPredicate::slt, validV, nr_v),
-                              hCmp(arith::CmpIPredicate::sgt, kPadV, K_v)));
-      enterBlock(zIf);
-      emitSpan("zero", {outPtr, hConst(kPad * nr)}, bytes);
-    }
-    enterBlock(&body);
-    if (auto srcTile = pop->getAttrOfType<IntegerAttr>("source_k_tile");
-        srcTile && srcTile.getInt() > 0) {
-      int64_t tWidth = srcTile.getInt();
-      Value srcPtr = emitPtr(packElemTy, true, source,
-                             hAdd(hMul(gV, hConst(bb < 0 ? 0 : st[bb])),
-                                  hMul(cV, hConst(st[bn]))));
-      Block *ktBb = makeFor(z0, kFullV, hConst(tWidth));
-      enterBlock(ktBb);
-      Value ktIv = ktBb->getArgument(0);
-      Block *jBb = makeFor(z0, validV, c1);
-      enterBlock(jBb);
-      Value jIv = jBb->getArgument(0);
-      Block *kBb =
-          makeFor(ktIv, hMin(kFullV, hAdd(ktIv, hConst(tWidth))), kBlkV);
-      enterBlock(kBb);
-      Value kIv = kBb->getArgument(0);
-      Value dstOff = hMul(hAdd(hMul(hDiv(kIv, kBlkV), nr_v), jIv), kBlkV);
-      Value srcOff = hAdd(hMul(jIv, hConst(st[bn])), kIv);
-      emitElemMemcpy(emitPtr(packElemTy, false, outPtr, dstOff),
-                     emitPtr(packElemTy, true, srcPtr, srcOff), 4);
-    } else {
-      Block *kbBb = makeFor(z0, kFullV, kBlkV);
-      enterBlock(kbBb);
-      Value kbIv = kbBb->getArgument(0);
-      Value basePtr = emitPtr(packElemTy, true, source,
-                              hAdd(hAdd(hMul(gV, hConst(bb < 0 ? 0 : st[bb])),
-                                        hMul(cV, hConst(st[bn]))),
-                                   hMul(kbIv, hConst(st[bk]))));
-      Value dstKPtr = emitPtr(packElemTy, false, outPtr,
-                              hMul(hDiv(kbIv, kBlkV), hConst(nr * kBlk)));
-      Block *jBb = makeFor(z0, validV, c1, true);
-      enterBlock(jBb);
-      Value jIv = jBb->getArgument(0);
-      Block *lBb = makeFor(z0, kBlkV, c1);
-      enterBlock(lBb);
-      Value laneIv = lBb->getArgument(0);
-      emitElemAssign(
-          "assign", dstKPtr, hAdd(hMul(jIv, kBlkV), laneIv), packElemTy,
-          basePtr,
-          hAdd(hMul(jIv, hConst(st[bn])), hMul(laneIv, hConst(st[bk]))),
-          packElemTy, bytes);
-    }
-    enterBlock(&body);
-    {
-      Block *kbTail = makeFor(kFullV, K_v, kBlkV);
-      enterBlock(kbTail);
-      Value kbIv = kbTail->getArgument(0);
-      Value basePtr = emitPtr(packElemTy, true, source,
-                              hAdd(hAdd(hMul(gV, hConst(bb < 0 ? 0 : st[bb])),
-                                        hMul(cV, hConst(st[bn]))),
-                                   hMul(kbIv, hConst(st[bk]))));
-      Block *jBb = makeFor(z0, validV, c1);
-      enterBlock(jBb);
-      Value jIv = jBb->getArgument(0);
-      Block *lBb = makeFor(z0, kBlkV, c1);
-      enterBlock(lBb);
-      Value laneIv = lBb->getArgument(0);
-      Block *inIf =
-          makeIf(hCmp(arith::CmpIPredicate::slt, hAdd(kbIv, laneIv), K_v));
-      enterBlock(inIf);
-      Value dstIdx = hAdd(
-          hAdd(hMul(hDiv(kbIv, kBlkV), hConst(nr * kBlk)), hMul(jIv, kBlkV)),
-          laneIv);
-      emitElemAssign(
-          "assign", outPtr, dstIdx, packElemTy, basePtr,
-          hAdd(hMul(jIv, hConst(st[bn])), hMul(laneIv, hConst(st[bk]))),
-          packElemTy, bytes);
+      emitElemMemcpy(emitPtr(u8Ty, false, dst, host.mul(k, host.index(bytes))),
+                     emitPtr(u8Ty, true, src, host.mul(k, host.index(st[ak] * bytes))),
+                     bytes);
     }
   }
 }
 
-void buildPanelLoop(Operation *prep, int64_t m, int64_t n, int64_t k, int64_t nr,
+void PackingLoop::packStream() {
+  StringRef widen = elem.isBF16() ? "widen_bf16" : "widen_f16";
+  if (lhs) {
+    // ordinal is the first row, M_v is the active row count.
+    int64_t rowStride = pop->getAttrOfType<IntegerAttr>("row_stride").getInt();
+    auto *loop = makeFor(z0, M_v, c1);
+    host.enter(loop);
+    Value row = loop->getArgument(0);
+    Value sourceStride = host.index(st[freeAxis]);
+    Value sourceRow = host.add(ordinal, row);
+    Value src = emitPtr(u16Ty, true, source, host.mul(sourceRow, sourceStride));
+    Value dst = emitPtr(f32Ty, false, dstBuf, host.mul(row, host.index(rowStride)));
+    emitSpan(widen, {dst, src, K_v}, 4);
+    return;
+  }
+  // ordinal and M_v bound a contiguous group of column tiles.
+  auto *panels = makeFor(ordinal, M_v, c1);
+  host.enter(panels);
+  Value tile = panels->getArgument(0);
+  Value column = host.mul(tile, nr_v);
+  Value valid = host.min(host.sub(N_v, column), nr_v);
+  if (pop->hasAttr("cpu.transpose_panel")) {
+    Value src = emitPtr(u16Ty, true, source, host.mul(column, host.index(st[freeAxis])));
+    Value panelSize = host.index(K * nr);
+    Value local = host.sub(tile, ordinal);
+    Value dst = emitPtr(f32Ty, false, dstBuf, host.mul(local, panelSize));
+    emitSpan(elem.isBF16() ? "widen_transpose_bf16" : "widen_transpose_f16",
+             {dst, src, K_v, valid, nr_v, host.index(st[freeAxis])}, 4);
+    return;
+  }
+  auto *depth = makeFor(z0, K_v, c1);
+  host.enter(depth);
+  Value k = depth->getArgument(0);
+  Value columnOffset = zeroTailSpan && st[freeAxis] == 1
+                           ? column
+                           : host.mul(column, host.index(st[freeAxis]));
+  Value sourceOffset = host.add(host.mul(k, host.index(st[kAxis])), columnOffset);
+  Value src = emitPtr(u16Ty, true, source, sourceOffset);
+  Value panelRow = host.add(host.mul(host.sub(tile, ordinal), K_v), k);
+  Value dst = emitPtr(f32Ty, false, dstBuf, host.mul(panelRow, nr_v));
+  if (st[freeAxis] == 1) {
+    emitSpan(widen, {dst, src, valid}, 4);
+  } else {
+    auto *lanes = makeFor(z0, valid, c1);
+    host.enter(lanes);
+    Value lane = lanes->getArgument(0);
+    emitElemAssign(elem.isBF16() ? "expand_bf" : "expand_f16", dst, lane,
+                   f32Ty, src, host.mul(lane, host.index(st[freeAxis])), u16Ty, 4);
+    host.enter(depth);
+  }
+  if (zeroTailSpan) {
+    host.enter(makeIf(host.cmp(arith::CmpIPredicate::slt, valid, nr_v)));
+    Value tail = emitPtr(f32Ty, false, dst, valid);
+    emitSpan("zero", {tail, host.sub(nr_v, valid)}, 4);
+  } else {
+    auto *tail = makeFor(valid, nr_v, c1);
+    host.enter(tail);
+    Value zero = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0));
+    b.create<PanelElement>(
+        loc, ValueRange{dst, tail->getArgument(0), zero}, b.getStringAttr("assign"),
+        b.getI64IntegerAttr(4), TypeAttr::get(f32Ty), TypeAttr{});
+  }
+}
+
+void PackingLoop::widenRows() {
+  int64_t ak = kAxis, am = freeAxis, ab = batchAxis;
+  Value rowIv = ordinal;
+  Value gV = M ? host.div(rowIv, M_v) : z0;
+  Value mV = M ? host.rem(rowIv, M_v) : z0;
+  int64_t rowStride = K;
+  if (auto rs = pop->getAttrOfType<IntegerAttr>("row_stride"))
+    rowStride = rs.getInt();
+  Value outPtr =
+      emitPtr(f32Ty, false, dstBuf, host.mul(rowIv, host.index(rowStride)));
+  Value baseOff =
+      host.add(host.mul(gV, host.index(ab < 0 ? 0 : st[ab])), host.mul(mV, host.index(st[am])));
+  if (elem.isF32()) {
+    Value srcPtr = emitPtr(f32Ty, true, source, baseOff);
+    if (st[ak] == 1) {
+      emitSpan("memcpy", {outPtr, srcPtr, K_v}, 4);
+    } else {
+      Block *kBb = makeFor(z0, K_v, c1);
+      host.enter(kBb);
+      Value kIv = kBb->getArgument(0);
+      emitElemAssign("assign", outPtr, kIv, f32Ty, srcPtr,
+                     host.mul(kIv, host.index(st[ak])), f32Ty, 4);
+    }
+  } else {
+    Value srcPtr = emitPtr(u16Ty, true, source, baseOff);
+    if (st[ak] == 1) {
+      emitSpan(elem.isBF16() ? "widen_bf16" : "widen_f16",
+               {outPtr, srcPtr, K_v}, 4);
+    } else {
+      Block *kBb = makeFor(z0, K_v, c1);
+      host.enter(kBb);
+      Value kIv = kBb->getArgument(0);
+      emitElemAssign(elem.isBF16() ? "expand_bf" : "expand_f16", outPtr, kIv,
+                     f32Ty, srcPtr, host.mul(kIv, host.index(st[ak])), u16Ty, 4);
+    }
+  }
+}
+
+void PackingLoop::packColumns() {
+  bool widen = kind == "widen-pack-rhs-f32";
+  int64_t columnStride = st[freeAxis], depthStride = st[kAxis];
+  Value group = ncStatic ? host.div(ordinal, nc_v) : z0;
+  Value column = ncStatic ? host.mul(host.rem(ordinal, nc_v), nr_v) : z0;
+  Value valid = host.min(host.sub(N_v, column), nr_v);
+  auto batchOffset = [&] {
+    return host.mul(group, host.index(batchAxis < 0 ? 0 : st[batchAxis]));
+  };
+  StringRef widenSpan = elem.isBF16() ? "widen_bf16" : "widen_f16";
+  if ((widen && columnStride != 1 && depthStride == 1) ||
+      (!widen && bytes == 2 && pop->hasAttr("cpu.transpose_panel"))) {
+    Value srcOff = host.add(batchOffset(), host.mul(column, host.index(columnStride)));
+    Value src = emitPtr(u16Ty, true, source, srcOff);
+    Value dst = emitPtr(widen ? f32Ty : u16Ty, false, dstBuf,
+                        host.mul(ordinal, host.index(K * nr)));
+    StringRef transpose = !widen ? "pack_transpose_u16"
+        : elem.isBF16() ? "widen_transpose_bf16" : "widen_transpose_f16";
+    emitSpan(transpose, {dst, src, K_v, valid, nr_v, host.index(columnStride)},
+             widen ? 4 : 2);
+  } else {
+    Block *loop = makeFor(z0, K_v, c1);
+    host.enter(loop);
+    Value k = loop->getArgument(0);
+    auto sourceOffset = [&] {
+      Value colOffset =
+          columnStride == 1 ? column : host.mul(column, host.index(columnStride));
+      return host.add(host.add(batchOffset(), host.mul(k, host.index(depthStride))), colOffset);
+    };
+    auto packedRow = [&] { return host.add(host.mul(ordinal, K_v), k); };
+    Value src, dst;
+    if (widen) {
+      src = emitPtr(u16Ty, true, source, sourceOffset());
+      dst = emitPtr(f32Ty, false, dstBuf, host.mul(packedRow(), nr_v));
+    } else {
+      dst = emitPtr(u8Ty, false, dstBuf, host.mul(packedRow(), host.index(nr * bytes)));
+      src = emitPtr(u8Ty, true, source, host.mul(sourceOffset(), host.index(bytes)));
+    }
+    if (columnStride == 1) {
+      emitSpan(widen ? widenSpan : "memcpy", {dst, src, valid}, widen ? 4 : bytes);
+    } else {
+      Block *laneLoop = makeFor(z0, valid, c1);
+      host.enter(laneLoop);
+      Value lane = laneLoop->getArgument(0);
+      if (widen)
+        emitElemAssign(elem.isBF16() ? "expand_bf" : "expand_f16", dst, lane,
+                       f32Ty, src, host.mul(lane, host.index(columnStride)), u16Ty, 4);
+      else
+        emitElemMemcpy(
+            emitPtr(u8Ty, false, dst, host.mul(lane, host.index(bytes))),
+            emitPtr(u8Ty, true, src, host.mul(lane, host.index(columnStride * bytes))),
+            bytes);
+      host.enter(loop);
+    }
+    host.enter(makeIf(host.cmp(arith::CmpIPredicate::slt, valid, nr_v)));
+    Value tail = widen ? emitPtr(f32Ty, false, dst, valid)
+                       : emitPtr(u8Ty, false, dst, host.mul(valid, host.index(bytes)));
+    emitSpan("zero", {tail, host.sub(nr_v, valid)}, widen ? 4 : bytes);
+  }
+}
+
+void PackingLoop::interleaveColumns() {
+  int64_t bk = kAxis, bn = freeAxis, bb = batchAxis;
+  Type packElemTy = bytes == 1 ? u8Ty : u16Ty;
+  int64_t kBlk = pop->getAttrOfType<IntegerAttr>("k_block").getInt();
+  int64_t kPad = llvm::alignTo(K, kBlk);
+  Value kPadV = body.getArgument(8), kFullV = body.getArgument(9),
+        kBlkV = body.getArgument(10);
+  Value pIv = ordinal;
+  Value gV = ncStatic ? host.div(pIv, nc_v) : z0;
+  Value cV = ncStatic ? host.mul(host.rem(pIv, nc_v), nr_v) : z0;
+  Value validV = host.min(host.sub(N_v, cV), nr_v);
+  Value outPtr =
+      emitPtr(packElemTy, false, dstBuf, host.mul(pIv, host.index(kPad * nr)));
+  {
+    Block *zIf = makeIf(host.bitOr(host.cmp(arith::CmpIPredicate::slt, validV, nr_v),
+                            host.cmp(arith::CmpIPredicate::sgt, kPadV, K_v)));
+    host.enter(zIf);
+    emitSpan("zero", {outPtr, host.index(kPad * nr)}, bytes);
+  }
+  host.enter(&body);
+  if (auto srcTile = pop->getAttrOfType<IntegerAttr>("source_k_tile");
+      srcTile && srcTile.getInt() > 0) {
+    int64_t tWidth = srcTile.getInt();
+    Value srcPtr = emitPtr(packElemTy, true, source,
+                           host.add(host.mul(gV, host.index(bb < 0 ? 0 : st[bb])),
+                                host.mul(cV, host.index(st[bn]))));
+    Block *ktBb = makeFor(z0, kFullV, host.index(tWidth));
+    host.enter(ktBb);
+    Value ktIv = ktBb->getArgument(0);
+    Block *jBb = makeFor(z0, validV, c1);
+    host.enter(jBb);
+    Value jIv = jBb->getArgument(0);
+    Block *kBb =
+        makeFor(ktIv, host.min(kFullV, host.add(ktIv, host.index(tWidth))), kBlkV);
+    host.enter(kBb);
+    Value kIv = kBb->getArgument(0);
+    Value dstOff = host.mul(host.add(host.mul(host.div(kIv, kBlkV), nr_v), jIv), kBlkV);
+    Value srcOff = host.add(host.mul(jIv, host.index(st[bn])), kIv);
+    emitElemMemcpy(emitPtr(packElemTy, false, outPtr, dstOff),
+                   emitPtr(packElemTy, true, srcPtr, srcOff), 4);
+  } else {
+    Block *kbBb = makeFor(z0, kFullV, kBlkV);
+    host.enter(kbBb);
+    Value kbIv = kbBb->getArgument(0);
+    Value basePtr = emitPtr(packElemTy, true, source,
+                            host.add(host.add(host.mul(gV, host.index(bb < 0 ? 0 : st[bb])),
+                                      host.mul(cV, host.index(st[bn]))),
+                                 host.mul(kbIv, host.index(st[bk]))));
+    Value dstKPtr = emitPtr(packElemTy, false, outPtr,
+                            host.mul(host.div(kbIv, kBlkV), host.index(nr * kBlk)));
+    Block *jBb = makeFor(z0, validV, c1, true);
+    host.enter(jBb);
+    Value jIv = jBb->getArgument(0);
+    Block *lBb = makeFor(z0, kBlkV, c1);
+    host.enter(lBb);
+    Value laneIv = lBb->getArgument(0);
+    emitElemAssign(
+        "assign", dstKPtr, host.add(host.mul(jIv, kBlkV), laneIv), packElemTy,
+        basePtr,
+        host.add(host.mul(jIv, host.index(st[bn])), host.mul(laneIv, host.index(st[bk]))),
+        packElemTy, bytes);
+  }
+  host.enter(&body);
+  {
+    Block *kbTail = makeFor(kFullV, K_v, kBlkV);
+    host.enter(kbTail);
+    Value kbIv = kbTail->getArgument(0);
+    Value basePtr = emitPtr(packElemTy, true, source,
+                            host.add(host.add(host.mul(gV, host.index(bb < 0 ? 0 : st[bb])),
+                                      host.mul(cV, host.index(st[bn]))),
+                                 host.mul(kbIv, host.index(st[bk]))));
+    Block *jBb = makeFor(z0, validV, c1);
+    host.enter(jBb);
+    Value jIv = jBb->getArgument(0);
+    Block *lBb = makeFor(z0, kBlkV, c1);
+    host.enter(lBb);
+    Value laneIv = lBb->getArgument(0);
+    Block *inIf =
+        makeIf(host.cmp(arith::CmpIPredicate::slt, host.add(kbIv, laneIv), K_v));
+    host.enter(inIf);
+    Value dstIdx = host.add(
+        host.add(host.mul(host.div(kbIv, kBlkV), host.index(nr * kBlk)), host.mul(jIv, kBlkV)),
+        laneIv);
+    emitElemAssign(
+        "assign", outPtr, dstIdx, packElemTy, basePtr,
+        host.add(host.mul(jIv, host.index(st[bn])), host.mul(laneIv, host.index(st[bk]))),
+        packElemTy, bytes);
+  }
+}
+} // namespace
+
+void buildPanelLoop(Operation *prep, int64_t m, int64_t k, int64_t nr,
                     int64_t columnPanels) {
-  buildPanelRegion(prep, m, n, k, nr, columnPanels, false, false);
+  PackingLoop{prep, m, k, nr, columnPanels, false, false}.build();
 }
 
 void materializePanelPreparations(func::FuncOp fn, bool zeroTailSpan) {
@@ -609,10 +569,10 @@ void materializePanelPreparations(func::FuncOp fn, bool zeroTailSpan) {
       prep = prepared;
     }
     if (prep->getRegion(0).empty())
-      buildPanelLoop(prep, extents[0], n, extents[2], nr, columnPanels);
+      buildPanelLoop(prep, extents[0], extents[2], nr, columnPanels);
     if (stream && prep->getRegion(1).empty())
-      buildPanelRegion(prep, extents[0], n, extents[2], nr, columnPanels,
-                       true, zeroTailSpan);
+      PackingLoop{prep, extents[0], extents[2], nr, columnPanels,
+                  true, zeroTailSpan}.build();
   }
 }
 

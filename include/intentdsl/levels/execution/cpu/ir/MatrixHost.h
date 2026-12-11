@@ -25,21 +25,21 @@ struct OriginTerm {
   int64_t stride;
 };
 enum class PanelStorage { Argument, Left, Right, Members, PrivateOutput };
+enum class PanelAddressMode {
+  SourceBytes = 1, FloatElements, WordElements, WholeRows, ColumnPanels,
+  Members, PrivateOutput, StreamLeft, StreamRight,
+};
 class PanelView;
 class MatrixExecutable;
 struct MatrixMachine;
+enum class MatrixPanelKernel;
 mlir::LogicalResult materializeMatrixSchedule(mlir::func::FuncOp,
                                                const MatrixMachine *);
 mlir::LogicalResult bindMatrixExecutable(mlir::func::FuncOp,
                                            const MatrixMachine *);
 void addMatrixHostRequirements(mlir::OperationState &, MatrixExecutable);
-mlir::LogicalResult materializeMatrixPanelViews(mlir::func::FuncOp,
-                                               bool blockedViews);
-mlir::LogicalResult materializeMatrixPanelEngines(mlir::func::FuncOp,
-                                                   bool valuePanels);
-void buildPointerPanel(mlir::OpBuilder &, mlir::func::FuncOp,
-                       mlir::Operation &domain, mlir::Block &taskBody,
-                       mlir::Block &body);
+void materializeLanePanel(mlir::OpBuilder &, mlir::Operation &domain,
+                          mlir::Block &taskBody, mlir::Block &body);
 void bindMatrixBody(mlir::OpBuilder &, mlir::Region &, mlir::ValueRange args,
                     llvm::function_ref<mlir::Type(mlir::Type)> convertType = nullptr);
 void materializeHostThreadPartition(mlir::func::FuncOp, bool testColumnCount);
@@ -53,8 +53,8 @@ void invokePanel(mlir::OpBuilder &, mlir::Location, mlir::ValueRange views,
                  llvm::ArrayRef<int64_t> strides = {},
                  mlir::Value brgemm = {}, mlir::Value scratch = {},
                  mlir::Value externalAccumulator = {});
-mlir::LogicalResult materializeValuePanelHost(mlir::func::FuncOp);
-mlir::LogicalResult materializePointerPanelHost(mlir::func::FuncOp);
+mlir::LogicalResult materializeMatrixHostSchedule(mlir::func::FuncOp,
+                                                   bool independentPacking);
 struct MatrixJobCounts {
   int64_t rows, columns, jobs;
 };
