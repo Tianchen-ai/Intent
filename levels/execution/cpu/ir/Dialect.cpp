@@ -42,6 +42,21 @@ namespace {
 using namespace mlir;
 using namespace intentdsl::cpu;
 
+struct CpuPanelOffsetModel
+    : compilerinfra::AddressOpInterface::ExternalModel<CpuPanelOffsetModel,
+                                                         PanelOffset> {
+  LogicalResult getLinearAddress(Operation *op,
+                                 compilerinfra::LinearAddressDescriptor &out) const {
+    auto offset = cast<PanelOffset>(op);
+    if (offset.getIndices().size() != offset.getStrides().size())
+      return failure();
+    out = {};
+    llvm::append_range(out.coordinates, offset.getIndices());
+    llvm::append_range(out.staticStrides, offset.getStrides());
+    return success();
+  }
+};
+
 std::optional<int64_t> resolveCpuViewExtent(Operation *ctxOp, Value view,
                                             int64_t dim) {
   if (!view || dim < 0)
@@ -267,6 +282,7 @@ void intentdsl::cpu::CpuDialect::initialize() {
 #include "Ops.cpp.inc"
       >();
   auto *ctx = getContext();
+  PanelOffset::attachInterface<CpuPanelOffsetModel>(*ctx);
   OrderedOwnerSpace::attachInterface<CpuOwnerSpaceIndexedRegionModel>(*ctx);
   OrderedSliceRead::attachInterface<
       CpuSliceTiledAccessModel<OrderedSliceRead, false>>(*ctx);

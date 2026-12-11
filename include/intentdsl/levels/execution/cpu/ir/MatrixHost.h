@@ -26,8 +26,6 @@ struct OriginTerm {
 };
 enum class PanelStorage { Argument, Left, Right, Members, PrivateOutput };
 class PanelView;
-PanelStorage panelStorage(PanelView);
-llvm::SmallVector<OriginTerm> panelOriginTerms(PanelView);
 mlir::LogicalResult materializeMatrixPanelViews(mlir::func::FuncOp,
                                                bool blockedViews);
 struct PanelOrigin {
@@ -83,6 +81,15 @@ struct MatrixWorkspace {
   std::array<mlir::Value, 4> slots;
   llvm::SmallVector<mlir::Value> heapBuffers;
   llvm::SmallVector<int64_t> heapSlots;
+};
+struct PanelAddressBindings {
+  mlir::ValueRange arguments;
+  std::array<mlir::Value, 4> workspace;
+  PanelOrigin origin;
+  mlir::Value rows, columnsPerTile, columnTiles;
+  mlir::Value streamLeft, streamRight, streamColumn, streamBegin;
+  mlir::Value bind(mlir::OpBuilder &, PanelView, unsigned slot,
+                   mlir::Value reductionOffset = {}) const;
 };
 void bindWorkspaceLifetime(mlir::func::FuncOp, bool stream);
 

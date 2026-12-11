@@ -91,7 +91,8 @@ def Cpu_PanelView : Inst<"panel_view"> {
                        I32Attr:$storage, DenseI64ArrayAttr:$extents,
                        DenseI64ArrayAttr:$axes, DenseI64ArrayAttr:$strides,
                        DenseI64ArrayAttr:$origin, BoolAttr:$writes,
-                       I64Attr:$private_bytes);
+                       I64Attr:$private_bytes, I32Attr:$address_mode,
+                       I64Attr:$address_scale);
   let results = (outs AnyMemRef:$view);
   let hasVerifier = 1;
 }
@@ -100,6 +101,16 @@ def Cpu_PanelAddress : Inst<"panel_address", [Pure]> {
   let arguments = (ins AnyTypeOf<[AnyMemRef, Index]>:$base, Index:$offset,
                        BoolAttr:$is_const, OptionalAttr<TypeAttr>:$element_type);
   let results = (outs AnyTypeOf<[AnyMemRef, Index]>:$pointer);
+}
+def Cpu_PanelOffset : Inst<"panel_offset", [Pure]> {
+  let arguments = (ins Variadic<Index>:$indices, DenseI64ArrayAttr:$strides,
+                       I32Attr:$index_bits);
+  let results = (outs Index:$offset);
+}
+def Cpu_PanelViewPointer : Inst<"panel_view_pointer"> {
+  let arguments = (ins Variadic<AnyType>:$inputs, TypeAttr:$element_type,
+                       BoolAttr:$is_const, I64Attr:$private_bytes);
+  let results = (outs Index:$pointer);
 }
 def Cpu_PanelSpan : Inst<"panel_span"> {
   let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op,

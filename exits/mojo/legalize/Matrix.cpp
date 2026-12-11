@@ -30,15 +30,10 @@ using namespace intentdsl::rowmojo;
 TerminalPrinter mojoTerminalPrinter();
 
 namespace {
-using intentdsl::cpu::OriginTerm;
-using intentdsl::cpu::PanelCoord;
-
 struct ViewDesc {
-  unsigned slot;
+  intentdsl::cpu::PanelView view;
   Type element;
-  SmallVector<OriginTerm> originTerms;
   SmallVector<int64_t> panelStrides;
-  bool writes = false;
 };
 
 Type mlirVecElemType(OpBuilder &b, StringRef dt) {
@@ -235,9 +230,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   constexpr unsigned firstBias = 2;
   SmallVector<ViewDesc> views;
   for (auto view : task->getRegion(0).front().getOps<intentdsl::cpu::PanelView>())
-    views.push_back({slotOf(view.getSource()), view.getElementType(),
-                     intentdsl::cpu::panelOriginTerms(view),
-                     SmallVector<int64_t>(view.getStrides()), view.getWrites()});
+    views.push_back({view, view.getElementType(), SmallVector<int64_t>(view.getStrides())});
   SmallVector<int64_t> origDstStrides(argStrides(slotOf(dstArg)).asArrayRef());
 
   // Collect cpu@buffers preparation & release ops before replacing body
@@ -876,7 +869,6 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   Type i32Ty = b.getI32Type();
   Type i8Ty = b.getI8Type();
   Type u8Ty = IntegerType::get(b.getContext(), 8, IntegerType::Unsigned);
-  Type u16Ty = IntegerType::get(b.getContext(), 16, IntegerType::Unsigned);
   Type u32Ty = IntegerType::get(b.getContext(), 32, IntegerType::Unsigned);
 
   auto makeHostOmpFor = [&](Value lb, Value ub, Value step, bool nowait,
@@ -1232,89 +1224,19 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Value g, c, r, dest, src, R, C, batch, chunk, head, ci, cb, aTile, bGrp;
     Value routedOutBuf;
   };
-  auto evalOrigin = [&](const ViewDesc &v, const HostCoordEnv &env) -> Value {
-    Value acc = z0;
-    intentdsl::cpu::PanelOrigin origin{
-        z0,        env.g,     env.c,    env.r, env.src, env.dest,
-        env.batch, env.chunk, env.head, K_v,   nr,      multiplicity};
-    for (const auto &term : v.originTerms) {
-      Value symVal = origin.coordinate(host, term.coord);
-      acc = host.add(acc, host.mul(symVal, host.index(term.stride)));
-    }
-    return acc;
-  };
-
   auto emitViewPtrVal = [&](size_t i, HostCoordEnv &env,
                             Value floatOff = {}) -> Value {
-    const auto &v = views[i];
-    int64_t argElemBytes =
-        cast<MemRefType>(fn.getArgument(v.slot).getType()).getElementTypeBitWidth() /
-        8;
-    Value basePtr;
-    if (routed && i == 0) {
-      int64_t mBytes = packing == "f32-panels-per-call" ? 4 : argElemBytes;
-      basePtr = host.address(u8Ty, false, membersBuf,
-                             host.mul(env.r, host.index(K * mBytes)));
-    } else if (routed && v.writes) {
-      env.routedOutBuf = host.allocate(host.index(mr * nr * argElemBytes), u8Ty,
-                                       3, "stack", 1);
-      basePtr = env.routedOutBuf;
-    } else if (useTlsPanelStream && i == 0) {
-      basePtr = env.aTile;
-    } else if (useTlsPanelStream && i == 1) {
-      basePtr =
-          host.address(f32Ty, false, env.bGrp,
-                       host.mul(host.sub(env.ci, env.cb), host.index(K * nr)));
-    } else if (i == 0 && (packing == "mapped-f32-panels" ||
-                          packing == "decoded-f32-per-call" ||
-                          packing == "decoded-f32-panels")) {
-      basePtr = host.address(f32Ty, false, leftBuf, evalOrigin(v, env));
-    } else if (i == 0 && packing == "f32-panels-per-call") {
-      int64_t ab = dot.getAttrOfType<IntegerAttr>("lhs_batch").getInt();
-      Value rowIdx = ab < 0 ? env.src : host.add(host.mul(env.g, M_v), env.src);
-      basePtr = host.address(
-          f32Ty, false, leftBuf,
-          host.mul(rowIdx,
-                   host.index(geometry.lhsRowStride)));
-    } else if (i == 1 &&
-               (packing == "mapped-right-per-call" ||
-                packing == "mapped-f32-panels" ||
-                packing == "decoded-f32-per-call")) {
-      Type rTy = (packing == "mapped-right-per-call" && !v.element.isF32()) ? u16Ty : f32Ty;
-      basePtr = host.address(rTy, false, rhsBuf, evalOrigin(v, env));
-    } else if (i == 1 && packing == "signed-dot4-panels") {
-      int64_t bb = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
-      Value pIdx = bb < 0
-                       ? host.div(env.c, nr_v)
-                       : host.add(host.mul(env.g, nc_v), host.div(env.c, nr_v));
-      basePtr = host.address(u8Ty, false, rhsBuf,
-                             host.mul(pIdx, host.index(
-                                 nr * geometry.rhsStorageDepth)));
-    } else if (i == 1 && (packing == "rhs-panels-per-call" ||
-                          packing == "f32-panels-per-call" ||
-                          packing == "decoded-f32-panels" ||
-                          packing == "vnni-pack32-panels")) {
-      int64_t bb = dot.hasAttr("rhs_batch")
-                       ? dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt()
-                       : -1;
-      int64_t pBytes =
-          (packing == "f32-panels-per-call" || packing == "decoded-f32-panels")
-              ? 4
-              : argElemBytes;
-      Value pIdx = bb < 0
-                       ? host.div(env.c, nr_v)
-                       : host.add(host.mul(env.g, nc_v), host.div(env.c, nr_v));
-      basePtr = host.address(u8Ty, false, rhsBuf,
-                             host.mul(pIdx, host.index(
-                                 geometry.rhsStorageDepth * nr * pBytes)));
-    } else {
-      basePtr =
-          host.address(u8Ty, false, hostArgs[v.slot],
-                       host.mul(evalOrigin(v, env), host.index(argElemBytes)));
-    }
-    if (floatOff)
-      basePtr = host.address(f32Ty, true, basePtr, floatOff);
-    return basePtr;
+    intentdsl::cpu::PanelOrigin origin{
+        z0, env.g, env.c, env.r, env.src, env.dest,
+        env.batch, env.chunk, env.head, K_v, nr, multiplicity};
+    intentdsl::cpu::PanelAddressBindings addresses{
+        hostArgs, workspace.slots, origin, M_v, nr_v, nc_v,
+        env.aTile, env.bGrp, env.ci, env.cb};
+    auto view = views[i].view;
+    Value ptr = addresses.bind(b, view, i, floatOff);
+    if (view.getPrivateBytes())
+      env.routedOutBuf = ptr;
+    return ptr;
   };
 
   auto emitCallPanel = [&](ArrayRef<Value> pVals, Value rVal, Value cVal,

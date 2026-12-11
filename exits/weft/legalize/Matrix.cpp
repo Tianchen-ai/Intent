@@ -66,18 +66,11 @@ struct WeftTypeSpec {
   }
 };
 
-using intentdsl::cpu::OriginTerm;
-using intentdsl::cpu::PanelCoord;
-using intentdsl::cpu::PanelStorage;
-
 struct SlotSpec {
   WeftTypeSpec t;
-  PanelStorage storage;
-  unsigned argSlot;
-  SmallVector<OriginTerm> addrTerms;
+  intentdsl::cpu::PanelView view;
   SmallVector<int64_t> panelStrides;
   bool writes;
-  uint64_t privateBytes;
 };
 
 Value slicePanel(OpBuilder &b, Location loc, Value viewArgument,
@@ -365,11 +358,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     for (auto [dim, axis] : llvm::zip(type.dims, type.axes))
       if (axis == 2 && dim < 0)
         dim = -2;
-    auto storage = intentdsl::cpu::panelStorage(view);
-    slots.push_back({std::move(type), storage, slotOf(view.getSource()),
-                     intentdsl::cpu::panelOriginTerms(view),
-                     SmallVector<int64_t>(view.getStrides()), view.getWrites(),
-                     view.getPrivateBytes()});
+    slots.push_back({std::move(type), view, SmallVector<int64_t>(view.getStrides()),
+                     view.getWrites()});
   }
 
   SmallVector<int64_t> origDstStrides(
@@ -1187,93 +1177,12 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                                      std::max<int64_t>(1, nr),
                                      std::max<int64_t>(1, multiplicity)};
 
-  auto resolveBase = [&](const SlotSpec &sl) -> Value {
-    switch (sl.storage) {
-    case PanelStorage::Argument:
-      return hostArgs[sl.argSlot];
-    case PanelStorage::Left:
-      return leftBuf;
-    case PanelStorage::Right:
-      return rhsBuf;
-    case PanelStorage::Members:
-      return membersBuf;
-    case PanelStorage::PrivateOutput:
-      return {};
-    }
-    return {};
-  };
-
+  intentdsl::cpu::PanelAddressBindings addresses{
+      hostArgs, workspace.slots, origin, M_v, nr_v, nc_v,
+      tlsATileBuf, tlsBGrpBuf, vCiLocal, {}};
   SmallVector<Value> slotPtrs;
-  for (auto [i, sl] : llvm::enumerate(slots)) {
-    NamedAttribute elemAttr =
-        b.getNamedAttr("elem_type", TypeAttr::get(sl.t.elemTy));
-    NamedAttribute constAttr =
-        b.getNamedAttr("is_const", b.getBoolAttr(!sl.writes));
-    if (sl.privateBytes != 0) {
-      slotPtrs.push_back(
-          b.create<intentdsl::wefthost::HostViewPtrOp>(
-               loc, TypeRange{b.getIndexType()}, ValueRange{},
-               ArrayRef<NamedAttribute>{
-                   elemAttr, constAttr,
-                   b.getNamedAttr("byte_offset",
-                                  b.getI64IntegerAttr(sl.privateBytes)),
-                   b.getNamedAttr("routed_temp", b.getUnitAttr())})
-              ->getResult(0));
-      continue;
-    }
-    if (useTlsPanelStream && i == 0) {
-      slotPtrs.push_back(
-          b.create<intentdsl::wefthost::HostViewPtrOp>(
-               loc, TypeRange{b.getIndexType()}, ValueRange{tlsATileBuf},
-               ArrayRef<NamedAttribute>{
-                   elemAttr, constAttr,
-                   b.getNamedAttr("byte_offset", b.getI64IntegerAttr(0))})
-              ->getResult(0));
-      continue;
-    }
-    if (useTlsPanelStream && i == 1) {
-      Value offVal =
-          b.create<intentdsl::wefthost::AddressOp>(
-               loc, TypeRange{b.getIndexType()}, ValueRange{vCiLocal},
-               ArrayRef<NamedAttribute>{
-                   b.getNamedAttr("strides", b.getDenseI64ArrayAttr({K * nr})),
-                   b.getNamedAttr("index_bits", b.getI32IntegerAttr(64))})
-              ->getResult(0);
-      slotPtrs.push_back(
-          b.create<intentdsl::wefthost::HostViewPtrOp>(
-               loc, TypeRange{b.getIndexType()}, ValueRange{tlsBGrpBuf, offVal},
-               ArrayRef<NamedAttribute>{
-                   elemAttr, constAttr,
-                   b.getNamedAttr("byte_offset", b.getI64IntegerAttr(0))})
-              ->getResult(0));
-      continue;
-    }
-    SmallVector<Value> addrCoords;
-    SmallVector<int64_t> addrStrides;
-    for (auto &term : sl.addrTerms) {
-      addrCoords.push_back(origin.coordinate(host, term.coord));
-      addrStrides.push_back(term.stride);
-    }
-    SmallVector<Value, 2> ptrOps{resolveBase(sl)};
-    if (!addrCoords.empty()) {
-      Value offVal =
-          b.create<intentdsl::wefthost::AddressOp>(
-               loc, TypeRange{b.getIndexType()}, addrCoords,
-               ArrayRef<NamedAttribute>{
-                   b.getNamedAttr("strides",
-                                  b.getDenseI64ArrayAttr(addrStrides)),
-                   b.getNamedAttr("index_bits", b.getI32IntegerAttr(64))})
-              ->getResult(0);
-      ptrOps.push_back(offVal);
-    }
-    slotPtrs.push_back(
-        b.create<intentdsl::wefthost::HostViewPtrOp>(
-             loc, TypeRange{b.getIndexType()}, ptrOps,
-             ArrayRef<NamedAttribute>{
-                 elemAttr, constAttr,
-                 b.getNamedAttr("byte_offset", b.getI64IntegerAttr(0))})
-            ->getResult(0));
-  }
+  for (auto [i, sl] : llvm::enumerate(slots))
+    slotPtrs.push_back(addresses.bind(b, sl.view, i));
 
   auto callPanel = [&](Value lhs, Value rows) {
     SmallVector<Value> args(slotPtrs.begin(), slotPtrs.end());
