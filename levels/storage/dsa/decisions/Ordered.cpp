@@ -443,10 +443,13 @@ void ownerSupply(Unit &u) {
     auto fn = o->getParentOfType<func::FuncOp>();
     auto mode = d.getMode();
     if (mode == OwnerSupplyMode::Library) {
-      if (dsa::planLibrary(fn, p) != d.getLibraryLayout())
+      auto layout = d.getLibraryLayout();
+      if (!layout)
+        return llvm::createStringError("missing DSA library owner layout");
+      if (dsa::planLibrary(fn, p) != layout)
         return llvm::createStringError("owner publication differs from the library ABI");
       return p.checkImplementationForOp(
-          d.getLibraryLayout().getAs<StringAttr>("library_impl").getValue(), fn);
+          layout.getAs<StringAttr>("library_impl").getValue(), fn);
     }
     auto b = d.getBytes();
     if (mode == OwnerSupplyMode::Batch) {

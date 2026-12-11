@@ -1,4 +1,5 @@
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
+#include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "../capabilities/VectorMath.h"
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
@@ -189,17 +190,16 @@ void dmaCost(Unit &u) {
           return e;
         }},
        COMPILERINFRA_SOURCE});
-  auto estimateLibrary = [](Operation *op, const StructuralCandidate &c,
+  auto estimateLibrary = [](Operation *op, DictionaryAttr layout,
                             CostContext &ctx) -> llvm::Expected<CostEstimate> {
     auto *facts = ctx.target.services.get<intentdsl::CallFacts>();
     auto fn = dyn_cast<func::FuncOp>(op);
     if (!fn)
       fn = op->getParentOfType<func::FuncOp>();
     auto [m, n] = facts->geometry(fn);
-    auto d = cast<DictionaryAttr>(c.value);
-    auto kind = d.getAs<StringAttr>("library_kind").getValue();
+    auto kind = layout.getAs<StringAttr>("library_kind").getValue();
     double bytes = 0;
-    auto slots = d.getAs<DenseI64ArrayAttr>("library_slots");
+    auto slots = layout.getAs<DenseI64ArrayAttr>("library_slots");
     for (auto slot : slots.asArrayRef()) {
       Value arg = fn.getArgument(slot);
       if (isa<MemRefType>(arg.getType()))
@@ -225,7 +225,7 @@ void dmaCost(Unit &u) {
       double timeNs =
           1.35 * (*launch) + bytes / (*bw) + computeNs;
       e.timeNs = timeNs;
-      if (auto rows = d.getAs<ArrayAttr>("rows"); rows && !rows.empty()) {
+      if (auto rows = layout.getAs<ArrayAttr>("rows"); rows && !rows.empty()) {
         auto id = cast<DictionaryAttr>(rows[0]).getAs<IntegerAttr>("id");
         RowPrediction pred;
         pred.terms = e.terms;
@@ -236,11 +236,21 @@ void dmaCost(Unit &u) {
     return e;
   };
   u.costModels.push_back(
-      {{"cnnl-row-cost", "levels/storage/dsa::supply", "2", estimateLibrary},
+      {{"cnnl-row-cost", "levels/storage/dsa::supply", "2",
+        [estimateLibrary](Operation *op, const StructuralCandidate &c,
+                          CostContext &ctx) {
+          return estimateLibrary(op, cast<DictionaryAttr>(c.value), ctx);
+        }},
        COMPILERINFRA_SOURCE});
   u.costModels.push_back(
       {{"cnnl-owner-cost", "levels/storage/dsa::ordered-supply", "2",
-        estimateLibrary},
+        [estimateLibrary](Operation *op, const StructuralCandidate &c,
+                          CostContext &ctx) -> llvm::Expected<CostEstimate> {
+          auto choice = dyn_cast<intentdsl::dsa::OwnerChoiceAttr>(c.value);
+          if (!choice || choice.getMode() != intentdsl::dsa::OwnerSupplyMode::Library)
+            return llvm::createStringError("expected a typed DSA library owner choice");
+          return estimateLibrary(op, choice.getLibraryLayout(), ctx);
+        }},
        COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE
