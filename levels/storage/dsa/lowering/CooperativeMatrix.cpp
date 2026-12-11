@@ -112,6 +112,7 @@ LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
     return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, v, zero);
   };
   Value offsets = p.offsets(), routes = p.routes();
+  Value routeSegment = s.buffer("route_segment");
   auto readIndex = [&](Value view, Value i) {
     Value address = s.address(view, i, s.strides(view));
     Value value = b.create<LoadElementOp>(loc, b.getI32Type(), address, zero);
@@ -119,6 +120,15 @@ LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
   };
   int64_t routeWidth = routes
       ? fn.getArgAttrOfType<DenseI64ArrayAttr>(p.slot(out), "block.shape")[1] : 0;
+  auto segmentId = [&](Value index) -> Value {
+    Value id = b.create<LoadElementOp>(loc, b.getI32Type(), routeSegment, index);
+    return b.create<arith::ExtSIOp>(loc, i64, id);
+  };
+  auto validId = [&](Value id) {
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(p.slot(out), "block.shape");
+    return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, id,
+                                   s.number(shape[0] * routeWidth));
+  };
   auto address = [&](Value base, StringRef kName, StringRef batchName,
                      Value k, Value batch, Value free) {
     int64_t kAxis = p.axis(kName), batchAxis = p.axis(batchName);
@@ -155,14 +165,39 @@ LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
     Value firstRow = s.mul(rTile, s.number(bm));
     Value staggered = !offsets && nTiles > 1 ? s.add(job, rTile) : job;
     Value col = s.mul(b.create<arith::RemSIOp>(loc, staggered, s.number(nTiles)), s.number(bn));
-    Value row = offsets ? s.add(firstRow, readIndex(offsets, group)) : firstRow;
+    Value beginM = offsets ? readIndex(offsets, group) : zero;
     Value endM = offsets ? readIndex(offsets, s.add(group, one)) : s.number(p.shape[0]);
+    if (routeSegment) {
+      // Scalar indexing wraps once. A segment crossing zero can visit the
+      // same route twice, in which case its published value is identical.
+      beginM = b.create<arith::MaxSIOp>(loc, beginM, s.number(-p.shape[0]));
+      endM = b.create<arith::MinSIOp>(loc, endM, s.number(p.shape[0]));
+      endM = b.create<arith::MinSIOp>(loc, endM, s.add(beginM, s.number(p.shape[0])));
+    }
+    Value row = offsets ? s.add(firstRow, beginM) : firstRow;
     Value endN = s.number(p.shape[1]);
     bool fullRows = !offsets && p.shape[0] % bm == 0;
     bool fullCols = p.shape[1] % bn == 0;
     Value nr = fullRows ? s.number(bm) : bound(endM, row, bm);
     Value nc = fullCols ? s.number(bn) : bound(endN, col, bn);
     auto tile = [&] {
+      if (routeSegment) {
+        branch(computeCore, [&] {
+          auto stage = [&](Value dst, Value src, Value count) {
+            b.create<TransferOp>(loc, s.address(routeSegment, dst, {1}),
+                                 s.address(routes, src, {1}), count, false);
+          };
+          Value extent = s.number(p.shape[0]);
+          Value negative = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, row, zero);
+          Value start = b.create<arith::SelectOp>(loc, negative, s.add(row, extent), row);
+          Value prefix = b.create<arith::MinSIOp>(
+              loc, nr, b.create<arith::SubIOp>(loc, extent, start));
+          stage(zero, start, prefix);
+          Value suffix = b.create<arith::SubIOp>(loc, nr, prefix);
+          branch(positive(suffix), [&] { stage(prefix, zero, suffix); });
+          s.fence(FenceScope::GlobalRead);
+        });
+      }
       if (int8 || checked || p.shape[2] == 0) {
         branch(computeCore, [&] {
           for (Value bank : acc)
@@ -324,7 +359,8 @@ LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
             int64_t aCount = bm / cores * bk, bCount = transposeCols * bk;
             b.create<LocalFillOp>(loc, activation[0], s.number(std::max(aCount, bCount)), inputZero);
             s.fence(FenceScope::Compute);
-            copy(s.address(lhsShared[0], core, {aCount}), activation[0], aCount, false);
+            if (!routeSegment)
+              copy(s.address(lhsShared[0], core, {aCount}), activation[0], aCount, false);
             Value right = filterMajor ? rhsShared[0] : transposed;
             copy(s.address(right, core, {bCount}), activation[0], bCount, false);
             if (!filterMajor && !packRight)
@@ -336,6 +372,26 @@ LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
             branch(cluster.getMemoryCore(), [&] {
               s.transfer(lhsShared[0], address(lhs, "lhs_k", "lhs_batch", k, group, row),
                          nk, bk, lhsPitch, nr);
+            });
+          } else if (routeSegment) {
+            // mtp_372 has no vector gather DMA. Queue independent row DMAs
+            // into adjacent NRAM rows, then publish this core's stripe once.
+            branch(computeCore, [&] {
+              int64_t rows = bm / cores;
+              Value first = s.mul(core, s.number(rows));
+              Value count = bound(nr, first, rows);
+              s.loop(zero, count, one, [&](Value i) {
+                Value id = segmentId(s.add(first, i));
+                branch(validId(id), [&] {
+                  Value token = s.quotient(id, routeWidth);
+                  Value source = address(lhs, "lhs_k", "lhs_batch", k, group, token);
+                  b.create<TransferOp>(loc, s.address(activation[0], i, {bk}), source,
+                                       nk, true);
+                });
+              });
+              s.fence(FenceScope::GlobalRead);
+              copy(s.address(lhsShared[0], first, {bk}), activation[0], rows * bk, false);
+              s.fence(FenceScope::All);
             });
           } else {
             branch(computeCore, [&] {
@@ -427,12 +483,19 @@ LogicalResult materializeCooperativeMatrix(block::MatrixAccess &p,
             }
             if (routeDma) {
               s.loop(zero, liveRows, one, [&](Value i) {
-                Value route = readIndex(routes, s.add(r, i));
-                Value token = s.quotient(route, routeWidth);
-                Value lane = b.create<arith::RemSIOp>(loc, route, s.number(routeWidth));
-                Value destination = s.address(out, {token, lane, c}, strides);
-                Value source = s.address(result, i, {bankCols});
-                b.create<TransferOp>(loc, destination, source, liveCols, false);
+                Value route = routeSegment ? segmentId(s.add(coreRow, i))
+                                           : readIndex(routes, s.add(r, i));
+                auto scatter = [&] {
+                  Value token = s.quotient(route, routeWidth);
+                  Value lane = b.create<arith::RemSIOp>(loc, route, s.number(routeWidth));
+                  Value destination = s.address(out, {token, lane, c}, strides);
+                  Value source = s.address(result, i, {bankCols});
+                  b.create<TransferOp>(loc, destination, source, liveCols, false);
+                };
+                if (routeSegment)
+                  branch(validId(route), scatter);
+                else
+                  scatter();
               });
               return;
             }

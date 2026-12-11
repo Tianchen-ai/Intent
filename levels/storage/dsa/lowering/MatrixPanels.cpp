@@ -89,6 +89,19 @@ LogicalResult scheduleMatrixPanels(block::MatrixAccess &p, Operation &setup,
                    residentQuantGroups(p, placement.getValue(), ms))))
       return setup.emitError("inconsistent reduction group residency");
   }
+  auto dst = p.domain.getOperand(0);
+  auto *convert = p.fold.getNextNode();
+  auto *publish = convert ? convert->getNextNode() : nullptr;
+  bool routedNarrow =
+      p.routed() && p.stride(dst, p.rank(dst) - 1) == 1 && convert &&
+      convert->getName().stripDialect() == "convert_matrix" &&
+      convert->getOperand(0) == p.fold.getResult(0) && publish &&
+      mlir::cast<mlir::ShapedType>(p.fold.getResult(0).getType())
+          .getElementType()
+          .isF32() &&
+      publish->getName().stripDialect() == "publish_matrix" &&
+      (mlir::cast<mlir::MemRefType>(dst.getType()).getElementType().isBF16() ||
+       mlir::cast<mlir::MemRefType>(dst.getType()).getElementType().isF16());
   for (auto &op : setup.getRegion(0).front().without_terminator()) {
     auto v = op.getOperand(0);
     auto role = op.getAttrOfType<StringAttr>("access").getValue();
@@ -111,7 +124,10 @@ LogicalResult scheduleMatrixPanels(block::MatrixAccess &p, Operation &setup,
            f = p.freeAxis(v, k, batch);
       auto inner = lhs ? k : f;
       if (lhs && p.routed() && p.stride(v, k) == 1)
-        mode = "routed-row-dma";
+        mode = routedNarrow && placement == "shared-tile" &&
+                       p.stride(p.routes(), 0) == 1
+                   ? "segmented-gather-dma"
+                   : "routed-row-dma";
       else if (!lhs && p.stride(v, k) == 1 &&
                (type.isF16() || type.isBF16() || type.isInteger(8)))
         mode = "filter-major-dma";
@@ -144,7 +160,6 @@ LogicalResult scheduleMatrixPanels(block::MatrixAccess &p, Operation &setup,
     if (!field(setup, "dsa.panel_lookahead", b.getI64IntegerAttr(full ? 1 : 0)))
       return setup.emitError("invalid panel lookahead");
   }
-  auto dst = p.domain.getOperand(0);
   bool contiguous = p.stride(dst, p.rank(dst) - 1) == 1 && !p.routed();
   if (p.rank(dst) == 1 &&
       llvm::any_of(p.domain.getRegion(0).front(), [](Operation &op) {
@@ -164,18 +179,6 @@ LogicalResult scheduleMatrixPanels(block::MatrixAccess &p, Operation &setup,
           step.getNextNode()->getName().stripDialect() == "publish_matrix" &&
           type.isF32() && (result.isF16() || result.isBF16());
     }
-  auto *convert = p.fold.getNextNode();
-  auto *publish = convert ? convert->getNextNode() : nullptr;
-  bool routedNarrow =
-      p.routed() && p.stride(dst, p.rank(dst) - 1) == 1 && convert &&
-      convert->getName().stripDialect() == "convert_matrix" &&
-      convert->getOperand(0) == p.fold.getResult(0) && publish &&
-      mlir::cast<mlir::ShapedType>(p.fold.getResult(0).getType())
-          .getElementType()
-          .isF32() &&
-      publish->getName().stripDialect() == "publish_matrix" &&
-      (mlir::cast<mlir::MemRefType>(dst.getType()).getElementType().isBF16() ||
-       mlir::cast<mlir::MemRefType>(dst.getType()).getElementType().isF16());
   auto writeback = contiguous     ? "pitched-dma"
                    : routedNarrow ? "routed-row-dma"
                                   : "indexed-store";

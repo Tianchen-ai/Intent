@@ -158,6 +158,9 @@ LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
       return p.dot.emitError(
           "no cooperative storage layout for this contraction");
     int slots = setup.getAttrOfType<IntegerAttr>("dsa.panel_lookahead").getInt() ? 2 : 1;
+    if (setup.getRegion(0).front().front().getAttrOfType<StringAttr>("dsa.transfer") ==
+        "segmented-gather-dma")
+      priv("route_segment", i32, m);
     shared("shared_left", elem, m * k, slots);
     shared("shared_right", elem, n * k, slots);
     auto &rhs = *setup.getRegion(0).front().front().getNextNode();
