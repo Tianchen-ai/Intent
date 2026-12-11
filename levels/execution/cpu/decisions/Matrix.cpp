@@ -253,25 +253,35 @@ MatrixEngine matrixEngine(Operation &domain) {
     return MatrixEngine::Brgemm;
   if (domain.hasAttr("cpu.register_fma"))
     return MatrixEngine::RegisterFma;
-  auto id = domain.getAttrOfType<StringAttr>("cpu.implementation");
-  return llvm::StringSwitch<MatrixEngine>(id ? id.getValue() : StringRef{})
-      .Case("exits/weft::weft-amx-bf16", MatrixEngine::MatrixBFloat)
-      .Case("exits/mojo::vnni-dot4", MatrixEngine::VnniDot4)
-      .Case("exits/mojo::avx512-bf16-dot", MatrixEngine::Bf16Dot)
-      .Default(MatrixEngine::Software);
+  return MatrixEngine::Software;
 }
-MatrixPanelKernel matrixPanelKernel(Operation &domain, const MatrixMachine *matrix) {
-  if (auto kind = domain.getAttrOfType<IntegerAttr>("cpu.matrix_panel_kernel"))
-    return static_cast<MatrixPanelKernel>(kind.getInt());
-  auto id = domain.getAttrOfType<StringAttr>("cpu.implementation");
-  if (matrix && id) {
-    auto match = llvm::find_if(matrix->contracts, [&](const auto &contract) {
-      return contract.id == id.getValue();
-    });
-    if (match != matrix->contracts.end())
-      return match->panelKernel;
+MatrixPanelKernel bindMatrixPanelKernel(Operation &domain, const MatrixMachine *matrix) {
+  auto kernel = domain.getAttrOfType<IntegerAttr>("cpu.matrix_panel_kernel");
+  auto engine = domain.getAttrOfType<IntegerAttr>("cpu.matrix_engine");
+  if (matrix && (!kernel || !engine)) {
+    // Older checkpoints identify the selected contract by its symbol.
+    auto id = domain.getAttrOfType<StringAttr>("cpu.implementation");
+    auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
+    if (id && tile) {
+      auto match = llvm::find_if(matrix->contracts, [&](const auto &contract) {
+        return contract.id == id.getValue() &&
+               tile.asArrayRef() == ArrayRef<int64_t>{contract.rows, contract.cols,
+                                                       contract.depth, contract.lanes};
+      });
+      if (match != matrix->contracts.end()) {
+        Builder b(domain.getContext());
+        if (!engine)
+          domain.setAttr("cpu.matrix_engine",
+                         b.getI32IntegerAttr(static_cast<int32_t>(match->selectedEngine())));
+        if (!kernel) {
+          kernel = b.getI32IntegerAttr(static_cast<int32_t>(match->panelKernel));
+          domain.setAttr("cpu.matrix_panel_kernel", kernel);
+        }
+      }
+    }
   }
-  return MatrixPanelKernel::WholeTile;
+  return kernel ? static_cast<MatrixPanelKernel>(kernel.getInt())
+                : MatrixPanelKernel::WholeTile;
 }
 static Type brgemmElementType(StringRef name, Builder &b) {
   return llvm::StringSwitch<Type>(name)
@@ -366,8 +376,12 @@ LogicalResult verifyMatrixPartition(func::FuncOp fn, Operation &region,
       return region.emitError("invalid matrix implementation or packing");
     auto engine = region.getAttrOfType<StringAttr>("cpu.brgemm");
     Builder b(region.getContext());
+    auto kernel = region.getAttrOfType<IntegerAttr>("cpu.matrix_panel_kernel");
     if (matched->brgemm != bool(engine) || (engine && engine != matched->dtype) ||
-        matrixEngine(region) != matched->selectedEngine() ||
+        matched->registerFma != region.hasAttr("cpu.register_fma") ||
+        (region.hasAttr("cpu.matrix_engine") &&
+         matrixEngine(region) != matched->selectedEngine()) ||
+        (kernel && kernel.getInt() != static_cast<int64_t>(matched->panelKernel)) ||
         (engine && brgemmElementType(region) != brgemmElementType(matched->dtype, b)))
       return region.emitError(
           "matrix engine differs from selected implementation");

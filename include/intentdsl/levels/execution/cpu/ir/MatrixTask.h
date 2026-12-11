@@ -105,7 +105,7 @@ struct MatrixMachine {
       contract.panelKernel = kernel;
   }
 };
-MatrixPanelKernel matrixPanelKernel(mlir::Operation &domain, const MatrixMachine *);
+MatrixPanelKernel bindMatrixPanelKernel(mlir::Operation &domain, const MatrixMachine *);
 void schedulePanelMaps(mlir::func::FuncOp fn);
 void materializeRegisterTile(mlir::func::FuncOp fn);
 void materializePanelPreparations(mlir::func::FuncOp fn, bool zeroTailSpan);

@@ -526,16 +526,8 @@ static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
   bool vendorFtz = brgemm && brgemmType.isBF16();
   bool allowFtz = kir::permitsBf16Dot(&dot);
   if (vendorFtz && !allowFtz && (!wholeTile || valueProduct)) {
-    if (wholeTile)
-      return dot.emitError("BF16 BRGeMM requires input and output FTZ permission");
-    auto contract = fn->getAttrOfType<StringAttr>("kir.bf16_dot");
-    return dot.emitError("exits/mojo::onednn-brgemm-bf16 requires the native "
-                         "BF16 dot contract (exits/mojo::bf16-dot-denormal -> "
-                         "kir.bf16_dot=\"native\", got \"")
-           << (contract ? contract.getValue() : StringRef("unset"))
-           << "\") or subnormal flush permission; authorize with default BF16 "
-              "dot semantics, denormal_fp_math=\"preserve-sign\", or "
-              "allow_subnormal_ftz=True";
+    return dot.emitError("BF16 BRGeMM requires input and output FTZ permission")
+           << " for " << implementation.getValue();
   }
 
   Location loc = fn.getLoc();
@@ -658,7 +650,7 @@ LogicalResult materializeMatrixSchedule(func::FuncOp fn, const MatrixMachine *ma
   Operation *task = findMatrixTask(fn);
   if (!task)
     return success();
-  auto kernel = matrixPanelKernel(task->getRegion(0).front().front(), matrix);
+  auto kernel = bindMatrixPanelKernel(task->getRegion(0).front().front(), matrix);
   bool independentPacking = matrix && matrix->independentPackingTeams;
   materializeRegisterTile(fn);
   materializePanelPreparations(fn, matrix && matrix->useStreamTailSpan);
@@ -668,7 +660,7 @@ LogicalResult materializeMatrixSchedule(func::FuncOp fn, const MatrixMachine *ma
     return failure();
   materializeHostThreadPartition(fn, matrix && matrix->testGridColumnCount);
   materializeRoutedScatter(fn);
-  return materializeMatrixHostSchedule(fn, independentPacking);
+  return materializeMatrixHostSchedule(fn, independentPacking, kernel);
 }
 
 LogicalResult bindMatrixExecutable(func::FuncOp fn, const MatrixMachine *matrix) {

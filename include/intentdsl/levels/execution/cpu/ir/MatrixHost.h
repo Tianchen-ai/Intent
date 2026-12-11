@@ -54,7 +54,8 @@ void invokePanel(mlir::OpBuilder &, mlir::Location, mlir::ValueRange views,
                  mlir::Value brgemm = {}, mlir::Value scratch = {},
                  mlir::Value externalAccumulator = {});
 mlir::LogicalResult materializeMatrixHostSchedule(mlir::func::FuncOp,
-                                                   bool independentPacking);
+                                                   bool independentPacking,
+                                                   MatrixPanelKernel);
 struct MatrixJobCounts {
   int64_t rows, columns, jobs;
 };
