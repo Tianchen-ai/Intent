@@ -154,7 +154,8 @@ LogicalResult OrderedLowerer::lowerOp(Operation &op) {
         return failure();
     for (auto [result, yielded] :
          llvm::zip_equal(region.getResults(), block.getTerminator()->getOperands()))
-      values[result] = values.at(yielded);
+      // Inserting the result may rehash the table containing its source.
+      values[result] = TaskTerm(values.at(yielded));
     return success();
   }
   if (auto loop = dyn_cast<scf::ForOp>(op)) {
@@ -224,7 +225,7 @@ LogicalResult OrderedLowerer::lowerOp(Operation &op) {
         if (failed(lowerOp(inst)))
           return failure();
       for (auto [result, value] : llvm::zip_equal(branch.getResults(), branch.thenYield().getOperands()))
-        values[result] = values.at(value);
+        values[result] = TaskTerm(values.at(value));
       return success();
     }
     SmallVector<Type> types, nativeTypes;
