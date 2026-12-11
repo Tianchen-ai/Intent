@@ -382,15 +382,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         for (int64_t r = 0; r < mr; ++r)
           emitFullRow(constIdx(b, loc, r));
       } else {
-        OperationState frLoop(loc, MojoForRange::getOperationName());
-        frLoop.addOperands(
-            {constIdx(b, loc, 0), constIdx(b, loc, mr), constIdx(b, loc, 1)});
-        Block &frBb = frLoop.addRegion()->emplaceBlock();
-        Value frIv = frBb.addArgument(b.getIndexType(), loc);
-        b.create(frLoop);
-        b.setInsertionPointToEnd(&frBb);
-        emitFullRow(frIv);
-        b.create<MojoEnd>(loc);
+        Value lo = constIdx(b, loc, 0), hi = constIdx(b, loc, mr);
+        auto loop = b.create<scf::ForOp>(loc, lo, hi, constIdx(b, loc, 1));
+        b.setInsertionPoint(loop.getBody()->getTerminator());
+        emitFullRow(loop.getInductionVar());
         b.setInsertionPointToEnd(&fBb);
       }
       b.create<MojoEnd>(loc);
@@ -404,12 +399,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         b.create<arith::IndexCastOp>(loc, b.getIndexType(), argR).getResult();
     Value cBound =
         b.create<arith::IndexCastOp>(loc, b.getIndexType(), argC).getResult();
-    OperationState rLoop(loc, MojoForRange::getOperationName());
-    rLoop.addOperands({c0, rBound, c1});
-    Block &rBb = rLoop.addRegion()->emplaceBlock();
-    Value rIv = rBb.addArgument(b.getIndexType(), loc);
-    b.create(rLoop);
-    b.setInsertionPointToEnd(&rBb);
+    auto rLoop = b.create<scf::ForOp>(loc, c0, rBound, c1);
+    Value rIv = rLoop.getInductionVar();
+    b.setInsertionPoint(rLoop.getBody()->getTerminator());
 
     Value rowBase = b.create<arith::MulIOp>(loc, rIv, cBound);
     Value laneStep = constIdx(b, loc, lanes);
@@ -437,7 +429,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                    views.back());
       b.create<MojoEnd>(loc);
     }
-    b.setInsertionPointToEnd(&rBb);
+    b.setInsertionPoint(rLoop.getBody()->getTerminator());
 
     // Scalar tail loop: while c < C (starting at (C // lanes) * lanes)
     Value vecDone = b.create<arith::MulIOp>(
@@ -464,8 +456,6 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       emitStoreOut(b, loc, panelPtrs.back(), rIv, cScaIv, epi, 1, views.back());
       b.create<MojoEnd>(loc);
     }
-    b.setInsertionPointToEnd(&rBb);
-    b.create<MojoEnd>(loc);
     b.setInsertionPointToEnd(&pfnBb);
     b.create<MojoPanelReturn>(loc, TypeRange{}, ValueRange{},
                               ArrayRef<NamedAttribute>{b.getNamedAttr(

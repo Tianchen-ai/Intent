@@ -221,6 +221,15 @@ def Cpu_PanelMultiply : Inst<"panel_multiply", [Pure, AllTypesMatch<["lhs", "res
 def Cpu_PanelWrite : Inst<"panel_write"> {
   let arguments = (ins AnyType:$view, AnyType:$value, Variadic<Index>:$coordinates);
 }
+def Cpu_PanelSliceEncoding : AttrDef<Cpu_Dialect, "PanelSliceEncoding"> {
+  let mnemonic = "panel_slice";
+  let parameters = (ins "::mlir::DenseI64ArrayAttr":$axes);
+  let assemblyFormat = "`<` $axes `>`";
+}
+def Cpu_PanelSlice : Inst<"panel_slice", [Pure]> {
+  let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates);
+  let results = (outs AnyType:$slice);
+}
 def Cpu_PanelContract : Inst<"panel_contract", [Pure]> {
   let summary = "Contract two resident panels under the selected engine contract";
   let arguments = (ins AnyType:$lhs, AnyType:$rhs,

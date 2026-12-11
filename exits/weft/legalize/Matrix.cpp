@@ -2,6 +2,7 @@
 #include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
 #include "Matrix.h"
 #include "../ir/WeftTypes.h"
 #include "compilerinfra/Assembly.h"
@@ -96,16 +97,21 @@ Value slicePanel(OpBuilder &b, Location loc, Value viewArgument,
 }
 
 Type lowerPanelCarrier(Type type) {
+  if (auto vector = dyn_cast<VectorType>(type))
+    return WeftType::getValue(type.getContext(), vector.getElementType(),
+                              vector.getShape(), {2});
   auto tensor = dyn_cast<RankedTensorType>(type);
   if (!tensor)
     return type;
-  auto axes = cast<DenseI64ArrayAttr>(tensor.getEncoding()).asArrayRef();
+  auto slice = dyn_cast<intentdsl::cpu::PanelSliceEncodingAttr>(tensor.getEncoding());
+  auto axes = slice ? slice.getAxes().asArrayRef()
+                    : cast<DenseI64ArrayAttr>(tensor.getEncoding()).asArrayRef();
   SmallVector<int64_t> dims(tensor.getShape());
   for (auto [dim, axis] : llvm::zip(dims, axes))
     if (ShapedType::isDynamic(dim))
       dim = axis == 2 ? -2 : -1;
-  return WeftTypeSpec{tensor.getElementType(), std::move(dims),
-                      SmallVector<int64_t>(axes)}.valueType(type.getContext());
+  WeftTypeSpec spec{tensor.getElementType(), std::move(dims), SmallVector<int64_t>(axes)};
+  return slice ? spec.sliceType(type.getContext()) : spec.valueType(type.getContext());
 }
 
 struct LowerPanelAdd : OpConversionPattern<intentdsl::cpu::PanelAdd> {
@@ -187,6 +193,12 @@ struct LowerPanelWrite : OpConversionPattern<intentdsl::cpu::PanelWrite> {
     auto view = dyn_cast<WeftType>(args.getView().getType());
     if (!view || args.getCoordinates().size() > view.getDims().size())
       return rw.notifyMatchFailure(op, "expected a bound writable panel view");
+    if (view.getKind() == WeftTypeKind::Slice) {
+      if (!args.getCoordinates().empty())
+        return rw.notifyMatchFailure(op, "a bound slice takes no extra coordinates");
+      rw.replaceOpWithNewOp<TaskCommitOp>(op, args.getValue(), args.getView());
+      return success();
+    }
     SmallVector<std::optional<Value>> coords(args.getCoordinates().begin(),
                                             args.getCoordinates().end());
     coords.resize(view.getDims().size());
@@ -206,6 +218,21 @@ struct LowerPanelConstant : OpConversionPattern<arith::ConstantOp> {
   }
 };
 
+struct LowerPanelSlice : OpConversionPattern<intentdsl::cpu::PanelSlice> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelSlice op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    auto view = dyn_cast<WeftType>(args.getView().getType());
+    if (!view || view.getKind() != WeftTypeKind::View ||
+        args.getCoordinates().size() > view.getDims().size())
+      return rw.notifyMatchFailure(op, "expected a bound panel subview");
+    SmallVector<std::optional<Value>> coords(args.getCoordinates().begin(),
+                                            args.getCoordinates().end());
+    coords.resize(view.getDims().size());
+    rw.replaceOp(op, slicePanel(rw, op.getLoc(), args.getView(), coords, false));
+    return success();
+  }
+};
 struct LowerPanelContract : OpConversionPattern<intentdsl::cpu::PanelContract> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(intentdsl::cpu::PanelContract op,
@@ -234,35 +261,6 @@ struct LowerPanelContract : OpConversionPattern<intentdsl::cpu::PanelContract> {
   }
 };
 
-SmallVector<Value> bindRegisterTile(OpBuilder &b, intentdsl::cpu::RegisterTile tile,
-                                    Value lhs, Value rhs) {
-  auto &body = tile.getBody().front();
-  IRMapping mapping;
-  mapping.map(body.getArgument(0), lhs);
-  mapping.map(body.getArgument(1), rhs);
-  auto bindType = [&](Value value) {
-    if (auto vec = dyn_cast<VectorType>(value.getType()))
-      value.setType(WeftType::getValue(b.getContext(), vec.getElementType(),
-                                       vec.getShape(), {2}));
-  };
-  for (auto &op : body.without_terminator()) {
-    auto *copy = b.clone(op, mapping);
-    copy->walk([&](Operation *nested) {
-      for (Value result : nested->getResults())
-        bindType(result);
-      for (Region &region : nested->getRegions())
-        for (Block &block : region)
-          for (BlockArgument arg : block.getArguments())
-            bindType(arg);
-      if (isa<arith::ConstantOp>(nested))
-        nested->setAttr("cpu.register_tile", b.getUnitAttr());
-    });
-  }
-  SmallVector<Value> results;
-  for (Value v : body.getTerminator()->getOperands())
-    results.push_back(mapping.lookup(v));
-  return results;
-}
 } // namespace
 
 void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
@@ -298,6 +296,7 @@ void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
   gate.illegalOps.insert(intentdsl::cpu::PanelScale::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelMultiply::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelWrite::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::PanelSlice::getOperationName().str());
   PatternContribution pattern;
   pattern.name = "register-tile";
   pattern.at = "weft@realized";
@@ -305,7 +304,7 @@ void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
   pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                         const TargetProfile &) {
     patterns.add<LowerPanelRead, LowerPanelSplat, LowerPanelScale,
-                 LowerPanelMultiply, LowerPanelWrite, LowerPanelConstant>(
+                 LowerPanelMultiply, LowerPanelWrite, LowerPanelSlice, LowerPanelConstant>(
         *types, patterns.getContext());
   };
   pattern.dynamicOps = {{arith::ConstantOp::getOperationName().str(),
@@ -389,7 +388,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   int64_t M = extents[0], N = extents[1], K = extents[2], G = extents[3];
   int64_t mr = tile[0], nr = tile[1];
   auto geometry = intentdsl::cpu::readPackedPanelGeometry(domain);
-  bool emptyRed = (K == 0);
 
   auto slotOf = [](Value v) { return cast<BlockArgument>(v).getArgNumber(); };
   auto argStrides = [&](unsigned s) {
@@ -404,9 +402,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       intentdsl::cpu::matrixRouting(domain);
   bool grouped = offsetsSlot >= 0;
 
-  auto shape = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.panel_extents");
-  int64_t rowsDim = shape[0], cols = shape[1] < 0 ? -2 : shape[1];
-
   Type f32Ty = Float32Type::get(ctx);
 
   if (failed(intentdsl::cpu::materializeMatrixPanelViews(fn, true)) ||
@@ -417,8 +412,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   intentdsl::cpu::materializeHostPreparations(fn, true);
   intentdsl::cpu::MatrixBuffers buffers(fn);
   SmallVector<SlotSpec, 8> slots;
-  unsigned firstBias = emptyRed ? 0 : 2;
-  intentdsl::cpu::MatrixEpilogue epilogue(domain);
   for (auto view : task->getRegion(0).front().getOps<intentdsl::cpu::PanelView>()) {
     WeftTypeSpec type{view.getElementType(), {}, {}};
     type.dims.assign(view.getExtents().begin(), view.getExtents().end());
@@ -500,13 +493,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   auto index = [&](int64_t n) -> Value {
     return b.create<TaskConstOp>(loc, b.getIndexType(), b.getIndexAttr(n));
   };
-  auto admit = [&](unsigned slot, ArrayRef<std::optional<Value>> coordinates) {
-    return slicePanel(b, loc, viewArgs[slot], coordinates, true);
-  };
-  auto commit = [&](Value value, ArrayRef<std::optional<Value>> coordinates) {
-    Value slice = slicePanel(b, loc, viewArgs.back(), coordinates, false);
-    b.create<TaskCommitOp>(loc, value, slice);
-  };
   Type i1Ty = b.getI1Type();
   Type i32Ty = b.getI32Type();
   auto emitDimAssume = [&](Value sym, StringRef pred, int64_t boundVal) {
@@ -524,53 +510,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     emitDimAssume(symC, "le", nr);
   }
 
-  auto applyEpilogue = [&](Value acc, Type accElem, ArrayRef<int64_t> outDims,
-                           ArrayRef<int64_t> outAxes,
-                           std::optional<Value> biasCoord) {
-    WeftTypeSpec curSpec{
-        accElem, SmallVector<int64_t>(outDims.begin(), outDims.end()),
-        SmallVector<int64_t>(outAxes.begin(), outAxes.end())};
-    return epilogue.apply(
-        b, loc, acc,
-        [&](unsigned i) {
-          unsigned slot = firstBias + i;
-          return admit(slot, {biasCoord});
-        },
-        [&](Type element) {
-          curSpec.elemTy = element;
-          return curSpec.valueType(ctx);
-        });
-  };
-
-  auto registerTile = dyn_cast<intentdsl::cpu::RegisterTile>(domain.getNextNode());
-  if (emptyRed || (!registerTile && !domain.hasAttr("cpu.tile_product"))) {
-    SmallVector<Value> arguments(viewArgs.begin(), viewArgs.end());
-    arguments.append({symR, symC});
-    intentdsl::cpu::bindMatrixPanelEngine(b, task, arguments, lowerPanelCarrier);
-  } else {
-    Type accElem = slots[0].t.elemTy.isInteger(8) ? i32Ty : f32Ty;
-    if (registerTile) {
-      auto results = bindRegisterTile(b, registerTile, viewArgs[0], viewArgs[1]);
-      auto rowIndices = ArrayRef<Value>(results).take_front(rowsDim);
-      auto accumulators = ArrayRef<Value>(results).drop_front(rowsDim);
-      for (auto [row, acc] : llvm::zip_equal(rowIndices, accumulators)) {
-        Value destination =
-            slicePanel(b, loc, viewArgs.back(), {row, std::nullopt}, false);
-        Value converted = applyEpilogue(acc, accElem, {cols}, {2}, std::nullopt);
-        b.create<TaskCommitOp>(loc, converted, destination);
-      }
-    } else {
-      Value va = admit(0, SmallVector<std::optional<Value>>(slots[0].t.dims.size()));
-      Value vb = admit(1, SmallVector<std::optional<Value>>(slots[1].t.dims.size()));
-      int64_t outRowDim = slots.back().t.dims[0];
-      int64_t outColDim = slots.back().t.dims[1];
-      Value accVal = intentdsl::cpu::bindMatrixPanelEngine(
-                         b, task, {va, vb}, lowerPanelCarrier).front();
-      Value outVal = applyEpilogue(accVal, accElem, {outRowDim, outColDim},
-                                   {1, 2}, std::nullopt);
-      commit(outVal, {std::nullopt, std::nullopt});
-    }
-  }
+  viewArgs.append({symR, symC});
+  intentdsl::cpu::bindMatrixPanelEngine(b, task, viewArgs, lowerPanelCarrier);
   b.create<intentdsl::wefthost::EndOp>(loc);
 
   // ---------------- Region 1: Host ("host.c") ----------------
