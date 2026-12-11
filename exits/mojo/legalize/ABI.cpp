@@ -4,6 +4,9 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Pass/Pass.h"
+#include "Dialect.h.inc"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 using namespace compilerinfra;
 using namespace mlir;
@@ -11,7 +14,8 @@ using namespace mlir;
 namespace CI_UNIT_NAMESPACE {
 bool hasMojoMatrixProgram(ModuleOp);
 bool hasMojoOrderedProgram(ModuleOp);
-llvm::Error describeMojoMatrixPackage(func::FuncOp, Operation &,
+llvm::Error describeMojoMatrixPackage(func::FuncOp,
+                                      intentdsl::rowmojo::MojoMatrixProgram,
                                       llvm::raw_pwrite_stream &);
 llvm::Error describeMojoOrderedPackage(func::FuncOp, Operation &,
                                        llvm::raw_pwrite_stream &);
@@ -33,7 +37,7 @@ struct Publish : PassWrapper<Publish, OperationPass<ModuleOp>> {
     bool fast = contract && contract.getValue() == "on" &&
                 !fn->hasAttr("kir.strict_numerics");
     fn.walk([&](Operation *op) {
-      if (op->getName().getStringRef() == "mojo_row.runtime_source")
+      if (isa<intentdsl::rowmojo::MojoRuntimeSource>(op))
         fast = false;
       if (auto mul = dyn_cast<arith::MulFOp>(op))
         fast &= compilerinfra::hasFastMath(mul, arith::FastMathFlags::contract);
@@ -62,7 +66,9 @@ struct Publish : PassWrapper<Publish, OperationPass<ModuleOp>> {
     llvm::raw_svector_ostream os(metadata);
     llvm::Error err = llvm::Error::success();
     if (hasMojoMatrixProgram(module))
-      err = describeMojoMatrixPackage(fn, fn.front().front(), os);
+      err = describeMojoMatrixPackage(
+          fn, cast<intentdsl::rowmojo::MojoMatrixProgram>(fn.front().front()),
+          os);
     else if (hasMojoOrderedProgram(module))
       err = describeMojoOrderedPackage(fn, fn.front().front(), os);
     else

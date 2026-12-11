@@ -10,6 +10,8 @@ def ErfcOp : Op<RowMojo_Dialect, "erfc", [Pure, SameOperandsAndResultType]> {
 class RowInst<string mnemonic,list<Trait> traits=[]> : Op<RowMojo_Dialect,mnemonic,traits>;
 // Terminal matrix operations
 def MojoMatrixProgram : RowInst<"matrix_program",[SingleBlock]> {
+  let arguments=(ins DenseI64ArrayAttr:$tile, DenseI64ArrayAttr:$extents,
+                     FlatSymbolRefAttr:$implementation, BoolAttr:$uses_brgemm);
   let regions=(region AnyRegion:$panel, AnyRegion:$host);
 }
 def MojoPanelFn : RowInst<"panel_fn",[SingleBlock, IsolatedFromAbove]> {

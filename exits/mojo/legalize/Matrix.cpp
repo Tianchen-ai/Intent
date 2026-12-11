@@ -63,16 +63,6 @@ VectorType mlirVecType(OpBuilder &b, int64_t width, StringRef dt) {
   return VectorType::get({std::max<int64_t>(1, width)}, mlirVecElemType(b, dt));
 }
 
-Operation *makeOp(OpBuilder &b, Location loc, StringRef name,
-                  ValueRange operands = {}, TypeRange types = {},
-                  ArrayRef<NamedAttribute> attrs = {}) {
-  OperationState s(loc, ("mojo_row." + name).str());
-  s.addOperands(operands);
-  s.addTypes(types);
-  s.addAttributes(attrs);
-  return b.create(s);
-}
-
 Value constIdx(OpBuilder &b, Location loc, int64_t v) {
   return b.create<arith::ConstantIndexOp>(loc, v);
 }
@@ -166,13 +156,12 @@ void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
   unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
 }
 
-llvm::Error describeMojoMatrixPackage(func::FuncOp fn, Operation &prog,
+llvm::Error describeMojoMatrixPackage(func::FuncOp fn, MojoMatrixProgram prog,
                                       llvm::raw_pwrite_stream &out) {
   auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
   if (!abi)
     return abi.takeError();
-  auto tile = prog.getAttrOfType<DenseI64ArrayAttr>("tile");
-  bool usesBrgemm = prog.getAttrOfType<BoolAttr>("uses_brgemm").getValue();
+  auto tile = prog.getTile();
   out << llvm::json::Value(llvm::json::Object{
       {"version", 2},
       {"fp_contract",
@@ -180,8 +169,8 @@ llvm::Error describeMojoMatrixPackage(func::FuncOp fn, Operation &prog,
       {"source", ""},
       {"host", ""},
       {"returns_status", true},
-      {"onednn", usesBrgemm},
-      {"allow_subnormal_ftz", intentdsl::kir::permitsBf16Dot(&prog)},
+      {"onednn", prog.getUsesBrgemm()},
+      {"allow_subnormal_ftz", intentdsl::kir::permitsBf16Dot(prog)},
       {"domain", intentdsl::publishDomain(fn)},
       {"abi", std::move(*abi)},
       {"rows", llvm::json::Array{llvm::json::Object{{"grain", tile[0]},
@@ -364,21 +353,14 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
 
   Location loc = fn.getLoc();
   OpBuilder b(&fn.front().front());
-  OperationState progState(loc, "mojo_row.matrix_program");
-  progState.addAttribute("tile", tile);
-  progState.addAttribute("extents", extents);
-  progState.addAttribute("uses_brgemm", b.getBoolAttr(usesBrgemm));
-  progState.addAttribute(
-      "denormal-fp-math",
-      b.getStringAttr(intentdsl::kir::getDenormalFpMath(&dot)));
-  progState.addAttribute("implementation",
-                         FlatSymbolRefAttr::get(fn.getContext(), implId));
-  progState.addRegion();
-  progState.addRegion();
-  Operation *prog = b.create(progState);
+  auto prog = b.create<MojoMatrixProgram>(
+      loc, tile, extents, FlatSymbolRefAttr::get(fn.getContext(), implId),
+      b.getBoolAttr(usesBrgemm));
+  prog->setAttr("denormal-fp-math",
+                b.getStringAttr(intentdsl::kir::getDenormalFpMath(&dot)));
 
   // ---------------- Region 0: Panel ("row.mojo") ----------------
-  Block &panelTop = prog->getRegion(0).emplaceBlock();
+  Block &panelTop = prog.getPanel().emplaceBlock();
   b.setInsertionPointToEnd(&panelTop);
   SmallVector<Attribute> paramDtypes;
   for (auto &v : views)
@@ -390,19 +372,14 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   int64_t kBrgemmKc = kBlock ? kBlock.getInt() : K;
   bool usesStack = usesBrgemm && !useKcMacro;
 
-  OperationState pfnState(loc, "mojo_row.panel_fn");
-  pfnState.addAttribute("param_dtypes", b.getArrayAttr(paramDtypes));
-  pfnState.addAttribute("uses_brgemm", b.getBoolAttr(usesBrgemm));
-  pfnState.addAttribute("uses_round_bf16", b.getBoolAttr(epilogue.roundsBf16()));
-  pfnState.addAttribute("uses_vnni", b.getBoolAttr(usesVnni || usesBf16Dot));
-  pfnState.addAttribute("uses_stack", b.getBoolAttr(usesStack));
-  pfnState.addAttribute("tile_bounds", b.getDenseI64ArrayAttr({mr, nr}));
-  pfnState.addAttribute("external_c_buf", b.getBoolAttr(useKcMacro));
-  pfnState.addRegion();
-  Operation *pfnOp = b.create(pfnState);
-  makeOp(b, loc, "end");
+  auto pfnOp = b.create<MojoPanelFn>(
+      loc, b.getArrayAttr(paramDtypes), b.getBoolAttr(usesBrgemm),
+      b.getBoolAttr(epilogue.roundsBf16()),
+      b.getBoolAttr(usesVnni || usesBf16Dot), b.getBoolAttr(usesStack),
+      b.getDenseI64ArrayAttr({mr, nr}), b.getBoolAttr(useKcMacro));
+  b.create<MojoEnd>(loc);
 
-  Block &pfnBb = pfnOp->getRegion(0).emplaceBlock();
+  Block &pfnBb = pfnOp.getBody().emplaceBlock();
   SmallVector<Value> panelPtrs;
   for (size_t i = 0; i < views.size(); ++i)
     panelPtrs.push_back(pfnBb.addArgument(b.getIndexType(), loc));
@@ -448,24 +425,27 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Value cBuf =
         useKcMacro
             ? argExtCBuf
-            : makeOp(b, loc, "stack_alloc", {}, {b.getIndexType()},
-                     {b.getNamedAttr("dtype",
-                                     TypeAttr::get(mlirVecElemType(b, accDtype))),
-                      b.getNamedAttr("count", b.getI64IntegerAttr(mr * nr)),
-                      b.getNamedAttr("alignment", b.getI64IntegerAttr(64))})
+            : b.create<MojoStackAlloc>(
+                   loc, TypeRange{b.getIndexType()}, ValueRange{},
+                   ArrayRef<NamedAttribute>{
+                       b.getNamedAttr("dtype", TypeAttr::get(mlirVecElemType(
+                                                   b, accDtype))),
+                       b.getNamedAttr("count", b.getI64IntegerAttr(mr * nr)),
+                       b.getNamedAttr("alignment", b.getI64IntegerAttr(64))})
                   ->getResult(0);
     Value tileSt =
-        makeOp(b, loc, "brgemm_call",
-               {argBrgH, panelPtrs[0], panelPtrs[1], cBuf, argBrgS},
-               {b.getI32Type()},
-               {b.getNamedAttr("allow_subnormal_ftz", b.getBoolAttr(emitFtz)),
-                implNamedAttr})
+        b.create<MojoBrgemmCall>(
+             loc, TypeRange{b.getI32Type()},
+             ValueRange{argBrgH, panelPtrs[0], panelPtrs[1], cBuf, argBrgS},
+             ArrayRef<NamedAttribute>{
+                 b.getNamedAttr("allow_subnormal_ftz", b.getBoolAttr(emitFtz)),
+                 implNamedAttr})
             ->getResult(0);
-    makeOp(b, loc, "check_status", {tileSt});
+    b.create<MojoCheckStatus>(loc, tileSt);
 
     // Fast full-tile epilogue when R == mr and C == nr
     {
-      OperationState fullIf(loc, "mojo_row.if_full_tile");
+      OperationState fullIf(loc, MojoIfFullTile::getOperationName());
       fullIf.addOperands({argR, argC});
       fullIf.addAttribute("rows", b.getI64IntegerAttr(mr));
       fullIf.addAttribute("cols", b.getI64IntegerAttr(nr));
@@ -479,10 +459,12 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           Value cIdx = constIdx(b, loc, v * lanes);
           Value cAddr = makeAddr(b, loc, cBuf, {rIdx, cIdx}, {nr, 1});
           Value vec =
-              makeOp(b, loc, "load_vec", {cBuf, cAddr},
-                     {mlirVecType(b, lanes, accDtype)},
-                     {b.getNamedAttr("width", b.getI64IntegerAttr(lanes)),
-                      b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
+              b.create<MojoLoadVec>(
+                   loc, TypeRange{mlirVecType(b, lanes, accDtype)},
+                   ValueRange{cBuf, cAddr},
+                   ArrayRef<NamedAttribute>{
+                       b.getNamedAttr("width", b.getI64IntegerAttr(lanes)),
+                       b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
                   ->getResult(0);
           Value epi = emitEpilogue(vec, cIdx, lanes);
           emitStoreOut(b, loc, panelPtrs.back(), rIdx, cIdx, epi, lanes,
@@ -493,7 +475,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         for (int64_t r = 0; r < mr; ++r)
           emitFullRow(constIdx(b, loc, r));
       } else {
-        OperationState frLoop(loc, "mojo_row.for_range");
+        OperationState frLoop(loc, MojoForRange::getOperationName());
         frLoop.addOperands(
             {constIdx(b, loc, 0), constIdx(b, loc, mr), constIdx(b, loc, 1)});
         Block &frBb = frLoop.addRegion()->emplaceBlock();
@@ -501,10 +483,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         b.create(frLoop);
         b.setInsertionPointToEnd(&frBb);
         emitFullRow(frIv);
-        makeOp(b, loc, "end");
+        b.create<MojoEnd>(loc);
         b.setInsertionPointToEnd(&fBb);
       }
-      makeOp(b, loc, "end");
+      b.create<MojoEnd>(loc);
       b.setInsertionPointToEnd(&pfnBb);
     }
 
@@ -515,7 +497,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         b.create<arith::IndexCastOp>(loc, b.getIndexType(), argR).getResult();
     Value cBound =
         b.create<arith::IndexCastOp>(loc, b.getIndexType(), argC).getResult();
-    OperationState rLoop(loc, "mojo_row.for_range");
+    OperationState rLoop(loc, MojoForRange::getOperationName());
     rLoop.addOperands({c0, rBound, c1});
     Block &rBb = rLoop.addRegion()->emplaceBlock();
     Value rIv = rBb.addArgument(b.getIndexType(), loc);
@@ -525,7 +507,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     Value rowBase = b.create<arith::MulIOp>(loc, rIv, cBound);
     Value laneStep = constIdx(b, loc, lanes);
     // Vector tail loop: while c + lanes <= C
-    OperationState wVec(loc, "mojo_row.while_lt");
+    OperationState wVec(loc, MojoWhileLt::getOperationName());
     wVec.addOperands({c0, cBound, laneStep});
     wVec.addAttribute("check_step", b.getBoolAttr(true));
     Block &wvBb = wVec.addRegion()->emplaceBlock();
@@ -536,22 +518,24 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Value flatIdx = b.create<arith::AddIOp>(loc, rowBase, cVecIv);
       Value cAddr = makeAddr(b, loc, cBuf, {flatIdx}, {1});
       Value vec =
-          makeOp(b, loc, "load_vec", {cBuf, cAddr},
-                 {mlirVecType(b, lanes, accDtype)},
-                 {b.getNamedAttr("width", b.getI64IntegerAttr(lanes)),
-                  b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
+          b.create<MojoLoadVec>(
+               loc, TypeRange{mlirVecType(b, lanes, accDtype)},
+               ValueRange{cBuf, cAddr},
+               ArrayRef<NamedAttribute>{
+                   b.getNamedAttr("width", b.getI64IntegerAttr(lanes)),
+                   b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
               ->getResult(0);
       Value epi = emitEpilogue(vec, cVecIv, lanes);
       emitStoreOut(b, loc, panelPtrs.back(), rIv, cVecIv, epi, lanes,
                    views.back());
-      makeOp(b, loc, "end");
+      b.create<MojoEnd>(loc);
     }
     b.setInsertionPointToEnd(&rBb);
 
     // Scalar tail loop: while c < C (starting at (C // lanes) * lanes)
     Value vecDone = b.create<arith::MulIOp>(
         loc, b.create<arith::DivSIOp>(loc, cBound, laneStep), laneStep);
-    OperationState wSca(loc, "mojo_row.while_lt");
+    OperationState wSca(loc, MojoWhileLt::getOperationName());
     wSca.addOperands({vecDone, cBound, c1});
     wSca.addAttribute("check_step", b.getBoolAttr(false));
     Block &wsBb = wSca.addRegion()->emplaceBlock();
@@ -562,21 +546,24 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Value flatIdx = b.create<arith::AddIOp>(loc, rowBase, cScaIv);
       Value cAddr = makeAddr(b, loc, cBuf, {flatIdx}, {1});
       Value sca =
-          makeOp(b, loc, "load_vec", {cBuf, cAddr},
-                 {mlirVecType(b, 1, accDtype)},
-                 {b.getNamedAttr("width", b.getI64IntegerAttr(1)),
-                  b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
+          b.create<MojoLoadVec>(
+               loc, TypeRange{mlirVecType(b, 1, accDtype)},
+               ValueRange{cBuf, cAddr},
+               ArrayRef<NamedAttribute>{
+                   b.getNamedAttr("width", b.getI64IntegerAttr(1)),
+                   b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
               ->getResult(0);
       Value epi = emitEpilogue(sca, cScaIv, 1);
       emitStoreOut(b, loc, panelPtrs.back(), rIv, cScaIv, epi, 1, views.back());
-      makeOp(b, loc, "end");
+      b.create<MojoEnd>(loc);
     }
     b.setInsertionPointToEnd(&rBb);
-    makeOp(b, loc, "end");
+    b.create<MojoEnd>(loc);
     b.setInsertionPointToEnd(&pfnBb);
-    makeOp(b, loc, "panel_return", {}, {},
-           {b.getNamedAttr("code", b.getI32IntegerAttr(0))});
-    makeOp(b, loc, "end");
+    b.create<MojoPanelReturn>(loc, TypeRange{}, ValueRange{},
+                              ArrayRef<NamedAttribute>{b.getNamedAttr(
+                                  "code", b.getI32IntegerAttr(0))});
+    b.create<MojoEnd>(loc);
   } else if (usesVnni || usesBf16Dot) {
     // Packed dot products share a register block and a row-tail loop.
     int64_t vectors = nr / 16;
@@ -585,9 +572,12 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     auto u8Vec64Ty = mlirVecType(b, 64, "uint8");
     auto rhsVector = mlirVecType(b, 16 * kStep, usesBf16Dot ? "bf16" : "int8");
     auto loadVector = [&](Value ptr, Value address, Type type, int64_t width) {
-      return makeOp(b, loc, "load_vec", {ptr, address}, {type},
-                    {b.getNamedAttr("width", b.getI64IntegerAttr(width)),
-                     b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
+      return b
+          .create<MojoLoadVec>(
+              loc, TypeRange{type}, ValueRange{ptr, address},
+              ArrayRef<NamedAttribute>{
+                  b.getNamedAttr("width", b.getI64IntegerAttr(width)),
+                  b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
           ->getResult(0);
     };
     auto lhsStAttr = b.getNamedAttr(
@@ -605,23 +595,26 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         if (usesVnni) {
           Value corrIdx = constIdx(b, loc, K * nr + 64 * v);
           Value corrAddr = makeAddr(b, loc, panelPtrs[1], {corrIdx}, {1});
-          corr = makeOp(b, loc, "load_bitcast_vec",
-                        {panelPtrs[1], corrAddr}, {accumulator},
-                        {b.getNamedAttr("scalar_type",
-                                        TypeAttr::get(b.getI32Type())),
-                         b.getNamedAttr("width", b.getI64IntegerAttr(16))})
+          corr = b.create<MojoLoadBitcastVec>(
+                      loc, TypeRange{accumulator},
+                      ValueRange{panelPtrs[1], corrAddr},
+                      ArrayRef<NamedAttribute>{
+                          b.getNamedAttr("scalar_type",
+                                         TypeAttr::get(b.getI32Type())),
+                          b.getNamedAttr("width", b.getI64IntegerAttr(16))})
                      ->getResult(0);
         }
         for (int64_t m = 0; m < rows; ++m)
           accs[m * vectors + v] =
-              makeOp(b, loc, "acc_decl", corr ? ValueRange{corr} : ValueRange{},
-                     {accumulator},
-                     {b.getNamedAttr("width", b.getI64IntegerAttr(16))})
+              b.create<MojoAccDecl>(loc, TypeRange{accumulator},
+                                    corr ? ValueRange{corr} : ValueRange{},
+                                    ArrayRef<NamedAttribute>{b.getNamedAttr(
+                                        "width", b.getI64IntegerAttr(16))})
                   ->getResult(0);
       }
       Value c0 = constIdx(b, loc, 0), kBound = constIdx(b, loc, K),
             step = constIdx(b, loc, kStep);
-      OperationState kLoop(loc, "mojo_row.for_range");
+      OperationState kLoop(loc, MojoForRange::getOperationName());
       kLoop.addOperands({c0, kBound, step});
       Block &kBb = kLoop.addRegion()->emplaceBlock();
       Value kIv = kBb.addArgument(b.getIndexType(), loc);
@@ -641,15 +634,16 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         Value rCoord = addOffset(b, loc, rBase, m);
         Value aAddr = makeAddr(b, loc, panelPtrs[0], {rCoord, kIv},
                                views[0].panelStrides);
-        Value aVec = usesBf16Dot
-                         ? loadVector(panelPtrs[0], aAddr,
-                                      VectorType::get({2}, b.getBF16Type()), 2)
-                         : makeOp(b, loc, "load_i32_xor", {panelPtrs[0], aAddr},
-                                  {u8Vec64Ty})->getResult(0);
+        Value aVec =
+            usesBf16Dot
+                ? loadVector(panelPtrs[0], aAddr,
+                             VectorType::get({2}, b.getBF16Type()), 2)
+                : b.create<MojoLoadI32Xor>(loc, u8Vec64Ty, panelPtrs[0], aAddr)
+                      ->getResult(0);
         for (int64_t v = 0; v < vectors; ++v) {
           Value slot = accs[m * vectors + v];
           Value cur =
-              makeOp(b, loc, "acc_read", {slot}, {accumulator})->getResult(0);
+              b.create<MojoAccRead>(loc, accumulator, slot)->getResult(0);
           Value upd;
           if (usesBf16Dot) {
             auto n = b.getAffineDimExpr(0), k = b.getAffineDimExpr(1);
@@ -669,22 +663,25 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
               contraction->setAttr("denormal-fp-math", mode);
             upd = contraction;
           } else {
-            upd = makeOp(b, loc, "vnni_dot4", {cur, aVec, bVecs[v]},
-                         {accumulator},
-                         {lhsStAttr, rhsPackAttr, rhsPanelWAttr,
-                          kExtentAttr, implNamedAttr})->getResult(0);
+            upd = b.create<MojoVnniDot4>(
+                       loc, TypeRange{accumulator},
+                       ValueRange{cur, aVec, bVecs[v]},
+                       ArrayRef<NamedAttribute>{lhsStAttr, rhsPackAttr,
+                                                rhsPanelWAttr, kExtentAttr,
+                                                implNamedAttr})
+                      ->getResult(0);
           }
-          makeOp(b, loc, "acc_write", {slot, upd});
+          b.create<MojoAccWrite>(loc, slot, upd);
         }
       }
-      makeOp(b, loc, "end");
+      b.create<MojoEnd>(loc);
       b.setInsertionPointToEnd(targetBb);
       for (int64_t m = 0; m < rows; ++m) {
         Value rCoord = addOffset(b, loc, rBase, m);
         for (int64_t v = 0; v < vectors; ++v) {
           Value cCoord = constIdx(b, loc, v * 16);
           Value accVal =
-              makeOp(b, loc, "acc_read", {accs[m * vectors + v]}, {accumulator})
+              b.create<MojoAccRead>(loc, accumulator, accs[m * vectors + v])
                   ->getResult(0);
           Value epi = emitEpilogue(accVal, cCoord, 16);
           emitStoreOut(b, loc, panelPtrs.back(), rCoord, cCoord, epi, 16,
@@ -694,7 +691,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     };
 
     {
-      OperationState fullIf(loc, "mojo_row.if_full_tile");
+      OperationState fullIf(loc, MojoIfFullTile::getOperationName());
       fullIf.addOperands({argR, argC});
       fullIf.addAttribute("rows", b.getI64IntegerAttr(mr));
       fullIf.addAttribute("cols", b.getI64IntegerAttr(nr));
@@ -703,23 +700,24 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       b.create(fullIf);
       b.setInsertionPointToEnd(&fBb);
       emitPackedBody(mr, constIdx(b, loc, 0), &fBb);
-      makeOp(b, loc, "end");
+      b.create<MojoEnd>(loc);
       b.setInsertionPointToEnd(&pfnBb);
     }
     Value c0 = constIdx(b, loc, 0), c1 = constIdx(b, loc, 1);
     Value rBound =
         b.create<arith::IndexCastOp>(loc, b.getIndexType(), argR).getResult();
-    OperationState rLoop(loc, "mojo_row.for_range");
+    OperationState rLoop(loc, MojoForRange::getOperationName());
     rLoop.addOperands({c0, rBound, c1});
     Block &rBb = rLoop.addRegion()->emplaceBlock();
     Value rIv = rBb.addArgument(b.getIndexType(), loc);
     b.create(rLoop);
     emitPackedBody(1, rIv, &rBb);
-    makeOp(b, loc, "end");
+    b.create<MojoEnd>(loc);
     b.setInsertionPointToEnd(&pfnBb);
-    makeOp(b, loc, "panel_return", {}, {},
-           {b.getNamedAttr("code", b.getI32IntegerAttr(0))});
-    makeOp(b, loc, "end");
+    b.create<MojoPanelReturn>(loc, TypeRange{}, ValueRange{},
+                              ArrayRef<NamedAttribute>{b.getNamedAttr(
+                                  "code", b.getI32IntegerAttr(0))});
+    b.create<MojoEnd>(loc);
   } else {
     // Native SIMD FMA path
     bool isInt = views[0].dtype == "i8";
@@ -736,8 +734,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       for (int64_t r = 0; r < rows; ++r)
         for (int64_t v = 0; v < vectors; ++v)
           accs[r * vectors + v] =
-              makeOp(b, loc, "acc_decl", {}, {accVecTy},
-                     {b.getNamedAttr("width", b.getI64IntegerAttr(w))})
+              b.create<MojoAccDecl>(loc, TypeRange{accVecTy}, ValueRange{},
+                                    ArrayRef<NamedAttribute>{b.getNamedAttr(
+                                        "width", b.getI64IntegerAttr(w))})
                   ->getResult(0);
 
       Value c0 = constIdx(b, loc, 0), kTotal = constIdx(b, loc, K),
@@ -745,7 +744,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Block *pBb = nullptr;
       Value kLb = c0, kUb = kTotal, nextPVal;
       if (K > depth) {
-        OperationState pLoop(loc, "mojo_row.for_range");
+        OperationState pLoop(loc, MojoForRange::getOperationName());
         pLoop.addOperands({c0, kTotal, kStep});
         pBb = &pLoop.addRegion()->emplaceBlock();
         Value pIv = pBb->addArgument(b.getIndexType(), loc);
@@ -755,7 +754,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         nextPVal = b.create<arith::AddIOp>(loc, pIv, kStep);
         kUb = nextPVal;
       }
-      OperationState kLoop(loc, "mojo_row.for_range");
+      OperationState kLoop(loc, MojoForRange::getOperationName());
       kLoop.addOperands({kLb, kUb, c1});
       Block &kBb = kLoop.addRegion()->emplaceBlock();
       Value kIv = kBb.addArgument(b.getIndexType(), loc);
@@ -768,19 +767,23 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         Value bAddr =
             makeAddr(b, loc, panelPtrs[1], {kIv, cCoord}, views[1].panelStrides,
                      {K, N}, {0}, {1});
-        Value raw =
-            makeOp(b, loc, "load_vec", {panelPtrs[1], bAddr},
-                   {mlirVecType(b, w, views[1].dtype)},
-                   {b.getNamedAttr("width", b.getI64IntegerAttr(w)),
-                    b.getNamedAttr("lane_stride",
-                                   b.getI64IntegerAttr(views[1].panelStrides[1]))})
-                ->getResult(0);
+        Value raw = b.create<MojoLoadVec>(
+                         loc, TypeRange{mlirVecType(b, w, views[1].dtype)},
+                         ValueRange{panelPtrs[1], bAddr},
+                         ArrayRef<NamedAttribute>{
+                             b.getNamedAttr("width", b.getI64IntegerAttr(w)),
+                             b.getNamedAttr("lane_stride",
+                                            b.getI64IntegerAttr(
+                                                views[1].panelStrides[1]))})
+                        ->getResult(0);
         if (K > depth && v == 0)
           tailClamps.push_back({kLoopOp, raw.getDefiningOp(), nextPVal, kTotal});
         bVecs[v] =
-            makeOp(b, loc, "splat_cast", {raw}, {accVecTy},
-                   {b.getNamedAttr("width", b.getI64IntegerAttr(w)),
-                    b.getNamedAttr("from_scalar", b.getBoolAttr(false))})
+            b.create<MojoSplatCast>(
+                 loc, TypeRange{accVecTy}, ValueRange{raw},
+                 ArrayRef<NamedAttribute>{
+                     b.getNamedAttr("width", b.getI64IntegerAttr(w)),
+                     b.getNamedAttr("from_scalar", b.getBoolAttr(false))})
                 ->getResult(0);
       }
       bool contigLhsRows = w > 1 && rows >= 2 && (rows & (rows - 1)) == 0 &&
@@ -791,58 +794,66 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         Value aColAddr =
             makeAddr(b, loc, panelPtrs[0], {rBase, kIv}, views[0].panelStrides);
         Value aRawCol =
-            makeOp(b, loc, "load_vec", {panelPtrs[0], aColAddr},
-                   {mlirVecType(b, rows, views[0].dtype)},
-                   {b.getNamedAttr("width", b.getI64IntegerAttr(rows)),
-                    b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
+            b.create<MojoLoadVec>(
+                 loc, TypeRange{mlirVecType(b, rows, views[0].dtype)},
+                 ValueRange{panelPtrs[0], aColAddr},
+                 ArrayRef<NamedAttribute>{
+                     b.getNamedAttr("width", b.getI64IntegerAttr(rows)),
+                     b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
                 ->getResult(0);
-        aColVec =
-            makeOp(b, loc, "splat_cast", {aRawCol},
-                   {mlirVecType(b, rows, accDtype)},
-                   {b.getNamedAttr("width", b.getI64IntegerAttr(rows)),
-                    b.getNamedAttr("from_scalar", b.getBoolAttr(false))})
-                ->getResult(0);
+        aColVec = b.create<MojoSplatCast>(
+                       loc, TypeRange{mlirVecType(b, rows, accDtype)},
+                       ValueRange{aRawCol},
+                       ArrayRef<NamedAttribute>{
+                           b.getNamedAttr("width", b.getI64IntegerAttr(rows)),
+                           b.getNamedAttr("from_scalar", b.getBoolAttr(false))})
+                      ->getResult(0);
       }
       for (int64_t r = 0; r < rows; ++r) {
         Value aVec;
         if (contigLhsRows) {
-          aVec =
-              makeOp(b, loc, "splat_lane", {aColVec}, {accVecTy},
-                     {b.getNamedAttr("width", b.getI64IntegerAttr(w)),
-                      b.getNamedAttr("lane", b.getI64IntegerAttr(r))})
-                  ->getResult(0);
+          aVec = b.create<MojoSplatLane>(
+                      loc, TypeRange{accVecTy}, ValueRange{aColVec},
+                      ArrayRef<NamedAttribute>{
+                          b.getNamedAttr("width", b.getI64IntegerAttr(w)),
+                          b.getNamedAttr("lane", b.getI64IntegerAttr(r))})
+                     ->getResult(0);
         } else {
           Value rCoord = addOffset(b, loc, rBase, r);
           Value aAddr = makeAddr(b, loc, panelPtrs[0], {rCoord, kIv},
                                  views[0].panelStrides);
           Value aSca =
-              makeOp(b, loc, "load_vec", {panelPtrs[0], aAddr},
-                     {mlirVecType(b, 1, views[0].dtype)},
-                     {b.getNamedAttr("width", b.getI64IntegerAttr(1)),
-                      b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
+              b.create<MojoLoadVec>(
+                   loc, TypeRange{mlirVecType(b, 1, views[0].dtype)},
+                   ValueRange{panelPtrs[0], aAddr},
+                   ArrayRef<NamedAttribute>{
+                       b.getNamedAttr("width", b.getI64IntegerAttr(1)),
+                       b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
                   ->getResult(0);
-          aVec =
-              makeOp(b, loc, "splat_cast", {aSca}, {accVecTy},
-                     {b.getNamedAttr("width", b.getI64IntegerAttr(w)),
-                      b.getNamedAttr("from_scalar", b.getBoolAttr(true))})
-                  ->getResult(0);
+          aVec = b.create<MojoSplatCast>(
+                      loc, TypeRange{accVecTy}, ValueRange{aSca},
+                      ArrayRef<NamedAttribute>{
+                          b.getNamedAttr("width", b.getI64IntegerAttr(w)),
+                          b.getNamedAttr("from_scalar", b.getBoolAttr(true))})
+                     ->getResult(0);
         }
         for (int64_t v = 0; v < vectors; ++v) {
           Value slot = accs[r * vectors + v];
-          Value cur =
-              makeOp(b, loc, "acc_read", {slot}, {accVecTy})->getResult(0);
+          Value cur = b.create<MojoAccRead>(loc, accVecTy, slot)->getResult(0);
           Value upd =
-              makeOp(b, loc, "simd_fma", {cur, aVec, bVecs[v]}, {accVecTy},
-                     {b.getNamedAttr("is_int", b.getBoolAttr(isInt)),
-                      lhsStAttr, rhsStAttr, implNamedAttr})
+              b.create<MojoSimdFma>(
+                   loc, TypeRange{accVecTy}, ValueRange{cur, aVec, bVecs[v]},
+                   ArrayRef<NamedAttribute>{
+                       b.getNamedAttr("is_int", b.getBoolAttr(isInt)),
+                       lhsStAttr, rhsStAttr, implNamedAttr})
                   ->getResult(0);
-          makeOp(b, loc, "acc_write", {slot, upd});
+          b.create<MojoAccWrite>(loc, slot, upd);
         }
       }
-      makeOp(b, loc, "end");
+      b.create<MojoEnd>(loc);
       if (pBb) {
         b.setInsertionPointToEnd(pBb);
-        makeOp(b, loc, "end");
+        b.create<MojoEnd>(loc);
       }
       b.setInsertionPointToEnd(targetBb);
 
@@ -851,7 +862,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         for (int64_t v = 0; v < vectors; ++v) {
           Value cCoord = addOffset(b, loc, cBase, v * w);
           Value accVal =
-              makeOp(b, loc, "acc_read", {accs[r * vectors + v]}, {accVecTy})
+              b.create<MojoAccRead>(loc, accVecTy, accs[r * vectors + v])
                   ->getResult(0);
           Value epi = emitEpilogue(accVal, cCoord, w);
           emitStoreOut(b, loc, panelPtrs.back(), rCoord, cCoord, epi, w,
@@ -861,7 +872,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     };
 
     auto emitPanel = [&](int64_t columns) {
-      OperationState fullIf(loc, "mojo_row.if_full_tile");
+      OperationState fullIf(loc, MojoIfFullTile::getOperationName());
       fullIf.addOperands({argR, argC});
       fullIf.addAttribute("rows", b.getI64IntegerAttr(mr));
       fullIf.addAttribute("cols", b.getI64IntegerAttr(columns));
@@ -880,7 +891,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           done += width * vectors;
         }
       }
-      makeOp(b, loc, "end");
+      b.create<MojoEnd>(loc);
       b.setInsertionPointToEnd(&pfnBb);
     };
     emitPanel(nr);
@@ -894,39 +905,40 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         b.create<arith::IndexCastOp>(loc, b.getIndexType(), argC).getResult();
     Value laneStep = constIdx(b, loc, lanes);
 
-    OperationState rLoop(loc, "mojo_row.for_range");
+    OperationState rLoop(loc, MojoForRange::getOperationName());
     rLoop.addOperands({c0, rBound, c1});
     Block &rBb = rLoop.addRegion()->emplaceBlock();
     Value rIv = rBb.addArgument(b.getIndexType(), loc);
     b.create(rLoop);
     b.setInsertionPointToEnd(&rBb);
 
-    OperationState wVec(loc, "mojo_row.while_lt");
+    OperationState wVec(loc, MojoWhileLt::getOperationName());
     wVec.addOperands({c0, cBound, laneStep});
     wVec.addAttribute("check_step", b.getBoolAttr(true));
     Block &wvBb = wVec.addRegion()->emplaceBlock();
     Value cVecIv = wvBb.addArgument(b.getIndexType(), loc);
     b.create(wVec);
     emitSimdBody(lanes, 1, 1, rIv, cVecIv, &wvBb);
-    makeOp(b, loc, "end");
+    b.create<MojoEnd>(loc);
     b.setInsertionPointToEnd(&rBb);
 
     Value vecDone = b.create<arith::MulIOp>(
         loc, b.create<arith::DivSIOp>(loc, cBound, laneStep), laneStep);
-    OperationState wSca(loc, "mojo_row.while_lt");
+    OperationState wSca(loc, MojoWhileLt::getOperationName());
     wSca.addOperands({vecDone, cBound, c1});
     wSca.addAttribute("check_step", b.getBoolAttr(false));
     Block &wsBb = wSca.addRegion()->emplaceBlock();
     Value cScaIv = wsBb.addArgument(b.getIndexType(), loc);
     b.create(wSca);
     emitSimdBody(1, 1, 1, rIv, cScaIv, &wsBb);
-    makeOp(b, loc, "end");
+    b.create<MojoEnd>(loc);
     b.setInsertionPointToEnd(&rBb);
-    makeOp(b, loc, "end");
+    b.create<MojoEnd>(loc);
     b.setInsertionPointToEnd(&pfnBb);
-    makeOp(b, loc, "panel_return", {}, {},
-           {b.getNamedAttr("code", b.getI32IntegerAttr(0))});
-    makeOp(b, loc, "end");
+    b.create<MojoPanelReturn>(loc, TypeRange{}, ValueRange{},
+                              ArrayRef<NamedAttribute>{b.getNamedAttr(
+                                  "code", b.getI32IntegerAttr(0))});
+    b.create<MojoEnd>(loc);
 
     if (!tailClamps.empty()) {
       compilerinfra::IntegerRangeContext tailRanges(pfnOp);
@@ -945,10 +957,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   }
 
   // ---------------- Region 1: Host ("entry.c") ----------------
-  Block &hostTop = prog->getRegion(1).emplaceBlock();
+  Block &hostTop = prog.getHost().emplaceBlock();
   b.setInsertionPointToEnd(&hostTop);
 
-  OperationState hfnState(loc, "mojo_row.host_fn");
+  OperationState hfnState(loc, MojoHostFn::getOperationName());
   hfnState.addAttribute("extents", extents);
   hfnState.addAttribute("tile", tile);
   hfnState.addAttribute("uses_brgemm", b.getBoolAttr(usesBrgemm));
@@ -957,14 +969,14 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   hfnState.addAttribute("external_c_buf", b.getBoolAttr(useKcMacro));
   hfnState.addRegion();
   Operation *hfnOp = b.create(hfnState);
-  makeOp(b, loc, "end");
+  b.create<MojoEnd>(loc);
   Block &hBb = hfnOp->getRegion(0).emplaceBlock();
   SmallVector<Value> hostArgs;
   for (auto arg : fn.getArguments())
     hostArgs.push_back(hBb.addArgument(arg.getType(), loc));
   Value workersVal = hBb.addArgument(b.getIndexType(), loc);
   b.setInsertionPointToEnd(&hBb);
-  makeOp(b, loc, "end");
+  b.create<MojoEnd>(loc);
 
   intentdsl::cpu::HostBuilder host(b, loc, "mojo_row");
 
@@ -998,12 +1010,13 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     }
     if (enterOnce)
       attrs.push_back(b.getNamedAttr("enter_once", b.getBoolAttr(true)));
-    return makeOp(b, loc, "host_brgemm_ctx_switch", operands,
-                  b.getIndexType(), attrs)->getResult(0);
+    return b
+        .create<MojoHostBrgemmCtxSwitch>(loc, b.getIndexType(), operands, attrs)
+        ->getResult(0);
   };
   auto emitGuardNotThrOk = [&]() {
-    Value ok = makeOp(b, loc, "host_thr_ok", {}, {b.getI1Type()})->getResult(0);
-    makeOp(b, loc, "host_guard_continue", {host.logicalNot(ok)});
+    Value ok = b.create<MojoHostThrOk>(loc, b.getI1Type())->getResult(0);
+    b.create<MojoHostGuardContinue>(loc, host.logicalNot(ok));
   };
 
   auto *tlsLhsPrep = buffers.streamLeft, *tlsRhsPrep = buffers.streamRight;
@@ -1066,8 +1079,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     int64_t cDt = (aDt == 3) ? 5 : 0;
     int64_t lda = views[0].panelStrides[0];
     int64_t ldb = views[1].panelStrides[0];
-    makeOp(b, loc, "host_brgemm_plan_decl", {}, {},
-           {b.getNamedAttr("kc_split", b.getBoolAttr(useKcMacro))});
+    b.create<MojoHostBrgemmPlanDecl>(
+        loc, TypeRange{}, ValueRange{},
+        ArrayRef<NamedAttribute>{
+            b.getNamedAttr("kc_split", b.getBoolAttr(useKcMacro))});
     Block *planIf =
         host.guard(host.bitAnd(host.cmp(arith::CmpIPredicate::sgt, jobs_v, z0),
                                host.cmp(arith::CmpIPredicate::sgt, K_v, z0)));
@@ -1082,10 +1097,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Value offLo =
           host.loadIndex(hostArgs[offsetsSlot],
                          host.mul(gIv, host.index(offsetsStride)), i32Ty);
-      makeOp(b, loc, "host_brgemm_mark_rows", {host.sub(offHi, offLo)});
+      b.create<MojoHostBrgemmMarkRows>(loc, host.sub(offHi, offLo));
       host.enter(planIf);
     } else {
-      makeOp(b, loc, "host_brgemm_mark_rows", {M_v});
+      b.create<MojoHostBrgemmMarkRows>(loc, M_v);
     }
     Block *ciBb = host.loop(z0, host.index(2), c1);
     host.enter(ciBb);
@@ -1106,8 +1121,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     auto emitLookup = [&](StringRef planTable, Value kVal, int64_t addC) {
       SmallVector<Value> ops{rtIv, ciIv, cVal, kVal};
       ops.append(activeHeapPtrs.begin(), activeHeapPtrs.end());
-      makeOp(b, loc, "host_brgemm_lookup", ops, {},
-             {b.getNamedAttr("a_dt", b.getI64IntegerAttr(aDt)),
+      b.create<MojoHostBrgemmLookup>(
+          loc, TypeRange{}, ops,
+          ArrayRef<NamedAttribute>{
+              b.getNamedAttr("a_dt", b.getI64IntegerAttr(aDt)),
               b.getNamedAttr("b_dt", b.getI64IntegerAttr(bDt)),
               b.getNamedAttr("c_dt", b.getI64IntegerAttr(cDt)),
               b.getNamedAttr("lda", b.getI64IntegerAttr(lda)),
@@ -1174,10 +1191,12 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                   [&]() { return host.allocate(K_v, f32Ty, 3, "stack", 4); },
                   [&](Value value, Value buffer, Value offset, Type type,
                       bool widen) {
-                    makeOp(
-                        b, loc, "host_panel_yield", {buffer, offset, value}, {},
-                        {b.getNamedAttr("dst_type", TypeAttr::get(type)),
-                         b.getNamedAttr("widen_bf16", b.getBoolAttr(widen))});
+                    b.create<MojoHostPanelYield>(
+                        loc, TypeRange{}, ValueRange{buffer, offset, value},
+                        ArrayRef<NamedAttribute>{
+                            b.getNamedAttr("dst_type", TypeAttr::get(type)),
+                            b.getNamedAttr("widen_bf16",
+                                           b.getBoolAttr(widen))});
                   });
             } else if (pk == "widen-window-lhs") {
               auto outSh = argShape(slotOf(dstArg));
@@ -1264,12 +1283,13 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
               Block *jBb = makeHostOmpFor(z0, nr_v, c1, false, true);
               host.enter(jBb);
               Value jIv = jBb->getArgument(0);
-              makeOp(
-                  b, loc, "host_elem_op", {dstKPtr, basePtr, corrPtr, jIv}, {},
-                  {b.getNamedAttr("op", b.getStringAttr("dot4_quad")),
-                   b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(1)),
-                   b.getNamedAttr("strides",
-                                  b.getDenseI64ArrayAttr({st[bn], st[bk]}))});
+              b.create<MojoHostElemOp>(
+                  loc, TypeRange{}, ValueRange{dstKPtr, basePtr, corrPtr, jIv},
+                  ArrayRef<NamedAttribute>{
+                      b.getNamedAttr("op", b.getStringAttr("dot4_quad")),
+                      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(1)),
+                      b.getNamedAttr("strides", b.getDenseI64ArrayAttr(
+                                                    {st[bn], st[bk]}))});
             } else if (pk == "decode-mx8-lhs") {
               auto stA = argStrides(opSlots[0]);
               auto stS = argStrides(opSlots[1]);
@@ -1296,8 +1316,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
               Value dstIdx = host.add(
                   host.add(host.mul(rIv, K_v), host.mul(gIv, host.index(32))),
                   tIv);
-              makeOp(b, loc, "host_elem_op", {dstBuf, dstIdx, aVal, scVal}, {},
-                     {b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
+              b.create<MojoHostElemOp>(
+                  loc, TypeRange{}, ValueRange{dstBuf, dstIdx, aVal, scVal},
+                  ArrayRef<NamedAttribute>{
+                      b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
                       b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
             } else if (pk == "decode-mx8-rhs") {
               auto stB = argStrides(opSlots[0]);
@@ -1329,8 +1351,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
               Value dstIdx = host.add(
                   host.mul(host.add(host.mul(gIv, host.index(32)), tIv), N_v),
                   cIv);
-              makeOp(b, loc, "host_elem_op", {dstBuf, dstIdx, bVal, scVal}, {},
-                     {b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
+              b.create<MojoHostElemOp>(
+                  loc, TypeRange{}, ValueRange{dstBuf, dstIdx, bVal, scVal},
+                  ArrayRef<NamedAttribute>{
+                      b.getNamedAttr("op", b.getStringAttr("decode_mx8")),
                       b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
             } else if (pk == "decode-quant-block-lhs") {
               Block *rBb = makeHostOmpFor(z0, M_v, c1, hasNextPrep, false);
@@ -1453,8 +1477,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       if (extCVal)
         args.push_back(extCVal);
     }
-    makeOp(b, loc, "host_call_panel", args, {},
-           {b.getNamedAttr("arity", b.getI64IntegerAttr(views.size())),
+    b.create<MojoHostCallPanel>(
+        loc, TypeRange{}, args,
+        ArrayRef<NamedAttribute>{
+            b.getNamedAttr("arity", b.getI64IntegerAttr(views.size())),
             b.getNamedAttr("uses_brgemm", b.getBoolAttr(usesBrgemm)),
             b.getNamedAttr("has_ext_c", b.getBoolAttr(bool(extCVal)))});
   };
@@ -1463,11 +1489,13 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   Value brgScratchVal;
   if (usesBrgemm) {
     brgScratchVal =
-        makeOp(b, loc, "host_thread_scratch_alloc", {}, {b.getIndexType()},
-               {b.getNamedAttr("stack_bytes", b.getI64IntegerAttr(8192)),
-                b.getNamedAttr("alignment", b.getI64IntegerAttr(64))})
+        b.create<MojoHostThreadScratchAlloc>(
+             loc, TypeRange{b.getIndexType()}, ValueRange{},
+             ArrayRef<NamedAttribute>{
+                 b.getNamedAttr("stack_bytes", b.getI64IntegerAttr(8192)),
+                 b.getNamedAttr("alignment", b.getI64IntegerAttr(64))})
             ->getResult(0);
-    makeOp(b, loc, "host_brgemm_ctx_decl");
+    b.create<MojoHostBrgemmCtxDecl>(loc);
   }
   Block *routedPostScope = nullptr;
   HostCoordEnv routedEnv{};
@@ -1476,8 +1504,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     int64_t ldaPad = geometry.lhsRowStride;
     int64_t ldb = views[1].panelStrides[0];
     int64_t kLastStatic = ((K - 1) / kBrgemmKc) * kBrgemmKc;
-    Operation *tinfo = makeOp(b, loc, "host_omp_thread_info", {},
-                              {b.getIndexType(), b.getIndexType()});
+    Operation *tinfo = b.create<MojoHostOmpThreadInfo>(loc, b.getIndexType(),
+                                                       b.getIndexType());
     Value tidV = tinfo->getResult(0), nthV = tinfo->getResult(1);
     Value c0t = host.div(host.mul(nc_v, tidV), nthV);
     Value c1t = host.div(host.mul(nc_v, host.add(tidV, c1)), nthV);
@@ -1488,12 +1516,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     if (useKcMacro)
       cMacroBuf = host.allocate(host.index(mr * nr), f32Ty, 3, "stack", 4);
     Value okCond = host.bitAnd(
-        host.bitAnd(
-            makeOp(b, loc, "host_thr_ok", {}, {b.getI1Type()})->getResult(0),
-            makeOp(b, loc, "host_ptr_valid", {bGrpBuf}, {b.getI1Type()})
-                ->getResult(0)),
-        makeOp(b, loc, "host_ptr_valid", {aTileBuf}, {b.getI1Type()})
-            ->getResult(0));
+        host.bitAnd(b.create<MojoHostThrOk>(loc, b.getI1Type())->getResult(0),
+                    b.create<MojoHostPtrValid>(loc, b.getI1Type(), bGrpBuf)
+                        ->getResult(0)),
+        b.create<MojoHostPtrValid>(loc, b.getI1Type(), aTileBuf)->getResult(0));
     Block *okIf = host.guard(okCond);
     host.enter(okIf);
     Block *cbBb = host.loop(c0t, c1t, host.index(tlsCg));
@@ -1615,8 +1641,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
         Value bSub =
             host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
         Value bh = switchBrgemmContext(RV, CV, k0Iv, true);
-        makeOp(b, loc, "host_brgemm_acc_call",
-               {bh, aSub, bSub, cMacroBuf, brgScratchVal});
+        b.create<MojoHostBrgemmAccCall>(
+            loc, TypeRange{},
+            ValueRange{bh, aSub, bSub, cMacroBuf, brgScratchVal});
       }
       host.enter(ciBb);
       Value bh = switchBrgemmContext(RV, CV, {}, true);
@@ -1635,16 +1662,18 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       emitCallPanel(pVals, RV, CV, bh, brgScratchVal);
     }
     host.enter(parBb);
-    makeOp(b, loc, "host_free", {aTileBuf}, {},
-           {b.getNamedAttr("ws_slot", b.getI64IntegerAttr(0))});
-    makeOp(b, loc, "host_free", {bGrpBuf}, {},
-           {b.getNamedAttr("ws_slot", b.getI64IntegerAttr(1))});
+    b.create<MojoHostFree>(loc, TypeRange{}, ValueRange{aTileBuf},
+                           ArrayRef<NamedAttribute>{b.getNamedAttr(
+                               "ws_slot", b.getI64IntegerAttr(0))});
+    b.create<MojoHostFree>(loc, TypeRange{}, ValueRange{bGrpBuf},
+                           ArrayRef<NamedAttribute>{b.getNamedAttr(
+                               "ws_slot", b.getI64IntegerAttr(1))});
   } else if (useKcMacro && domain.hasAttr("cpu.grid_2d")) {
     int64_t ldb = views[1].panelStrides[0];
     int64_t kLastStatic = ((K - 1) / kBrgemmKc) * kBrgemmKc;
     Value kLastV = host.index(kLastStatic);
-    Operation *tinfo = makeOp(b, loc, "host_omp_thread_info", {},
-                              {b.getIndexType(), b.getIndexType()});
+    Operation *tinfo = b.create<MojoHostOmpThreadInfo>(loc, b.getIndexType(),
+                                                       b.getIndexType());
     Value tidV = tinfo->getResult(0), nthV = tinfo->getResult(1);
     Value mod4Eq0 =
         host.cmp(arith::CmpIPredicate::eq, host.rem(nthV, host.index(4)), z0);
@@ -1685,8 +1714,9 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       Value bSub =
           host.address(f32Ty, true, p1, host.mul(k0Iv, host.index(ldb)));
       Value bh = switchBrgemmContext(RV, CV, k0Iv);
-      makeOp(b, loc, "host_brgemm_acc_call",
-             {bh, aSub, bSub, cMacroBuf, brgScratchVal});
+      b.create<MojoHostBrgemmAccCall>(
+          loc, TypeRange{},
+          ValueRange{bh, aSub, bSub, cMacroBuf, brgScratchVal});
     }
     host.enter(riBb);
     Value bh = switchBrgemmContext(RV, CV);
@@ -1749,8 +1779,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                        host.mul(host.add(host.mul(riIv, host.index(cb)), ciIv),
                                 host.index(tileElems)));
       Value bh = switchBrgemmContext(RV, CV, k0Iv);
-      makeOp(b, loc, "host_brgemm_acc_call",
-             {bh, aSub, bSub, cSub, brgScratchVal});
+      b.create<MojoHostBrgemmAccCall>(
+          loc, TypeRange{}, ValueRange{bh, aSub, bSub, cSub, brgScratchVal});
     }
     host.enter(ptBb);
     {
@@ -1788,13 +1818,14 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     int64_t colGroup =
         domain.getAttrOfType<IntegerAttr>("cpu.column_group").getInt();
     SmallVector<Type, 7> tcTypes(7, b.getIndexType());
-    Operation *tcOp =
-        makeOp(b, loc, "host_tile_coords", {jobIv}, tcTypes,
-               {b.getNamedAttr("windowed", b.getBoolAttr(windowed)),
-                b.getNamedAttr("grouped", b.getBoolAttr(grouped)),
-                b.getNamedAttr("head_extent", b.getI64IntegerAttr(headExt)),
-                b.getNamedAttr("chunk_extent", b.getI64IntegerAttr(chunkExt)),
-                b.getNamedAttr("col_group", b.getI64IntegerAttr(colGroup))});
+    Operation *tcOp = b.create<MojoHostTileCoords>(
+        loc, tcTypes, ValueRange{jobIv},
+        ArrayRef<NamedAttribute>{
+            b.getNamedAttr("windowed", b.getBoolAttr(windowed)),
+            b.getNamedAttr("grouped", b.getBoolAttr(grouped)),
+            b.getNamedAttr("head_extent", b.getI64IntegerAttr(headExt)),
+            b.getNamedAttr("chunk_extent", b.getI64IntegerAttr(chunkExt)),
+            b.getNamedAttr("col_group", b.getI64IntegerAttr(colGroup))});
     Value gV = tcOp->getResult(0), cV = tcOp->getResult(1),
           rV = tcOp->getResult(2), endV = tcOp->getResult(3),
           batchV = tcOp->getResult(4), chunkV = tcOp->getResult(5),
@@ -1805,25 +1836,26 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       auto hi = host.loadIndex(offsets, host.mul(host.add(gV, c1), stride), i32Ty);
       std::tie(rV, endV) = intentdsl::cpu::routedPanel(host, lo, hi, rV, M_v);
     } else if (grouped) {
-      Operation *gbOp = makeOp(
-          b, loc, "host_grouped_bounds", {rV, gV, hostArgs[offsetsSlot]},
-          {b.getIndexType(), b.getIndexType()},
-          {b.getNamedAttr("offsets_stride",
-                          b.getI64IntegerAttr(offsetsStride))});
+      Operation *gbOp = b.create<MojoHostGroupedBounds>(
+          loc, TypeRange{b.getIndexType(), b.getIndexType()},
+          ValueRange{rV, gV, hostArgs[offsetsSlot]},
+          ArrayRef<NamedAttribute>{b.getNamedAttr(
+              "offsets_stride", b.getI64IntegerAttr(offsetsStride))});
       rV = gbOp->getResult(0);
       endV = gbOp->getResult(1);
-      makeOp(b, loc, "host_guard_continue",
-             {host.cmp(arith::CmpIPredicate::sge, rV, endV)});
+      b.create<MojoHostGuardContinue>(
+          loc, host.cmp(arith::CmpIPredicate::sge, rV, endV));
     }
     SmallVector<Value, 4> rcOps{rV, endV, cV};
     if (routed)
       rcOps.push_back(hostArgs[routesSlot]);
     SmallVector<Type, 4> rcTypes(4, b.getIndexType());
-    Operation *rcOp =
-        makeOp(b, loc, "host_route_coords", rcOps, rcTypes,
-               {b.getNamedAttr("routed", b.getBoolAttr(routed)),
-                b.getNamedAttr("routes_stride", b.getI64IntegerAttr(routesStride)),
-                b.getNamedAttr("multiplicity", b.getI64IntegerAttr(multiplicity))});
+    Operation *rcOp = b.create<MojoHostRouteCoords>(
+        loc, rcTypes, rcOps,
+        ArrayRef<NamedAttribute>{
+            b.getNamedAttr("routed", b.getBoolAttr(routed)),
+            b.getNamedAttr("routes_stride", b.getI64IntegerAttr(routesStride)),
+            b.getNamedAttr("multiplicity", b.getI64IntegerAttr(multiplicity))});
     Value destV = rcOp->getResult(0), srcV = rcOp->getResult(1),
           RV = rcOp->getResult(2), CV = rcOp->getResult(3);
     Value bhVal;
@@ -1879,9 +1911,11 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
 
   if (usesBrgemm) {
     host.enter(parBb);
-    makeOp(b, loc, "host_brgemm_ctx_release");
-    makeOp(b, loc, "host_thread_scratch_free", {brgScratchVal}, {},
-           {b.getNamedAttr("stack_bytes", b.getI64IntegerAttr(8192))});
+    b.create<MojoHostBrgemmCtxRelease>(loc);
+    b.create<MojoHostThreadScratchFree>(
+        loc, TypeRange{}, ValueRange{brgScratchVal},
+        ArrayRef<NamedAttribute>{
+            b.getNamedAttr("stack_bytes", b.getI64IntegerAttr(8192))});
   }
 
   host.enter(&hBb);
@@ -1889,14 +1923,16 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     auto it = hostBufs.find(rop->getOperand(0));
     if (it == hostBufs.end())
       continue;
-    makeOp(b, loc, "host_free", {it->second.first}, {},
-           {b.getNamedAttr("ws_slot", b.getI64IntegerAttr(it->second.second))});
+    b.create<MojoHostFree>(
+        loc, TypeRange{}, ValueRange{it->second.first},
+        ArrayRef<NamedAttribute>{
+            b.getNamedAttr("ws_slot", b.getI64IntegerAttr(it->second.second))});
   }
 
   // Erase old cpu@buffers ops (keep prog and func.return)
   SmallVector<Operation *> toErase;
   for (auto &op : fn.front()) {
-    if (&op != prog && op.getName().getStringRef() != "func.return")
+    if (&op != prog.getOperation() && !isa<func::ReturnOp>(op))
       toErase.push_back(&op);
   }
   for (Operation *op : llvm::reverse(toErase))
@@ -1911,54 +1947,47 @@ bool hasMojoMatrixProgram(ModuleOp m) {
     return false;
   auto fn = *funcs.begin();
   return !fn.empty() && !fn.front().empty() &&
-         fn.front().front().getName().getStringRef() ==
-             "mojo_row.matrix_program";
+         isa<MojoMatrixProgram>(fn.front().front());
 }
 
 LogicalResult verifyMojoMatrix(ModuleOp m, const TargetProfile &p,
                                bool callable) {
   auto fn = *m.getOps<func::FuncOp>().begin();
-  auto &prog = fn.front().front();
-  if (prog.getNumRegions() != 2 || prog.getRegion(0).empty() ||
-      prog.getRegion(1).empty())
+  auto prog = cast<MojoMatrixProgram>(fn.front().front());
+  if (prog.getPanel().empty() || prog.getHost().empty())
     return prog.emitError("incomplete mojo_row.matrix_program regions");
 
-  bool usesBrgemm = prog.getAttrOfType<BoolAttr>("uses_brgemm").getValue();
+  bool usesBrgemm = prog.getUsesBrgemm();
   bool sawBrgemmCall = false;
 
   bool badWalk =
       m.walk([&](Operation *op) {
-         auto name = op->getName().getStringRef();
-         if (name == "mojo_row.address") {
-           auto bits = op->getAttrOfType<IntegerAttr>("index_bits");
-           if (!bits || (bits.getInt() != 32 && bits.getInt() != 64)) {
+         if (auto addr = dyn_cast<MojoAddress>(op)) {
+           auto bits = addr.getIndexBits();
+           if (bits != 32 && bits != 64) {
              op->emitError("mojo_row.address requires i32 or i64 index_bits");
              return WalkResult::interrupt();
            }
-           if (bits.getInt() == 32 &&
-               !intentdsl::cpu::canNarrowLinearAddress(*op)) {
+           if (bits == 32 && !intentdsl::cpu::canNarrowLinearAddress(*op)) {
              op->emitError(
                  "32-bit matrix address lacks a proven signed i32 range");
              return WalkResult::interrupt();
            }
-         } else if (name == "mojo_row.brgemm_call") {
+         } else if (auto call = dyn_cast<MojoBrgemmCall>(op)) {
            sawBrgemmCall = true;
-           auto ftz = op->getAttrOfType<BoolAttr>("allow_subnormal_ftz");
            auto impl = op->getAttrOfType<StringAttr>("ci.implementation");
-           if (!ftz || !impl) {
-             op->emitError(
-                 "brgemm_call requires allow_subnormal_ftz and ci.implementation");
+           if (!impl) {
+             op->emitError("brgemm_call requires ci.implementation");
              return WalkResult::interrupt();
            }
            bool isBf16 = impl.getValue() == "exits/mojo::onednn-brgemm-bf16";
-           if (ftz.getValue() != isBf16) {
+           if (call.getAllowSubnormalFtz() != isBf16) {
              op->emitError(
                  "brgemm_call allow_subnormal_ftz disagrees with implementation contract");
              return WalkResult::interrupt();
            }
-           Operation *next = op->getNextNode();
-           if (!next || next->getName().getStringRef() != "mojo_row.check_status" ||
-               next->getOperand(0) != op->getResult(0)) {
+           auto next = dyn_cast_or_null<MojoCheckStatus>(op->getNextNode());
+           if (!next || next.getStatus() != call.getStatus()) {
              op->emitError(
                  "brgemm_call status must be immediately checked by mojo_row.check_status");
              return WalkResult::interrupt();
@@ -1977,30 +2006,28 @@ LogicalResult verifyMojoMatrix(ModuleOp m, const TargetProfile &p,
          sawCtxRelease = false;
     llvm::SmallPtrSet<Block *, 2> grids;
     SmallVector<Operation *> calls;
-    prog.getRegion(1).walk([&](Operation *op) {
-      auto n = op->getName().getStringRef();
-      if (n == "mojo_row.host_thread_scratch_alloc") {
-        auto sb = op->getAttrOfType<IntegerAttr>("stack_bytes");
-        auto al = op->getAttrOfType<IntegerAttr>("alignment");
-        sawScratchAlloc = sb && sb.getInt() > 0 && al && al.getInt() == 64;
-      } else if (n == "mojo_row.host_thread_scratch_free") {
+    prog.getHost().walk([&](Operation *op) {
+      if (auto alloc = dyn_cast<MojoHostThreadScratchAlloc>(op)) {
+        sawScratchAlloc =
+            alloc.getStackBytes() > 0 && alloc.getAlignment() == 64;
+      } else if (isa<MojoHostThreadScratchFree>(op)) {
         sawScratchFree = true;
-      } else if (n == "mojo_row.host_call_panel") {
+      } else if (isa<MojoHostCallPanel>(op)) {
         calls.push_back(op);
-      } else if (n == "mojo_row.host_omp_thread_info") {
+      } else if (isa<MojoHostOmpThreadInfo>(op)) {
         grids.insert(op->getBlock());
-      } else if (n == "mojo_row.host_brgemm_ctx_switch") {
+      } else if (isa<MojoHostBrgemmCtxSwitch>(op)) {
         sawCtxSwitch = true;
-      } else if (n == "mojo_row.host_brgemm_ctx_release") {
+      } else if (isa<MojoHostBrgemmCtxRelease>(op)) {
         sawCtxRelease = true;
       }
     });
     // Validate compute worksharing at each panel call. The preceding packing
     // loop can require an OpenMP barrier even with a static compute grid.
     auto scheduled = [&](Operation *call) {
-      for (auto *op = call; op != &prog; op = op->getParentOp()) {
-        if (op->getName().getStringRef() == "mojo_row.host_omp_for")
-          return op->getAttrOfType<BoolAttr>("nowait").getValue();
+      for (auto *op = call; op != prog.getOperation(); op = op->getParentOp()) {
+        if (auto workshare = dyn_cast<MojoHostOmpFor>(op))
+          return workshare.getNowait();
         if (grids.contains(op->getBlock()))
           return true;
       }

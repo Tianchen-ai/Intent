@@ -30,12 +30,19 @@ using namespace compilerinfra;
 using namespace mlir;
 using intentdsl::wefthost::formatWeftAbiDtype;
 using intentdsl::wefthost::formatWeftCarrier;
+using intentdsl::wefthost::HostDefI64Op;
 using intentdsl::wefthost::makeWeftConstAttr;
+using intentdsl::wefthost::MatrixProgramOp;
 using intentdsl::wefthost::parseWeftScalar;
-using intentdsl::wefthost::TaskSource;
+using intentdsl::wefthost::TaskAssumeOp;
+using intentdsl::wefthost::TaskBinaryOp;
+using intentdsl::wefthost::TaskCastOp;
+using intentdsl::wefthost::TaskCommitOp;
+using intentdsl::wefthost::TaskCompareOp;
 using intentdsl::wefthost::TaskConstOp;
 using intentdsl::wefthost::TaskNewOp;
 using intentdsl::wefthost::TaskSliceOp;
+using intentdsl::wefthost::TaskSource;
 using intentdsl::wefthost::WeftType;
 using intentdsl::wefthost::WeftTypeKind;
 
@@ -82,85 +89,28 @@ struct SlotSpec {
   int64_t routedTempBytes = 0;
 };
 
-Operation *makeOp(OpBuilder &b, Location loc, StringRef name,
-                  ValueRange operands = {}, TypeRange types = {},
-                  ArrayRef<NamedAttribute> attrs = {}) {
-  OperationState s(loc, ("weft_host." + name).str());
-  s.addOperands(operands);
-  s.addTypes(types);
-  s.addAttributes(attrs);
-  return b.create(s);
-}
-
-struct TaskBuilder {
-  OpBuilder &b;
-  Location loc;
-
-  Value idx(int64_t n) {
-    Type ty = b.getIndexType();
-    return makeOp(b, loc, "task_const", {}, {ty},
-                  {b.getNamedAttr("value", IntegerAttr::get(ty, n))})
-        ->getResult(0);
-  }
-
-  Value lit(StringRef n, Type ty) {
-    return makeOp(
-               b, loc, "task_const", {}, {ty},
-               {b.getNamedAttr("value",
-                               makeWeftConstAttr(b.getContext(), n, ty))})
-        ->getResult(0);
-  }
-
-  Value newVal(Value scalar, Type valType) {
-    return makeOp(b, loc, "task_new", {scalar}, {valType})->getResult(0);
-  }
-
-  Value bin(StringRef kind, Value lhs, Value rhs, Type resType) {
-    return b.create<intentdsl::wefthost::TaskBinaryOp>(
-        loc, resType, lhs, rhs, b.getStringAttr(kind), arith::FastMathFlagsAttr{});
-  }
-
-  Value cmp(StringRef pred, Value lhs, Value rhs, Type resType) {
-    return makeOp(b, loc, "task_compare", {lhs, rhs}, {resType},
-                  {b.getNamedAttr("predicate", b.getStringAttr(pred))})
-        ->getResult(0);
-  }
-
-  Value castOp(StringRef opKind, Value in, Type dstType) {
-    if (opKind == "cast" && in.getType() == dstType)
-      return in;
-    return makeOp(b, loc, "task_cast", {in}, {dstType},
-                  {b.getNamedAttr("op_kind", b.getStringAttr(opKind))})
-        ->getResult(0);
-  }
-
-  Value sliceSlot(Value viewArg, const WeftTypeSpec &spec,
-                  ArrayRef<std::optional<Value>> coords, bool admit) {
-    MLIRContext *ctx = b.getContext();
-    WeftTypeSpec sub{spec.elemTy, {}, {}};
-    SmallVector<Attribute> selAttrs;
-    SmallVector<Value> args{viewArg};
-    for (auto [dimIdx, c] : llvm::enumerate(coords)) {
-      if (!c.has_value()) {
-        selAttrs.push_back(b.getStringAttr("all"));
-        sub.dims.push_back(spec.dims[dimIdx]);
-        sub.axes.push_back(spec.axes[dimIdx]);
-      } else {
-        selAttrs.push_back(b.getStringAttr("index"));
-        args.push_back(*c);
-      }
+Value slicePanel(OpBuilder &b, Location loc, Value viewArgument,
+                 ArrayRef<std::optional<Value>> coords, bool admit) {
+  auto view = cast<WeftType>(viewArgument.getType());
+  WeftTypeSpec sub{view.getElementType(), {}, {}};
+  SmallVector<Attribute> selectors;
+  SmallVector<Value> operands{viewArgument};
+  for (auto [axis, coordinate] : llvm::enumerate(coords)) {
+    if (coordinate) {
+      selectors.push_back(b.getStringAttr("index"));
+      operands.push_back(*coordinate);
+    } else {
+      selectors.push_back(b.getStringAttr("all"));
+      sub.dims.push_back(view.getDims()[axis]);
+      sub.axes.push_back(view.getAxes()[axis]);
     }
-    WeftType slTy = sub.sliceType(ctx);
-    Type vlTy = sub.valueType(ctx);
-    Type resTy = admit ? vlTy : Type(slTy);
-    return b.create<TaskSliceOp>(loc, resTy, args, b.getArrayAttr(selAttrs),
-                                  TypeAttr::get(slTy), b.getBoolAttr(admit));
   }
-
-  void commit(Value val, Value slice) {
-    makeOp(b, loc, "task_commit", {val, slice});
-  }
-};
+  auto *ctx = b.getContext();
+  Type slice = sub.sliceType(ctx);
+  Type result = admit ? sub.valueType(ctx) : slice;
+  return b.create<TaskSliceOp>(loc, result, operands, b.getArrayAttr(selectors),
+                               TypeAttr::get(slice), b.getBoolAttr(admit));
+}
 
 struct LowerPanelAdd : OpConversionPattern<intentdsl::cpu::PanelAdd> {
   using OpConversionPattern::OpConversionPattern;
@@ -195,14 +145,10 @@ struct LowerPanelRead : OpConversionPattern<intentdsl::cpu::PanelRead> {
     if (!view || view.getKind() != WeftTypeKind::View ||
         args.getCoordinates().size() > view.getDims().size())
       return rw.notifyMatchFailure(op, "expected a bound panel view and coordinates");
-    TaskBuilder builder{rw, op.getLoc()};
     SmallVector<std::optional<Value>> coords(args.getCoordinates().begin(),
                                             args.getCoordinates().end());
     coords.resize(view.getDims().size());
-    WeftTypeSpec spec{view.getElementType(),
-                      SmallVector<int64_t>(view.getDims()),
-                      SmallVector<int64_t>(view.getAxes())};
-    rw.replaceOp(op, builder.sliceSlot(args.getView(), spec, coords, true));
+    rw.replaceOp(op, slicePanel(rw, op.getLoc(), args.getView(), coords, true));
     return success();
   }
 };
@@ -310,19 +256,15 @@ void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
   unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
 }
 
-llvm::Error describeWeftMatrixPackage(func::FuncOp fn, Operation &prog,
+llvm::Error describeWeftMatrixPackage(func::FuncOp fn, MatrixProgramOp prog,
                                       llvm::raw_pwrite_stream &out) {
   auto abi = llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi"));
   if (!abi)
     return abi.takeError();
-  auto tile = prog.getAttrOfType<DenseI64ArrayAttr>("tile");
-  auto slotTypes = prog.getAttrOfType<ArrayAttr>("slot_types");
-  auto slotWrites = prog.getAttrOfType<ArrayAttr>("slot_writes");
-  auto ranksAttr = prog.getAttrOfType<DenseI64ArrayAttr>("task_ranks");
-  auto contigAttr = prog.getAttrOfType<DenseI64ArrayAttr>("contiguous_slots");
+  auto tile = prog.getTile();
 
   llvm::json::Array slots, ranks, compact;
-  for (auto [tyA, wrA] : llvm::zip(slotTypes, slotWrites)) {
+  for (auto [tyA, wrA] : llvm::zip(prog.getSlotTypes(), prog.getSlotWrites())) {
     auto wt = cast<WeftType>(cast<TypeAttr>(tyA).getValue());
     std::string dt = formatWeftAbiDtype(wt.getElementType());
     bool wr = cast<BoolAttr>(wrA).getValue();
@@ -330,9 +272,9 @@ llvm::Error describeWeftMatrixPackage(func::FuncOp fn, Operation &prog,
                                        {"direction", wr ? "Out" : "In"},
                                        {"encoding", "dense." + dt}});
   }
-  for (int64_t r : ranksAttr.asArrayRef())
+  for (int64_t r : prog.getTaskRanks())
     ranks.push_back(r);
-  for (int64_t c : contigAttr.asArrayRef())
+  for (int64_t c : prog.getContiguousSlots())
     compact.push_back(c);
 
   llvm::json::Object pkg{
@@ -348,8 +290,7 @@ llvm::Error describeWeftMatrixPackage(func::FuncOp fn, Operation &prog,
       {"abi", std::move(*abi)},
       {"rows", llvm::json::Array{llvm::json::Object{{"grain", tile[0]},
                                                     {"columns", tile[1]}}}}};
-  if (prog.getAttrOfType<FlatSymbolRefAttr>("implementation").getValue() ==
-      "exits/weft::weft-amx-bf16")
+  if (prog.getImplementation() == "exits/weft::weft-amx-bf16")
     pkg["native_worker_check"] = true;
   out << llvm::json::Value(std::move(pkg));
   return llvm::Error::success();
@@ -634,7 +575,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     argWrites.push_back(b.getBoolAttr(sl.writes));
   }
 
-  OperationState progState(loc, "weft_host.matrix_program");
+  OperationState progState(
+      loc, intentdsl::wefthost::MatrixProgramOp::getOperationName());
   progState.addAttribute("tile", tile);
   progState.addAttribute("extents", extents);
   progState.addAttribute("implementation", FlatSymbolRefAttr::get(ctx, implId));
@@ -656,7 +598,8 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   Block &taskTop = prog->getRegion(0).emplaceBlock();
   b.setInsertionPointToEnd(&taskTop);
 
-  OperationState tkState(loc, "weft_host.task_kernel");
+  OperationState tkState(loc,
+                         intentdsl::wefthost::TaskKernelOp::getOperationName());
   tkState.addAttribute("sym", FlatSymbolRefAttr::get(ctx, "matrix_panel"));
   tkState.addAttribute(
       "source_kind",
@@ -680,16 +623,35 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   Value symC = tkBb.addArgument(b.getIndexType(), loc);
   tkBb.addArgument(WeftType::getRootDomain(ctx), loc);
   b.create(tkState);
-  makeOp(b, loc, "end");
+  b.create<intentdsl::wefthost::EndOp>(loc);
 
   b.setInsertionPointToEnd(&tkBb);
-  TaskBuilder tb{b, loc};
+  auto index = [&](int64_t n) -> Value {
+    return b.create<TaskConstOp>(loc, b.getIndexType(), b.getIndexAttr(n));
+  };
+  auto zeroScalar = [&](Type type) -> Value {
+    auto value = makeWeftConstAttr(ctx, type.isInteger() ? "0" : "0.0", type);
+    return b.create<TaskConstOp>(loc, type, value);
+  };
+  auto castTo = [&](Value value, Type type) -> Value {
+    if (type == value.getType())
+      return value;
+    return b.create<TaskCastOp>(loc, type, value, b.getStringAttr("cast"));
+  };
+  auto admit = [&](unsigned slot, ArrayRef<std::optional<Value>> coordinates) {
+    return slicePanel(b, loc, viewArgs[slot], coordinates, true);
+  };
+  auto commit = [&](Value value, ArrayRef<std::optional<Value>> coordinates) {
+    Value slice = slicePanel(b, loc, viewArgs.back(), coordinates, false);
+    b.create<TaskCommitOp>(loc, value, slice);
+  };
   Type i1Ty = b.getI1Type();
   Type i32Ty = b.getI32Type();
   auto emitDimAssume = [&](Value sym, StringRef pred, int64_t boundVal) {
-    Value cst = tb.idx(boundVal);
-    Value cond = tb.cmp(pred, sym, cst, i1Ty);
-    makeOp(b, loc, "task_assume", {cond});
+    Value cst = index(boundVal);
+    Value cond =
+        b.create<TaskCompareOp>(loc, i1Ty, sym, cst, b.getStringAttr(pred));
+    b.create<TaskAssumeOp>(loc, cond);
   };
   if (mr > 0) {
     emitDimAssume(symR, "gt", 0);
@@ -710,7 +672,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         b, loc, acc,
         [&](unsigned i) {
           unsigned slot = firstBias + i;
-          return tb.sliceSlot(viewArgs[slot], slots[slot].t, {biasCoord}, true);
+          return admit(slot, {biasCoord});
         },
         [&](Type element) {
           curSpec.elemTy = element;
@@ -722,32 +684,32 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     bool isInt =
         kind == "contract" && argDtype(slotOf(dot.getOperand(0))) == "i8";
     Type accElem = isInt ? i32Ty : f32Ty;
-    Value z = tb.idx(0), one = tb.idx(1);
-    OperationState rFor(loc, "weft_host.task_for");
+    Value z = index(0), one = index(1);
+    OperationState rFor(loc,
+                        intentdsl::wefthost::TaskForOp::getOperationName());
     rFor.addOperands({z, symR, one});
     Block &rBb = rFor.addRegion()->emplaceBlock();
     Value rIv = rBb.addArgument(b.getIndexType(), loc);
     b.create(rFor);
     b.setInsertionPointToEnd(&rBb);
-    Value initVal = tb.lit(isInt ? "0" : "0.0", accElem);
+    Value initVal = zeroScalar(accElem);
     if (slots.back().t.dims.size() == 2) {
-      OperationState cFor(loc, "weft_host.task_for");
+      OperationState cFor(loc,
+                          intentdsl::wefthost::TaskForOp::getOperationName());
       cFor.addOperands({z, symC, one});
       Block &cBb = cFor.addRegion()->emplaceBlock();
       Value cIv = cBb.addArgument(b.getIndexType(), loc);
       b.create(cFor);
       b.setInsertionPointToEnd(&cBb);
       Value outVal = applyEpilogue(initVal, accElem, {}, {}, cIv);
-      tb.commit(outVal, tb.sliceSlot(viewArgs.back(), slots.back().t,
-                                     {rIv, cIv}, false));
-      makeOp(b, loc, "task_yield");
+      commit(outVal, {rIv, cIv});
+      b.create<intentdsl::wefthost::TaskYieldOp>(loc, ValueRange{});
       b.setInsertionPointToEnd(&rBb);
     } else {
       Value outVal = applyEpilogue(initVal, accElem, {}, {}, rIv);
-      tb.commit(outVal,
-                tb.sliceSlot(viewArgs.back(), slots.back().t, {rIv}, false));
+      commit(outVal, {rIv});
     }
-    makeOp(b, loc, "task_yield");
+    b.create<intentdsl::wefthost::TaskYieldOp>(loc, ValueRange{});
     b.setInsertionPointToEnd(&tkBb);
   } else {
     bool isInt = slots[0].t.elemTy.isInteger(8);
@@ -756,25 +718,24 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       auto results = bindRegisterTile(b, tile, viewArgs[0], viewArgs[1]);
       auto rowIndices = ArrayRef<Value>(results).take_front(rowsDim);
       auto accumulators = ArrayRef<Value>(results).drop_front(rowsDim);
-      for (auto [row, acc] : llvm::zip_equal(rowIndices, accumulators))
-        tb.commit(applyEpilogue(acc, accElem, {cols}, {2}, std::nullopt),
-                  tb.sliceSlot(viewArgs.back(), slots.back().t, {row, std::nullopt}, false));
+      for (auto [row, acc] : llvm::zip_equal(rowIndices, accumulators)) {
+        Value destination =
+            slicePanel(b, loc, viewArgs.back(), {row, std::nullopt}, false);
+        Value converted = applyEpilogue(acc, accElem, {cols}, {2}, std::nullopt);
+        b.create<TaskCommitOp>(loc, converted, destination);
+      }
     } else if (domain.hasAttr("cpu.tile_product")) {
       SmallVector<std::optional<Value>> aSel(slots[0].t.dims.size(),
                                              std::nullopt);
       SmallVector<std::optional<Value>> bSel(slots[1].t.dims.size(),
                                              std::nullopt);
-      Value va = tb.sliceSlot(viewArgs[0], slots[0].t, aSel, true);
-      Value vb = tb.sliceSlot(viewArgs[1], slots[1].t, bSel, true);
+      Value va = admit(0, aSel);
+      Value vb = admit(1, bSel);
       if (!usesBrgemm && !isPack32 && slots[0].t.elemTy.isInteger(8)) {
-        va = tb.castOp(
-            "cast", va,
-            WeftTypeSpec{accElem, slots[0].t.dims, slots[0].t.axes}.valueType(
-                ctx));
-        vb = tb.castOp(
-            "cast", vb,
-            WeftTypeSpec{accElem, slots[1].t.dims, slots[1].t.axes}.valueType(
-                ctx));
+        va = castTo(va, WeftTypeSpec{accElem, slots[0].t.dims, slots[0].t.axes}
+                            .valueType(ctx));
+        vb = castTo(vb, WeftTypeSpec{accElem, slots[1].t.dims, slots[1].t.axes}
+                            .valueType(ctx));
       }
       SmallVector<int64_t> overAxes = isPack32 ? SmallVector<int64_t>{3, 4}
                                                : SmallVector<int64_t>{3};
@@ -792,21 +753,23 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
             "BF16 BRGeMM requires input and output FTZ permission");
       bool emitFtz = (vendorFtz || matrixBF16) && allowSubnormalFtz;
       Value accVal =
-          makeOp(b, loc, "task_contract", {va, vb}, {accValTy},
-                 {b.getNamedAttr("kind", b.getStringAttr("outer_contract")),
-                  b.getNamedAttr("over", b.getDenseI64ArrayAttr(overAxes)),
-                  b.getNamedAttr("acc_type", TypeAttr::get(accElem)),
-                  b.getNamedAttr("engine", b.getStringAttr(reqEngine)),
-                  b.getNamedAttr("allow_subnormal_ftz", b.getBoolAttr(emitFtz)),
-                  implNamedAttr})
+          b.create<intentdsl::wefthost::TaskContractOp>(
+               loc, TypeRange{accValTy}, ValueRange{va, vb},
+               ArrayRef<NamedAttribute>{
+                   b.getNamedAttr("kind", b.getStringAttr("outer_contract")),
+                   b.getNamedAttr("over", b.getDenseI64ArrayAttr(overAxes)),
+                   b.getNamedAttr("acc_type", TypeAttr::get(accElem)),
+                   b.getNamedAttr("engine", b.getStringAttr(reqEngine)),
+                   b.getNamedAttr("allow_subnormal_ftz",
+                                  b.getBoolAttr(emitFtz)),
+                   implNamedAttr})
               ->getResult(0);
       Value outVal = applyEpilogue(accVal, accElem, {outRowDim, outColDim},
                                    {1, 2}, std::nullopt);
-      tb.commit(outVal, tb.sliceSlot(viewArgs.back(), slots.back().t,
-                                     {std::nullopt, std::nullopt}, false));
+      commit(outVal, {std::nullopt, std::nullopt});
     } else {
       // RVV register-bounded 1D vector FMA/MAC loop for bf16/f16/i8
-      Value z = tb.idx(0), one = tb.idx(1), endK = tb.idx(K);
+      Value z = index(0), one = index(1), endK = index(K);
       int64_t outColDim = slots.back().t.dims[1];
       Type vecTy = WeftTypeSpec{accElem, {outColDim}, {2}}.valueType(ctx);
       int64_t regRows =
@@ -814,24 +777,28 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
            !grouped && M % 2 == 0 && outColDim > 0)
               ? std::min<int64_t>(mr, 2)
               : 1;
-      Value stepR = tb.idx(regRows);
+      Value stepR = index(regRows);
 
-      OperationState rFor(loc, "weft_host.task_for");
+      OperationState rFor(loc,
+                          intentdsl::wefthost::TaskForOp::getOperationName());
       rFor.addOperands({z, symR, stepR});
       Block &rBb = rFor.addRegion()->emplaceBlock();
       Value rIv = rBb.addArgument(b.getIndexType(), loc);
       b.create(rFor);
       b.setInsertionPointToEnd(&rBb);
 
-      Value initVec = tb.newVal(tb.lit(isInt ? "0" : "0.0", accElem), vecTy);
+      Value initVec = b.create<TaskNewOp>(loc, vecTy, zeroScalar(accElem));
       SmallVector<Value> rowCoords{rIv}, initArgs;
       for (int64_t m = 0; m < regRows; ++m) {
         if (m > 0)
-          rowCoords.push_back(tb.bin("add", rIv, tb.idx(m), b.getIndexType()));
+          rowCoords.push_back(b.create<TaskBinaryOp>(
+              loc, b.getIndexType(), rIv, index(m), b.getStringAttr("add"),
+              arith::FastMathFlagsAttr{}));
         initArgs.push_back(initVec);
       }
 
-      OperationState kFor(loc, "weft_host.task_for");
+      OperationState kFor(loc,
+                          intentdsl::wefthost::TaskForOp::getOperationName());
       SmallVector<Value> kForOps{z, endK, one};
       kForOps.append(initArgs.begin(), initArgs.end());
       kFor.addOperands(kForOps);
@@ -845,32 +812,32 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       Operation *kLoopOp = b.create(kFor);
       b.setInsertionPointToEnd(&kBb);
 
-      Value bSlice =
-          tb.sliceSlot(viewArgs[1], slots[1].t, {kIv, std::nullopt}, true);
-      Value bWide = tb.castOp("cast", bSlice, vecTy);
+      Value bSlice = admit(1, {kIv, std::nullopt});
+      Value bWide = castTo(bSlice, vecTy);
       SmallVector<Value> yielded;
       for (int64_t m = 0; m < regRows; ++m) {
-        Value aSlice =
-            tb.sliceSlot(viewArgs[0], slots[0].t, {rowCoords[m], kIv}, true);
-        Value aWide = tb.castOp("cast", aSlice, accElem);
-        Value product = tb.bin("mul", bWide, aWide, vecTy);
-        yielded.push_back(tb.bin("add", pCarries[m], product, vecTy));
+        Value aSlice = admit(0, {rowCoords[m], kIv});
+        Value aWide = castTo(aSlice, accElem);
+        Value product = b.create<TaskBinaryOp>(loc, vecTy, bWide, aWide,
+                                               b.getStringAttr("mul"),
+                                               arith::FastMathFlagsAttr{});
+        yielded.push_back(b.create<TaskBinaryOp>(
+            loc, vecTy, pCarries[m], product, b.getStringAttr("add"),
+            arith::FastMathFlagsAttr{}));
       }
-      makeOp(b, loc, "task_yield", yielded);
+      b.create<intentdsl::wefthost::TaskYieldOp>(loc, yielded);
 
       b.setInsertionPointToEnd(&rBb);
       for (int64_t m = 0; m < regRows; ++m) {
         Value rowOut = applyEpilogue(kLoopOp->getResult(m), accElem,
                                      {outColDim}, {2}, std::nullopt);
-        tb.commit(rowOut,
-                  tb.sliceSlot(viewArgs.back(), slots.back().t,
-                               {rowCoords[m], std::nullopt}, false));
+        commit(rowOut, {rowCoords[m], std::nullopt});
       }
-      makeOp(b, loc, "task_yield");
+      b.create<intentdsl::wefthost::TaskYieldOp>(loc, ValueRange{});
       b.setInsertionPointToEnd(&tkBb);
     }
   }
-  makeOp(b, loc, "end");
+  b.create<intentdsl::wefthost::EndOp>(loc);
 
   // ---------------- Region 1: Host ("host.c") ----------------
   Block &hostTop = prog->getRegion(1).emplaceBlock();
@@ -880,14 +847,15 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   for (auto arg : fn.getArguments())
     hostArgTypeAttrs.push_back(TypeAttr::get(arg.getType()));
 
-  OperationState hfnState(loc, "weft_host.host_fn");
+  OperationState hfnState(loc,
+                          intentdsl::wefthost::HostFnOp::getOperationName());
   hfnState.addAttribute("arg_types", b.getArrayAttr(hostArgTypeAttrs));
   hfnState.addAttribute("extents", extents);
   hfnState.addAttribute("tile", tile);
   buffers.addHostRequirements(hfnState, dot, packing);
   Block &hBb = hfnState.addRegion()->emplaceBlock();
   b.create(hfnState);
-  makeOp(b, loc, "end");
+  b.create<intentdsl::wefthost::EndOp>(loc);
 
   SmallVector<Value> hostArgs;
   for (auto arg : fn.getArguments()) {
@@ -906,7 +874,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   Value workersVal = hBb.addArgument(b.getIndexType(), loc);
 
   b.setInsertionPointToEnd(&hBb);
-  makeOp(b, loc, "end");
+  b.create<intentdsl::wefthost::EndOp>(loc);
 
   intentdsl::cpu::HostBuilder host(b, loc, "weft_host");
 
@@ -932,10 +900,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                      bool isMut = false) -> Value {
     if (!isMut) {
       Operation *def = inVal.getDefiningOp();
-      auto mutAttr =
-          def && def->getName().getStringRef() == "weft_host.host_def_i64"
-              ? def->getAttrOfType<BoolAttr>("is_mut")
-              : BoolAttr{};
+      auto mutAttr = isa_and_nonnull<HostDefI64Op>(def)
+                         ? def->getAttrOfType<BoolAttr>("is_mut")
+                         : BoolAttr{};
       if (!mutAttr || !mutAttr.getValue())
         return inVal;
     }
@@ -944,18 +911,23 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     if (maxBound >= 0)
       attrs.push_back(
           b.getNamedAttr("max_bound", b.getI64IntegerAttr(maxBound)));
-    return makeOp(b, loc, "host_def_i64", {inVal}, {b.getIndexType()}, attrs)
+    return b
+        .create<intentdsl::wefthost::HostDefI64Op>(
+            loc, TypeRange{b.getIndexType()}, ValueRange{inVal}, attrs)
         ->getResult(0);
   };
   auto emitAssign = [&](Value dst, Value val) {
-    makeOp(b, loc, "host_assign", {dst, val});
+    b.create<intentdsl::wefthost::HostAssignOp>(loc, TypeRange{},
+                                                ValueRange{dst, val});
   };
   auto emitGuardContinue = [&](Value cond) {
-    makeOp(b, loc, "host_guard_continue", {cond});
+    b.create<intentdsl::wefthost::HostGuardContinueOp>(loc, TypeRange{},
+                                                       ValueRange{cond});
   };
   auto emitGuardStatus = [&]() {
-    Value bad =
-        makeOp(b, loc, "host_status_nonzero", {}, {i1Ty})->getResult(0);
+    Value bad = b.create<intentdsl::wefthost::HostStatusNonzeroOp>(
+                     loc, TypeRange{i1Ty}, ValueRange{})
+                    ->getResult(0);
     emitGuardContinue(bad);
   };
 
@@ -1066,10 +1038,12 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                   [&]() { return host.allocate(K_v, f32Ty, 3, "stack", 4, K); },
                   [&](Value value, Value buffer, Value offset, Type type,
                       bool widen) {
-                    makeOp(
-                        b, loc, "host_panel_yield", {value, buffer, offset}, {},
-                        {b.getNamedAttr("dst_type", TypeAttr::get(type)),
-                         b.getNamedAttr("widen_bf16", b.getBoolAttr(widen))});
+                    b.create<intentdsl::wefthost::HostPanelYieldOp>(
+                        loc, TypeRange{}, ValueRange{value, buffer, offset},
+                        ArrayRef<NamedAttribute>{
+                            b.getNamedAttr("dst_type", TypeAttr::get(type)),
+                            b.getNamedAttr("widen_bf16",
+                                           b.getBoolAttr(widen))});
                   });
             } else if (pk == "widen-window-lhs") {
               auto outSh = argShape(slotOf(dstArg));
@@ -1142,8 +1116,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
               host.enter(gBb);
               Value gIv = gBb->getArgument(0);
               Value factor =
-                  makeOp(b, loc, "host_mx8_scale",
-                         {scR, host.mul(gIv, host.index(stS[1]))}, {f32Ty})
+                  b.create<intentdsl::wefthost::HostMx8ScaleOp>(
+                       loc, TypeRange{f32Ty},
+                       ValueRange{scR, host.mul(gIv, host.index(stS[1]))})
                       ->getResult(0);
               Value srcG = host.address(u8Ty, true, srcR,
                                         host.mul(gIv, host.index(stA[1])));
@@ -1154,12 +1129,13 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                   Value{});
               host.enter(tBb);
               Value tIv = tBb->getArgument(0);
-              makeOp(
-                  b, loc, "host_elem_op",
-                  {dstG, tIv, srcG, host.mul(tIv, host.index(stA[2])), factor},
-                  {},
-                  {b.getNamedAttr("op", b.getStringAttr("mx8_mul")),
-                   b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
+              b.create<intentdsl::wefthost::HostElemOp>(
+                  loc, TypeRange{},
+                  ValueRange{dstG, tIv, srcG, host.mul(tIv, host.index(stA[2])),
+                             factor},
+                  ArrayRef<NamedAttribute>{
+                      b.getNamedAttr("op", b.getStringAttr("mx8_mul")),
+                      b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
             } else if (pk == "decode-mx8-rhs") {
               auto mx = intentdsl::kir::MX8Type::get(ctx).getLayout();
               auto stB = argStrides(opSlots[0]);
@@ -1193,8 +1169,10 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                                   : host.add(host.mul(gIv, host.index(stS[0])),
                                              host.mul(host.add(c0Iv, jcIv),
                                                       host.index(stS[1])));
-                makeOp(b, loc, "host_elem_op", {scBlk, jcIv, scBase, scIdx}, {},
-                       {b.getNamedAttr("op", b.getStringAttr("mx8_scale")),
+                b.create<intentdsl::wefthost::HostElemOp>(
+                    loc, TypeRange{}, ValueRange{scBlk, jcIv, scBase, scIdx},
+                    ArrayRef<NamedAttribute>{
+                        b.getNamedAttr("op", b.getStringAttr("mx8_scale")),
                         b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
               }
               host.enter(c0Bb);
@@ -1218,11 +1196,12 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
               host.enter(jc2Bb);
               Value jc2Iv = jc2Bb->getArgument(0);
               Value scaleJc = host.load(scBlk, jc2Iv, f32Ty);
-              makeOp(b, loc, "host_elem_op",
-                     {dstGt, jc2Iv, srcGt, host.mul(jc2Iv, host.index(stB[2])),
-                      scaleJc},
-                     {},
-                     {b.getNamedAttr("op", b.getStringAttr("mx8_mul")),
+              b.create<intentdsl::wefthost::HostElemOp>(
+                  loc, TypeRange{},
+                  ValueRange{dstGt, jc2Iv, srcGt,
+                             host.mul(jc2Iv, host.index(stB[2])), scaleJc},
+                  ArrayRef<NamedAttribute>{
+                      b.getNamedAttr("op", b.getStringAttr("mx8_mul")),
                       b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(4))});
             } else if (pk == "decode-quant-block-lhs") {
               Value rIf = fuseHostParallel ? Value{}
@@ -1282,9 +1261,11 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         ntVal, host.cmp(arith::CmpIPredicate::sgt, ntVal, c1), usesBrgemm);
     host.enter(tlsParBb);
     Value tid =
-        makeOp(b, loc, "host_omp_tid", {}, {b.getIndexType()})->getResult(0);
+        b.create<intentdsl::wefthost::HostOmpTidOp>(loc, b.getIndexType())
+            ->getResult(0);
     Value nth =
-        makeOp(b, loc, "host_omp_nth", {}, {b.getIndexType()})->getResult(0);
+        b.create<intentdsl::wefthost::HostOmpNthOp>(loc, b.getIndexType())
+            ->getResult(0);
     Value c0_t = host.div(host.mul(nc_v, tid), nth);
     Value c1_t = host.div(host.mul(nc_v, host.add(tid, c1)), nth);
     tlsBGrpBuf = host.allocate(host.index(tlsCg * K * nr), f32Ty, 1, "tls", 4,
@@ -1394,9 +1375,11 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       host.enter(parBb);
     }
     Value tid =
-        makeOp(b, loc, "host_omp_tid", {}, {b.getIndexType()})->getResult(0);
+        b.create<intentdsl::wefthost::HostOmpTidOp>(loc, b.getIndexType())
+            ->getResult(0);
     Value nth =
-        makeOp(b, loc, "host_omp_nth", {}, {b.getIndexType()})->getResult(0);
+        b.create<intentdsl::wefthost::HostOmpNthOp>(loc, b.getIndexType())
+            ->getResult(0);
     Value can4 = host.bitAnd(
         host.cmp(arith::CmpIPredicate::eq, host.rem(nth, host.index(4)), z0),
         host.cmp(arith::CmpIPredicate::sge, nc_v, host.index(4)));
@@ -1528,33 +1511,40 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         b.getNamedAttr("is_const", b.getBoolAttr(!sl.writes));
     if (sl.isRoutedTempOut) {
       slotPtrs.push_back(
-          makeOp(b, loc, "host_view_ptr", {}, {b.getIndexType()},
-                 {elemAttr, constAttr,
-                  b.getNamedAttr("byte_offset",
-                                 b.getI64IntegerAttr(sl.routedTempBytes)),
-                  b.getNamedAttr("routed_temp", b.getUnitAttr())})
+          b.create<intentdsl::wefthost::HostViewPtrOp>(
+               loc, TypeRange{b.getIndexType()}, ValueRange{},
+               ArrayRef<NamedAttribute>{
+                   elemAttr, constAttr,
+                   b.getNamedAttr("byte_offset",
+                                  b.getI64IntegerAttr(sl.routedTempBytes)),
+                   b.getNamedAttr("routed_temp", b.getUnitAttr())})
               ->getResult(0));
       continue;
     }
     if (useTlsPanelStream && i == 0) {
       slotPtrs.push_back(
-          makeOp(b, loc, "host_view_ptr", {tlsATileBuf}, {b.getIndexType()},
-                 {elemAttr, constAttr,
-                  b.getNamedAttr("byte_offset", b.getI64IntegerAttr(0))})
+          b.create<intentdsl::wefthost::HostViewPtrOp>(
+               loc, TypeRange{b.getIndexType()}, ValueRange{tlsATileBuf},
+               ArrayRef<NamedAttribute>{
+                   elemAttr, constAttr,
+                   b.getNamedAttr("byte_offset", b.getI64IntegerAttr(0))})
               ->getResult(0));
       continue;
     }
     if (useTlsPanelStream && i == 1) {
       Value offVal =
-          makeOp(b, loc, "address", {vCiLocal}, {b.getIndexType()},
-                 {b.getNamedAttr("strides", b.getDenseI64ArrayAttr({K * nr})),
-                  b.getNamedAttr("index_bits", b.getI32IntegerAttr(64))})
+          b.create<intentdsl::wefthost::AddressOp>(
+               loc, TypeRange{b.getIndexType()}, ValueRange{vCiLocal},
+               ArrayRef<NamedAttribute>{
+                   b.getNamedAttr("strides", b.getDenseI64ArrayAttr({K * nr})),
+                   b.getNamedAttr("index_bits", b.getI32IntegerAttr(64))})
               ->getResult(0);
       slotPtrs.push_back(
-          makeOp(b, loc, "host_view_ptr", {tlsBGrpBuf, offVal},
-                 {b.getIndexType()},
-                 {elemAttr, constAttr,
-                  b.getNamedAttr("byte_offset", b.getI64IntegerAttr(0))})
+          b.create<intentdsl::wefthost::HostViewPtrOp>(
+               loc, TypeRange{b.getIndexType()}, ValueRange{tlsBGrpBuf, offVal},
+               ArrayRef<NamedAttribute>{
+                   elemAttr, constAttr,
+                   b.getNamedAttr("byte_offset", b.getI64IntegerAttr(0))})
               ->getResult(0));
       continue;
     }
@@ -1567,17 +1557,22 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     SmallVector<Value, 2> ptrOps{resolveBase(sl)};
     if (!addrCoords.empty()) {
       Value offVal =
-          makeOp(b, loc, "address", addrCoords, {b.getIndexType()},
-                 {b.getNamedAttr("strides", b.getDenseI64ArrayAttr(addrStrides)),
-                  b.getNamedAttr("index_bits", b.getI32IntegerAttr(64))})
+          b.create<intentdsl::wefthost::AddressOp>(
+               loc, TypeRange{b.getIndexType()}, addrCoords,
+               ArrayRef<NamedAttribute>{
+                   b.getNamedAttr("strides",
+                                  b.getDenseI64ArrayAttr(addrStrides)),
+                   b.getNamedAttr("index_bits", b.getI32IntegerAttr(64))})
               ->getResult(0);
       ptrOps.push_back(offVal);
     }
     slotPtrs.push_back(
-        makeOp(b, loc, "host_view_ptr", ptrOps, {b.getIndexType()},
-               {elemAttr, constAttr,
-                b.getNamedAttr("byte_offset",
-                               b.getI64IntegerAttr(sl.byteOffset))})
+        b.create<intentdsl::wefthost::HostViewPtrOp>(
+             loc, TypeRange{b.getIndexType()}, ptrOps,
+             ArrayRef<NamedAttribute>{
+                 elemAttr, constAttr,
+                 b.getNamedAttr("byte_offset",
+                                b.getI64IntegerAttr(sl.byteOffset))})
             ->getResult(0));
   }
 
@@ -1587,8 +1582,10 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       args[0] = lhs;
     args.push_back(rows);
     args.push_back(vCols);
-    makeOp(b, loc, "host_call_task", args, {},
-           {b.getNamedAttr("strides", b.getDenseI64ArrayAttr(flatStrides))});
+    b.create<intentdsl::wefthost::HostCallTaskOp>(
+        loc, TypeRange{}, args,
+        ArrayRef<NamedAttribute>{
+            b.getNamedAttr("strides", b.getDenseI64ArrayAttr(flatStrides))});
   };
   if (padRoutedRows) {
     Block *dispatch = b.getInsertionBlock();
@@ -1597,7 +1594,9 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     callPanel({}, mr_v);
     host.enter(dispatch);
     host.enter(host.guard(host.logicalNot(full)));
-    Value worker = makeOp(b, loc, "host_omp_tid", {}, {b.getIndexType()})->getResult(0);
+    Value worker =
+        b.create<intentdsl::wefthost::HostOmpTidOp>(loc, b.getIndexType())
+            ->getResult(0);
     Value scratch = host.address(u16Ty, false, routedTailBuffer,
                                  host.mul(worker, host.index(mr * K)));
     Value live = host.mul(vRows, K_v);
@@ -1648,27 +1647,35 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
 
   if (useTlsPanelStream && tlsParBb) {
     host.enter(tlsParBb);
-    makeOp(b, loc, "host_free", {tlsATileBuf}, {},
-           {b.getNamedAttr("ws_slot", b.getI64IntegerAttr(0))});
-    makeOp(b, loc, "host_free", {tlsBGrpBuf}, {},
-           {b.getNamedAttr("ws_slot", b.getI64IntegerAttr(1))});
+    b.create<intentdsl::wefthost::HostFreeOp>(
+        loc, TypeRange{}, ValueRange{tlsATileBuf},
+        ArrayRef<NamedAttribute>{
+            b.getNamedAttr("ws_slot", b.getI64IntegerAttr(0))});
+    b.create<intentdsl::wefthost::HostFreeOp>(
+        loc, TypeRange{}, ValueRange{tlsBGrpBuf},
+        ArrayRef<NamedAttribute>{
+            b.getNamedAttr("ws_slot", b.getI64IntegerAttr(1))});
   }
 
   host.enter(&hBb);
   if (routedTailBuffer)
-    makeOp(b, loc, "host_free", {routedTailBuffer}, {},
-           {b.getNamedAttr("ws_slot", b.getI64IntegerAttr(tailSlot))});
+    b.create<intentdsl::wefthost::HostFreeOp>(
+        loc, TypeRange{}, ValueRange{routedTailBuffer},
+        ArrayRef<NamedAttribute>{
+            b.getNamedAttr("ws_slot", b.getI64IntegerAttr(tailSlot))});
   for (Operation *rop : buffers.releases) {
     auto it = hostBufs.find(rop->getOperand(0));
     if (it == hostBufs.end())
       continue;
-    makeOp(b, loc, "host_free", {it->second.first}, {},
-           {b.getNamedAttr("ws_slot", b.getI64IntegerAttr(it->second.second))});
+    b.create<intentdsl::wefthost::HostFreeOp>(
+        loc, TypeRange{}, ValueRange{it->second.first},
+        ArrayRef<NamedAttribute>{
+            b.getNamedAttr("ws_slot", b.getI64IntegerAttr(it->second.second))});
   }
 
   SmallVector<Operation *> toErase;
   for (auto &op : fn.front())
-    if (&op != prog && op.getName().getStringRef() != "func.return")
+    if (&op != prog && !isa<func::ReturnOp>(op))
       toErase.push_back(&op);
   for (Operation *op : llvm::reverse(toErase))
     op->erase();
@@ -1682,8 +1689,7 @@ bool hasWeftMatrixProgram(ModuleOp m) {
     return false;
   auto fn = *funcs.begin();
   return !fn.empty() && !fn.front().empty() &&
-         fn.front().front().getName().getStringRef() ==
-             "weft_host.matrix_program";
+         isa<MatrixProgramOp>(fn.front().front());
 }
 
 namespace {
@@ -1695,7 +1701,7 @@ struct PublishWeftMatrixABI
     if (!hasWeftMatrixProgram(m))
       return;
     auto fn = *m.getOps<func::FuncOp>().begin();
-    auto &prog = fn.front().front();
+    auto prog = cast<MatrixProgramOp>(fn.front().front());
     OpBuilder b(m.getContext());
     fn->setAttr("weft_host.entry", b.getStringAttr("intent_entry"));
     llvm::SmallVector<char> buf;
@@ -1783,7 +1789,7 @@ LogicalResult verifyWeftMatrix(ModuleOp m, const TargetProfile &p,
       return fn.emitError("missing synchronous Weft matrix host entry");
     llvm::SmallVector<char> expected;
     llvm::raw_svector_ostream os(expected);
-    if (auto err = describeWeftMatrixPackage(fn, *prog, os))
+    if (auto err = describeWeftMatrixPackage(fn, prog, os))
       return fn.emitError() << llvm::toString(std::move(err)), failure();
     auto pkg = m->getAttrOfType<StringAttr>("weft_host.package");
     if (!pkg || pkg.getValue() != StringRef(expected.data(), expected.size()))
