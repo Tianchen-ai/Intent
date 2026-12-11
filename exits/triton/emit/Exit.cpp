@@ -38,6 +38,7 @@ bool tritonPanelPermitsTma(Operation *, func::FuncOp, bool);
 bool tritonPagePermitsTma(Operation *, func::FuncOp, bool);
 
 bool canNarrowAddress(Operation &);
+void simplifyStripDivisions(OpPassManager &);
 LogicalResult verifyTritonGeometry(func::FuncOp, const TargetProfile &);
 static LogicalResult verifyTileProgram(func::FuncOp fn,
                                        const TargetProfile &profile) {
@@ -634,6 +635,7 @@ void bind(Unit &unit) {
               legalize(pm, profile);
             else {
               pm.addPass(std::make_unique<BindCallable>(profile));
+              simplifyStripDivisions(pm);
               intentdsl::kir::legalizeArithmetic(pm,intentdsl::kir::MathTarget::Triton);
             }
             return llvm::Error::success();

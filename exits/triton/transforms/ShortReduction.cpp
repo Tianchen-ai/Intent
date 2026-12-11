@@ -15,6 +15,43 @@ using namespace mlir;
 using intentdsl::itsrc::TileRead;
 using intentdsl::itsrc::TileReduce;
 
+std::optional<int64_t> shortIntegerReductionTrips(scf::ForOp loop) {
+  if ((!loop->hasAttr("triton_src.runtime_range") &&
+       !loop->hasAttr("block.runtime_range")) ||
+      loop->hasAttr("triton_src.pipeline_stages") ||
+      loop->hasAttr("block.pipeline_stages") || loop.getNumResults() != 1)
+    return std::nullopt;
+  auto lower = getConstantIntValue(loop.getLowerBound());
+  auto upper = getConstantIntValue(loop.getUpperBound());
+  auto step = getConstantIntValue(loop.getStep());
+  if (!lower || !upper || !step || *lower < 0 || *upper <= *lower ||
+      *step <= 0 || (*upper - *lower) % *step)
+    return std::nullopt;
+  auto tripCount = (*upper - *lower) / *step;
+  if (tripCount <= 1)
+    return std::nullopt;
+
+  auto carry = loop.getRegionIterArgs().front();
+  auto type = dyn_cast<RankedTensorType>(carry.getType());
+  if (!type || type.getRank() != 1 || !type.getElementType().isInteger(32))
+    return std::nullopt;
+  auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+  auto add = yield.getOperand(0).getDefiningOp<arith::AddIOp>();
+  if (!add)
+    return std::nullopt;
+  auto terms = add.getLhs() == carry ? add.getRhs()
+               : add.getRhs() == carry ? add.getLhs()
+                                        : Value();
+  auto sum = terms ? terms.getDefiningOp<TileReduce>() : TileReduce();
+  if (!sum || sum->getBlock() != loop.getBody() || sum.getAlgebra() != "sum")
+    return std::nullopt;
+  auto fragment = dyn_cast<RankedTensorType>(sum.getFragment().getType());
+  if (!fragment || fragment.getRank() != 2 || sum.getAxis() != 1 ||
+      fragment.getDimSize(1) != *step)
+    return std::nullopt;
+  return tripCount;
+}
+
 namespace {
 struct UnrollShortIntegerReduction : OpRewritePattern<scf::ForOp> {
   UnrollShortIntegerReduction(MLIRContext *ctx, unsigned expandedOps)
@@ -22,38 +59,8 @@ struct UnrollShortIntegerReduction : OpRewritePattern<scf::ForOp> {
 
   LogicalResult matchAndRewrite(scf::ForOp loop,
                                 PatternRewriter &rw) const override {
-    if ((!loop->hasAttr("triton_src.runtime_range") &&
-         !loop->hasAttr("block.runtime_range")) ||
-        loop->hasAttr("triton_src.pipeline_stages") ||
-        loop->hasAttr("block.pipeline_stages") || loop.getNumResults() != 1)
-      return failure();
-    auto lower = getConstantIntValue(loop.getLowerBound());
-    auto upper = getConstantIntValue(loop.getUpperBound());
-    auto step = getConstantIntValue(loop.getStep());
-    if (!lower || !upper || !step || *lower < 0 || *upper <= *lower ||
-        *step <= 0 || (*upper - *lower) % *step)
-      return failure();
-    auto tripCount = (*upper - *lower) / *step;
-    if (tripCount <= 1)
-      return failure();
-
-    auto carry = loop.getRegionIterArgs().front();
-    auto type = dyn_cast<RankedTensorType>(carry.getType());
-    if (!type || type.getRank() != 1 || !type.getElementType().isInteger(32))
-      return failure();
-    auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
-    auto add = yield.getOperand(0).getDefiningOp<arith::AddIOp>();
-    if (!add)
-      return failure();
-    auto terms = add.getLhs() == carry ? add.getRhs()
-                 : add.getRhs() == carry ? add.getLhs()
-                                          : Value();
-    auto sum = terms ? terms.getDefiningOp<TileReduce>() : TileReduce();
-    if (!sum || sum->getBlock() != loop.getBody() || sum.getAlgebra() != "sum")
-      return failure();
-    auto fragment = dyn_cast<RankedTensorType>(sum.getFragment().getType());
-    if (!fragment || fragment.getRank() != 2 || sum.getAxis() != 1 ||
-        fragment.getDimSize(1) != *step)
+    auto tripCount = shortIntegerReductionTrips(loop);
+    if (!tripCount)
       return failure();
 
     // Each iteration reduces one regular strip. Unrolling lets Triton
@@ -63,7 +70,7 @@ struct UnrollShortIntegerReduction : OpRewritePattern<scf::ForOp> {
     bool specializesRead = false;
     unsigned bodyOps = 0;
     for (Operation &op : loop.getBody()->without_terminator()) {
-      if (++bodyOps > expandedOps / uint64_t(tripCount))
+      if (++bodyOps > expandedOps / uint64_t(*tripCount))
         return rw.notifyMatchFailure(loop, "expanded reduction exceeds the Triton frontend budget");
       if (op.getNumRegions() ||
           (!isa<TileRead>(op) && !isMemoryEffectFree(&op)))

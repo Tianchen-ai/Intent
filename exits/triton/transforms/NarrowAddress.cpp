@@ -2,12 +2,16 @@
 #include "compilerinfra/Proofs.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/TypeUtilities.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/Pass/Pass.h"
+#include "llvm/Support/MathExtras.h"
 #include <limits>
 
 namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
+std::optional<int64_t> shortIntegerReductionTrips(scf::ForOp);
 namespace {
 struct Interval {
   int64_t lo, hi;
@@ -195,6 +199,68 @@ bool canNarrowAddress(Operation &op) {
 }
 
 namespace {
+struct SimplifyStripDivisions
+    : PassWrapper<SimplifyStripDivisions, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SimplifyStripDivisions)
+
+  void runOnOperation() final {
+    for (auto fn : getOperation().getOps<func::FuncOp>()) {
+      SmallVector<Operation *> divisions;
+      fn.walk([&](scf::ForOp loop) {
+        if (!shortIntegerReductionTrips(loop))
+          return;
+        for (Operation &op : loop.getBody()->without_terminator()) {
+          if (!isa<arith::FloorDivSIOp, arith::RemSIOp>(op))
+            continue;
+          auto tile = dyn_cast<RankedTensorType>(op.getResult(0).getType());
+          if (tile && tile.hasStaticShape())
+            divisions.push_back(&op);
+        }
+      });
+      if (divisions.empty())
+        continue;
+      compilerinfra::IntegerRangeContext ranges(fn);
+      if (!ranges.valid())
+        continue;
+      llvm::DenseMap<Value, Range> memo;
+      SmallVector<std::pair<Operation *, int64_t>> nonnegative;
+      for (Operation *op : divisions) {
+        auto dividend = evaluateTileRange(op->getOperand(0), fn, ranges, memo);
+        auto divisor = evaluateTileRange(op->getOperand(1), fn, ranges, memo);
+        if (!dividend || dividend->lo < 0 || !divisor || divisor->lo <= 0)
+          continue;
+        int64_t powerOfTwo = divisor->lo == divisor->hi &&
+                                     llvm::isPowerOf2_64(divisor->lo)
+                                 ? divisor->lo
+                                 : 0;
+        if (powerOfTwo || isa<arith::FloorDivSIOp>(op))
+          nonnegative.emplace_back(op, powerOfTwo);
+      }
+      // Remove the signed floor correction before static_range duplicates
+      // the lane expression and Triton's coalescer analyzes each address.
+      for (auto [op, powerOfTwo] : llvm::reverse(nonnegative)) {
+        OpBuilder b(op);
+        Location loc = op->getLoc();
+        auto type = cast<RankedTensorType>(op->getResult(0).getType());
+        auto splat = [&](int64_t value) {
+          auto literal = b.getIntegerAttr(type.getElementType(), value);
+          return b.create<arith::ConstantOp>(loc, DenseElementsAttr::get(type, literal));
+        };
+        Value lhs = op->getOperand(0), rhs = op->getOperand(1), result;
+        if (isa<arith::RemSIOp>(op)) {
+          result = b.create<arith::AndIOp>(loc, lhs, splat(powerOfTwo - 1));
+        } else if (powerOfTwo) {
+          result = b.create<arith::ShRSIOp>(loc, lhs, splat(llvm::Log2_64(powerOfTwo)));
+        } else {
+          result = b.create<arith::DivSIOp>(loc, lhs, rhs);
+        }
+        op->getResult(0).replaceAllUsesWith(result);
+        op->erase();
+      }
+    }
+  }
+};
+
 struct Narrow : PassWrapper<Narrow, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Narrow)
   void runOnOperation() final {
@@ -212,6 +278,10 @@ struct Narrow : PassWrapper<Narrow, OperationPass<ModuleOp>> {
   }
 };
 } // namespace
+
+void simplifyStripDivisions(mlir::OpPassManager &pm) {
+  pm.addPass(std::make_unique<SimplifyStripDivisions>());
+}
 
 void addressOptimization(compilerinfra::Unit &u) {
   u.contributions.push_back(
