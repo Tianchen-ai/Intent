@@ -8,6 +8,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
+#include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
@@ -236,6 +237,7 @@ struct ScheduleVectorLoops
         return;
       }
       intentdsl::cpu::materializeHostThreadPartition(fn, testColumnCount);
+      intentdsl::cpu::materializeRoutedScatter(fn);
     }
   }
   bool zeroTailSpan;

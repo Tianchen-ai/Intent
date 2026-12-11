@@ -249,6 +249,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       failed(intentdsl::cpu::materializeMatrixPanelEngines(fn, false)))
     return failure();
   intentdsl::cpu::materializeHostThreadPartition(fn, false);
+  intentdsl::cpu::materializeRoutedScatter(fn);
   auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] =
       intentdsl::cpu::matrixRouting(domain);
   bool grouped = offsetsSlot >= 0;
@@ -258,7 +259,6 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   SmallVector<ViewDesc> views;
   for (auto view : task->getRegion(0).front().getOps<intentdsl::cpu::PanelView>())
     views.push_back({view, view.getElementType(), SmallVector<int64_t>(view.getStrides())});
-  SmallVector<int64_t> origDstStrides(argStrides(slotOf(dstArg)).asArrayRef());
 
   // Collect cpu@buffers preparation & release ops before replacing body
   intentdsl::cpu::MatrixBuffers buffers(fn);
@@ -1273,8 +1273,6 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
             ->getResult(0);
     b.create<MojoHostBrgemmCtxDecl>(loc);
   }
-  Block *routedPostScope = nullptr;
-  HostCoordEnv routedEnv{};
 
   if (useTlsPanelStream) {
     int64_t ldaPad = geometry.lhsRowStride;
@@ -1547,44 +1545,10 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       pVals.push_back(emitViewPtrVal(i, env));
 
     emitCallPanel(pVals, RV, CV, bhVal, brgScratchVal);
-    routedPostScope = b.getInsertionBlock();
-    routedEnv = env;
-  }
-
-  if (routed && routedPostScope) {
-    host.enter(routedPostScope);
-    int64_t dstBytes =
-        cast<MemRefType>(dstArg.getType()).getElementTypeBitWidth() / 8;
-    Block *sBb = host.loop(z0, routedEnv.R, c1);
-    host.enter(sBb);
-    Value iIv = sBb->getArgument(0);
-    Value di = host.loadIndex(
-        hostArgs[routesSlot],
-        host.mul(host.add(routedEnv.r, iIv), host.index(routesStride)), i32Ty);
-    host.enter(host.guard(host.inRange(di, argShape(slotOf(dstArg))[0] * multiplicity)));
-    Value outOff = host.mul(
-        host.add(host.add(host.mul(host.div(di, host.index(multiplicity)),
-                                   host.index(origDstStrides[0])),
-                          host.mul(host.rem(di, host.index(multiplicity)),
-                                   host.index(origDstStrides[1]))),
-                 host.mul(routedEnv.c, host.index(origDstStrides[2]))),
-        host.index(dstBytes));
-    Value outPtr = host.address(u8Ty, false, hostArgs[slotOf(dstArg)], outOff);
-    Value fromPtr = host.address(u8Ty, true, routedEnv.routedOutBuf,
-                                 host.mul(iIv, host.index(nr * dstBytes)));
-    if (origDstStrides[2] == 1) {
-      host.span("memcpy", {outPtr, fromPtr, routedEnv.C}, dstBytes);
-    } else {
-      Block *jBb = host.loop(z0, routedEnv.C, c1);
-      host.enter(jBb);
-      Value jIv = jBb->getArgument(0);
-      host.copyElement(
-          host.address(u8Ty, false, outPtr,
-                       host.mul(jIv, host.index(origDstStrides[2] * dstBytes))),
-          host.address(u8Ty, true, fromPtr,
-                       host.mul(jIv, host.index(dstBytes))),
-          dstBytes);
-    }
+    if (routed)
+      intentdsl::cpu::bindRoutedScatter(
+          b, task, {hostArgs[routesSlot], hostArgs[slotOf(dstArg)],
+                    env.routedOutBuf, rV, cV, RV, CV, z0, c1});
   }
 
   if (usesBrgemm) {

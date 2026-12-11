@@ -587,7 +587,7 @@ void materializeHostThreadPartition(func::FuncOp fn, bool testColumnCount) {
   Value zero = body.addArgument(b.getIndexType(), loc);
   Value one = body.addArgument(b.getIndexType(), loc);
   b.setInsertionPointToStart(&body);
-  HostBuilder host(b, loc, "cpu");
+  HostBuilder host(b, loc);
   auto info = b.create<HostThreadInfo>(loc, b.getIndexType(), b.getIndexType());
   Value id = info.getId(), count = info.getCount();
   auto interval = [&](Value tiles, Value thread, Value threads) {
@@ -653,7 +653,7 @@ std::array<Value, 4> bindHostThreadPartition(OpBuilder &b, Operation *task,
 Value PanelAddressBindings::bind(OpBuilder &b, PanelView view, unsigned slot,
                                  Value reductionOffset) const {
   Location loc = view.getLoc();
-  HostBuilder arithmetic(b, loc, "cpu");
+  HostBuilder arithmetic(b, loc);
   Type f32 = b.getF32Type();
   Type u8 = IntegerType::get(b.getContext(), 8, IntegerType::Unsigned);
   auto source = cast<BlockArgument>(view.getSource());

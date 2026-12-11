@@ -102,10 +102,20 @@ Block *HostBuilder::region(StringRef opName, ValueRange operands,
 }
 
 Block *HostBuilder::guard(Value cond) {
+  if (dialect.empty()) {
+    auto branch = b.create<scf::IfOp>(loc, cond, /*withElseRegion=*/false);
+    branch->setAttr("cpu.host_packing", b.getUnitAttr());
+    return &branch.getThenRegion().front();
+  }
   return region("host_if", {cond}, {}, false);
 }
 
 Block *HostBuilder::loop(Value lb, Value ub, Value step) {
+  if (dialect.empty()) {
+    auto loop = b.create<scf::ForOp>(loc, lb, ub, step);
+    loop->setAttr("cpu.host_packing", b.getUnitAttr());
+    return loop.getBody();
+  }
   return region("host_for", {lb, ub, step}, {}, true);
 }
 
@@ -138,6 +148,9 @@ Block *HostBuilder::distributedLoop(Value lb, Value ub, Value step,
 }
 
 Value HostBuilder::address(Type elemTy, bool isConst, Value base, Value off) {
+  if (dialect.empty())
+    return b.create<PanelAddress>(loc, b.getIndexType(), base, off,
+                                  b.getBoolAttr(isConst), TypeAttr::get(elemTy));
   return op("host_ptr_offset", {base, off}, {b.getIndexType()},
             {b.getNamedAttr("elem_type", TypeAttr::get(elemTy)),
              b.getNamedAttr("is_const", b.getBoolAttr(isConst))})
@@ -145,6 +158,9 @@ Value HostBuilder::address(Type elemTy, bool isConst, Value base, Value off) {
 }
 
 Value HostBuilder::load(Value basePtr, Value idx, Type elemTy, Type resTy) {
+  if (dialect.empty())
+    return b.create<PanelLoadScalar>(loc, resTy ? resTy : elemTy, basePtr, idx,
+                                     TypeAttr::get(elemTy));
   return op("host_load_scalar", {basePtr, idx}, {resTy ? resTy : elemTy},
             {b.getNamedAttr("elem_type", TypeAttr::get(elemTy))})
       ->getResult(0);
@@ -156,6 +172,12 @@ Value HostBuilder::loadIndex(Value basePtr, Value idx, Type elemTy) {
 
 void HostBuilder::span(StringRef opKind, ValueRange args, int64_t eb,
                        ArrayRef<int64_t> params, Attribute fmtAttr) {
+  if (dialect.empty()) {
+    b.create<PanelSpan>(loc, args, b.getStringAttr(opKind), b.getI64IntegerAttr(eb),
+                        params.empty() ? DenseI64ArrayAttr{} : b.getDenseI64ArrayAttr(params),
+                        dyn_cast_or_null<StringAttr>(fmtAttr));
+    return;
+  }
   SmallVector<NamedAttribute, 4> attrs{
       b.getNamedAttr("op", b.getStringAttr(opKind)),
       b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb))};
@@ -177,6 +199,11 @@ void HostBuilder::element(StringRef opKind, Value dstPtr, Value dstIdx,
 }
 
 void HostBuilder::copyElement(Value dstPtr, Value srcPtr, int64_t eb) {
+  if (dialect.empty()) {
+    b.create<PanelElement>(loc, ValueRange{dstPtr, srcPtr}, b.getStringAttr("memcpy"),
+                            b.getI64IntegerAttr(eb), TypeAttr{}, TypeAttr{});
+    return;
+  }
   op("host_elem_op", {dstPtr, srcPtr}, {},
      {b.getNamedAttr("op", b.getStringAttr("memcpy")),
       b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(eb))});

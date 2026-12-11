@@ -11,6 +11,77 @@
 namespace intentdsl::cpu {
 using namespace mlir;
 
+void materializeRoutedScatter(func::FuncOp fn) {
+  auto *task = findMatrixTask(fn);
+  if (!task)
+    return;
+  auto &taskBody = task->getRegion(0).front();
+  auto domain = cast<MatrixDomain>(taskBody.front());
+  if (!domain->hasAttr("cpu.route_storage") ||
+      !taskBody.getOps<RoutedScatter>().empty())
+    return;
+  auto routing = matrixRouting(*domain);
+  auto output = cast<BlockArgument>(domain.getOutput());
+  auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(output.getArgNumber(),
+                                                        "cpu.strides");
+  auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(output.getArgNumber(),
+                                                      "cpu.shape");
+  int64_t nr = domain->getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile")[1];
+  int64_t bytes = cast<MemRefType>(output.getType()).getElementTypeBitWidth() / 8;
+  int64_t multiplicity = routing.multiplicity;
+  Location loc = fn.getLoc();
+  OpBuilder b(taskBody.getTerminator());
+  auto scatter = b.create<RoutedScatter>(loc);
+  Block &body = scatter.getBody().emplaceBlock();
+  Value routes = body.addArgument(fn.getArgument(routing.routesSlot).getType(), loc);
+  Value dst = body.addArgument(output.getType(), loc);
+  Value temporary = body.addArgument(b.getIndexType(), loc);
+  auto arg = [&] { return body.addArgument(b.getIndexType(), loc); };
+  Value rowOrigin = arg(), colOrigin = arg(), rows = arg(), cols = arg();
+  Value zero = arg(), one = arg();
+  b.setInsertionPointToStart(&body);
+  auto endOp = b.create<end>(loc);
+  b.setInsertionPoint(endOp);
+  HostBuilder host(b, loc);
+  Type byte = IntegerType::get(b.getContext(), 8, IntegerType::Unsigned);
+
+  Block *rowLoop = host.loop(zero, rows, one);
+  host.enter(rowLoop);
+  Value i = rowLoop->getArgument(0);
+  Value destinationRow = host.loadIndex(
+      routes, host.mul(host.add(rowOrigin, i), host.index(routing.routesStride)),
+      b.getI32Type());
+  host.enter(host.guard(host.inRange(destinationRow, shape[0] * multiplicity)));
+  Value dstOffset = host.mul(
+      host.add(host.add(host.mul(host.div(destinationRow, host.index(multiplicity)),
+                                 host.index(strides[0])),
+                        host.mul(host.rem(destinationRow, host.index(multiplicity)),
+                                 host.index(strides[1]))),
+               host.mul(colOrigin, host.index(strides[2]))),
+      host.index(bytes));
+  Value out = host.address(byte, false, dst, dstOffset);
+  Value from = host.address(byte, true, temporary, host.mul(i, host.index(nr * bytes)));
+  if (strides[2] == 1) {
+    host.span("memcpy", {out, from, cols}, bytes);
+    return;
+  }
+  Block *columnLoop = host.loop(zero, cols, one);
+  host.enter(columnLoop);
+  Value j = columnLoop->getArgument(0);
+  host.copyElement(
+      host.address(byte, false, out, host.mul(j, host.index(strides[2] * bytes))),
+      host.address(byte, true, from, host.mul(j, host.index(bytes))), bytes);
+}
+
+void bindRoutedScatter(OpBuilder &b, Operation *task, ValueRange arguments) {
+  auto scatter = *task->getRegion(0).front().getOps<RoutedScatter>().begin();
+  Block &body = scatter.getBody().front();
+  IRMapping mapping;
+  mapping.map(body.getArguments(), arguments);
+  for (auto &op : body.without_terminator())
+    b.clone(op, mapping);
+}
+
 bool hasPanelLoop(StringRef kind) {
   return kind == "widen-lhs-f32" || kind == "widen-pack-rhs-f32" ||
          kind == "pack-rhs-panels" || kind == "pack-vnni" ||

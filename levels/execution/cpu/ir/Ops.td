@@ -122,6 +122,10 @@ def Cpu_HostThreadPartition : Inst<"host_thread_partition",
 def Cpu_ThreadPartitionYield : Inst<"thread_partition_yield", [Terminator]> {
   let arguments = (ins Variadic<Index>:$bounds);
 }
+def Cpu_RoutedScatter : Inst<"routed_scatter", [SingleBlock, IsolatedFromAbove]> {
+  let summary = "Publish a private output panel in route-table order";
+  let regions = (region SizedRegion<1>:$body);
+}
 def Cpu_HostWorksharing : AttrDef<Cpu_Dialect, "HostWorksharing"> {
   let mnemonic = "host_worksharing";
   let parameters = (ins "::mlir::BoolAttr":$nowait, "::mlir::BoolAttr":$simd,

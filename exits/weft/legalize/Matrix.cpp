@@ -402,7 +402,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   intentdsl::cpu::MatrixBuffers buffers(fn);
 
   Value dstArg = domain.getOperand(0);
-  int dstRank = cast<MemRefType>(dstArg.getType()).getRank();
   auto [offsetsSlot, offsetsStride, routesSlot, routesStride, multiplicity] =
       intentdsl::cpu::matrixRouting(domain);
   bool grouped = offsetsSlot >= 0;
@@ -416,6 +415,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
       failed(intentdsl::cpu::materializeMatrixPanelEngines(fn, true)))
     return failure();
   intentdsl::cpu::materializeHostThreadPartition(fn, true);
+  intentdsl::cpu::materializeRoutedScatter(fn);
   SmallVector<SlotSpec, 8> slots;
   unsigned firstBias = emptyRed ? 0 : 2;
   intentdsl::cpu::MatrixEpilogue epilogue(domain);
@@ -429,10 +429,6 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     slots.push_back({std::move(type), view, SmallVector<int64_t>(view.getStrides()),
                      view.getWrites()});
   }
-
-  SmallVector<int64_t> origDstStrides(
-      argStrides(slotOf(dstArg)).asArrayRef().begin(),
-      argStrides(slotOf(dstArg)).asArrayRef().end());
 
   Location loc = fn.getLoc();
   OpBuilder b(&fn.front().front());
@@ -1096,41 +1092,10 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
     callPanel({}, vRows);
   }
 
-  if (routed) {
-    int64_t dstBytes =
-        cast<MemRefType>(dstArg.getType()).getElementTypeBitWidth() / 8;
-    int64_t dstSlotIdx = slotOf(dstArg);
-    Block *siBb = host.loop(z0, vRows, c1);
-    host.enter(siBb);
-    Value iIv = siBb->getArgument(0);
-    Value dI = host.loadIndex(
-        hostArgs[routesSlot],
-        host.mul(host.add(vR, iIv), host.index(routesStride)), i32Ty);
-    host.enter(host.guard(host.inRange(dI, argShape(dstSlotIdx)[0] * multiplicity)));
-    Value outOff = host.mul(
-        host.add(host.add(host.mul(host.div(dI, host.index(multiplicity)),
-                                   host.index(origDstStrides[0])),
-                          host.mul(host.rem(dI, host.index(multiplicity)),
-                                   host.index(origDstStrides[1]))),
-                 host.mul(vC, host.index(origDstStrides[2]))),
-        host.index(dstBytes));
-    Value outPtr = host.address(u8Ty, false, hostArgs[dstSlotIdx], outOff);
-    Value fromPtr = host.address(u8Ty, true, slotPtrs.back(),
-                                 host.mul(iIv, host.index(nr * dstBytes)));
-    if (origDstStrides[2] == 1) {
-      host.span("memcpy", {outPtr, fromPtr, vCols}, dstBytes);
-    } else {
-      Block *sjBb = host.loop(z0, vCols, c1);
-      host.enter(sjBb);
-      Value jIv = sjBb->getArgument(0);
-      host.copyElement(
-          host.address(u8Ty, false, outPtr,
-                       host.mul(jIv, host.index(origDstStrides[2] * dstBytes))),
-          host.address(u8Ty, true, fromPtr,
-                       host.mul(jIv, host.index(dstBytes))),
-          dstBytes);
-    }
-  }
+  if (routed)
+    intentdsl::cpu::bindRoutedScatter(
+        b, task, {hostArgs[routesSlot], hostArgs[slotOf(dstArg)], slotPtrs.back(),
+                  vR, vC, vRows, vCols, z0, c1});
 
   if (useTlsPanelStream && tlsParBb) {
     host.enter(tlsParBb);

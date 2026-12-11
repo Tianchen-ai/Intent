@@ -8,6 +8,7 @@ namespace intentdsl::cpu {
 // launch operands and ABI-specific clauses are supplied by the terminal.
 class HostBuilder {
 public:
+  HostBuilder(mlir::OpBuilder &b, mlir::Location loc) : b(b), loc(loc) {}
   HostBuilder(mlir::OpBuilder &b, mlir::Location loc, llvm::StringRef dialect)
       : b(b), loc(loc), dialect(dialect) {}
   mlir::Value index(int64_t v);
