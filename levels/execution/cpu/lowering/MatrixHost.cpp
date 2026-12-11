@@ -1,5 +1,6 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
+#include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "mlir/IR/IRMapping.h"
 
@@ -134,6 +135,58 @@ PackedPanelGeometry readPackedPanelGeometry(Operation &domain) {
   // CPU checkpoints produced before these attributes used the same packing
   // contract with implicit geometry.
   return planPackedPanelGeometry(domain, calculation(domain));
+}
+
+namespace {
+bool roundsToBf16(MatrixConvertMatrix op) {
+  return op.getInput().getType().getElementType().isF32() &&
+         op.getResult().getType().getElementType().isBF16();
+}
+} // namespace
+
+MatrixEpilogue::MatrixEpilogue(Operation &domain) {
+  auto &body = cast<MatrixDomain>(domain).getBody().front();
+  auto publish = cast<MatrixPublish>(body.getTerminator()->getPrevNode());
+  Value value = publish.getValues();
+  while (Operation *op = value.getDefiningOp()) {
+    if (!isa<MatrixAddColumns, MatrixConvertMatrix>(op))
+      break;
+    steps.push_back(op);
+    value = op->getOperand(0);
+  }
+  std::reverse(steps.begin(), steps.end());
+}
+
+SmallVector<Value> MatrixEpilogue::biases() const {
+  SmallVector<Value> values;
+  for (Operation *op : steps)
+    if (auto add = dyn_cast<MatrixAddColumns>(op))
+      values.push_back(add.getBias());
+  return values;
+}
+
+bool MatrixEpilogue::roundsBf16() const {
+  return llvm::any_of(steps, [](Operation *op) {
+    auto convert = dyn_cast<MatrixConvertMatrix>(op);
+    return convert && roundsToBf16(convert);
+  });
+}
+
+Value MatrixEpilogue::apply(
+    OpBuilder &b, Location loc, Value value,
+    llvm::function_ref<Value(unsigned)> loadBias,
+    llvm::function_ref<Type(Type)> carrier) const {
+  unsigned bias = 0;
+  for (Operation *op : steps) {
+    if (isa<MatrixAddColumns>(op)) {
+      value = b.create<PanelBias>(loc, value.getType(), value, loadBias(bias++));
+    } else {
+      auto convert = cast<MatrixConvertMatrix>(op);
+      Type result = carrier(convert.getResult().getType().getElementType());
+      value = b.create<PanelConvert>(loc, result, value, roundsToBf16(convert));
+    }
+  }
+  return value;
 }
 
 MatrixRouting matrixRouting(Operation &domain) {

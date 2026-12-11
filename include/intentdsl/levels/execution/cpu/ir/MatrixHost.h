@@ -45,6 +45,21 @@ void bindPackedPanelGeometry(mlir::Operation &domain, mlir::Operation &dot,
                              mlir::Builder &);
 PackedPanelGeometry readPackedPanelGeometry(mlir::Operation &domain);
 
+// Scalarize or vectorize the SSA chain feeding matrix publication. The exit
+// supplies the carrier and bias access for its already bound output tile.
+class MatrixEpilogue {
+public:
+  explicit MatrixEpilogue(mlir::Operation &domain);
+  llvm::SmallVector<mlir::Value> biases() const;
+  bool roundsBf16() const;
+  mlir::Value apply(mlir::OpBuilder &, mlir::Location, mlir::Value accumulator,
+                    llvm::function_ref<mlir::Value(unsigned)> loadBias,
+                    llvm::function_ref<mlir::Type(mlir::Type)> carrier) const;
+
+private:
+  llvm::SmallVector<mlir::Operation *, 4> steps;
+};
+
 struct MatrixRouting {
   int64_t offsetsSlot = -1, offsetsStride = 0, routesSlot = -1,
           routesStride = 0, multiplicity = 1;

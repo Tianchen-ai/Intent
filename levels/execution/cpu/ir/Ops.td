@@ -92,6 +92,14 @@ def Cpu_PanelElement : Inst<"panel_element"> {
   let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op, I64Attr:$elem_bytes,
                         OptionalAttr<TypeAttr>:$dst_type, OptionalAttr<TypeAttr>:$src_type);
 }
+def Cpu_PanelBias : Inst<"panel_bias", [Pure, AllTypesMatch<["accumulator", "result"]>]> {
+  let arguments = (ins AnyType:$accumulator, AnyType:$bias);
+  let results = (outs AnyType:$result);
+}
+def Cpu_PanelConvert : Inst<"panel_convert", [Pure]> {
+  let arguments = (ins AnyType:$input, BoolAttr:$round_bf16);
+  let results = (outs AnyType:$result);
+}
 def Cpu_ReleaseBuffer : Inst<"release_buffer"> {
   let arguments=(ins AnyMemRef:$buffer, StrAttr:$placement);
 }

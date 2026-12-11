@@ -1,6 +1,7 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
+#include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/ir/Matrix.h"
 #include "compilerinfra/Proofs.h"
@@ -14,12 +15,17 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "Dialect.h.inc"
+#define GET_OP_CLASSES
+#include "Ops.h.inc"
 
 namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 using namespace mlir;
+using namespace intentdsl::rowmojo;
 
 TerminalPrinter mojoTerminalPrinter();
 
@@ -81,60 +87,13 @@ Value makeAddr(OpBuilder &b, Location loc, Value ptr, ValueRange indices,
                ArrayRef<int64_t> strides, ArrayRef<int64_t> extents = {},
                ArrayRef<int64_t> tileAxes = {},
                ArrayRef<int64_t> tileSizes = {}) {
-  SmallVector<Value> args{ptr};
-  args.append(indices.begin(), indices.end());
-  SmallVector<NamedAttribute, 5> attrs{
-      b.getNamedAttr("strides", b.getDenseI64ArrayAttr(strides)),
-      b.getNamedAttr("index_bits", b.getI32IntegerAttr(64))};
-  if (!extents.empty())
-    attrs.push_back(b.getNamedAttr("extents", b.getDenseI64ArrayAttr(extents)));
-  if (!tileAxes.empty())
-    attrs.push_back(
-        b.getNamedAttr("tile_axes", b.getDenseI64ArrayAttr(tileAxes)));
-  if (!tileSizes.empty())
-    attrs.push_back(
-        b.getNamedAttr("tile_sizes", b.getDenseI64ArrayAttr(tileSizes)));
-  return makeOp(b, loc, "address", args, {b.getIndexType()}, attrs)
-      ->getResult(0);
-}
-
-struct EpilogueStep {
-  enum Kind { Bias, Convert } kind;
-  unsigned biasViewIdx = 0;
-  Type fromType, toType;
-};
-
-Value emitEpilogue(OpBuilder &b, Location loc, Value accVal, Value colCoord,
-                   int64_t width, ArrayRef<EpilogueStep> steps,
-                   ArrayRef<Value> panelPtrs, ArrayRef<ViewDesc> views) {
-  Value cur = accVal;
-  for (auto &step : steps) {
-    if (step.kind == EpilogueStep::Bias) {
-      auto &bv = views[step.biasViewIdx];
-      Value bAddr =
-          makeAddr(b, loc, panelPtrs[step.biasViewIdx], {colCoord},
-                   bv.panelStrides);
-      Value bVec =
-          makeOp(b, loc, "load_vec", {panelPtrs[step.biasViewIdx], bAddr},
-                 {mlirVecType(b, width, bv.dtype)},
-                 {b.getNamedAttr("width", b.getI64IntegerAttr(width)),
-                  b.getNamedAttr("lane_stride",
-                                 b.getI64IntegerAttr(bv.panelStrides.back()))})
-              ->getResult(0);
-      cur = makeOp(b, loc, "epilogue_add", {cur, bVec}, {cur.getType()})
-                ->getResult(0);
-    } else {
-      Type dstVecTy = VectorType::get({std::max<int64_t>(1, width)}, step.toType);
-      if (step.toType.isBF16() && step.fromType.isF32()) {
-        cur = makeOp(b, loc, "epilogue_round_bf16", {cur}, {dstVecTy},
-                     {b.getNamedAttr("width", b.getI64IntegerAttr(width))})
-                  ->getResult(0);
-      } else {
-        cur = makeOp(b, loc, "epilogue_cast", {cur}, {dstVecTy})->getResult(0);
-      }
-    }
-  }
-  return cur;
+  auto optional = [&](ArrayRef<int64_t> values) {
+    return values.empty() ? DenseI64ArrayAttr{} : b.getDenseI64ArrayAttr(values);
+  };
+  return b.create<MojoAddress>(loc, b.getIndexType(), ptr, indices,
+                               b.getDenseI64ArrayAttr(strides),
+                               b.getI32IntegerAttr(64), optional(extents),
+                               optional(tileAxes), optional(tileSizes));
 }
 
 void emitStoreOut(OpBuilder &b, Location loc, Value outPtr, Value rowCoord,
@@ -148,12 +107,64 @@ void emitStoreOut(OpBuilder &b, Location loc, Value outPtr, Value rowCoord,
     coords.push_back(colCoord);
   }
   Value addr = makeAddr(b, loc, outPtr, coords, outView.panelStrides);
-  makeOp(b, loc, "store_vec", {outPtr, addr, val}, {},
-         {b.getNamedAttr("width", b.getI64IntegerAttr(width)),
-          b.getNamedAttr("lane_stride",
-                         b.getI64IntegerAttr(outView.panelStrides.back()))});
+  b.create<MojoStoreVec>(loc, outPtr, addr, val, width,
+                         outView.panelStrides.back());
 }
+
+struct LowerPanelBias : OpConversionPattern<intentdsl::cpu::PanelBias> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelBias op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<MojoEpilogueAdd>(op, op.getType(),
+                                          args.getAccumulator(), args.getBias());
+    return success();
+  }
+};
+
+struct LowerPanelRoundBf16 : OpConversionPattern<intentdsl::cpu::PanelConvert> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelConvert op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    if (!op.getRoundBf16())
+      return failure();
+    auto vector = dyn_cast<VectorType>(op.getType());
+    if (!vector || vector.getRank() != 1 || !vector.getElementType().isBF16())
+      return rw.notifyMatchFailure(op, "BF16 rounding requires a lane vector");
+    rw.replaceOpWithNewOp<MojoEpilogueRoundBf16>(
+        op, op.getType(), args.getInput(), vector.getDimSize(0));
+    return success();
+  }
+};
+
+struct LowerPanelConvert : OpConversionPattern<intentdsl::cpu::PanelConvert> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelConvert op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    if (op.getRoundBf16())
+      return failure();
+    rw.replaceOpWithNewOp<MojoEpilogueCast>(op, op.getType(), args.getInput());
+    return success();
+  }
+};
 } // namespace
+
+void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
+  gate.illegalOps.insert(intentdsl::cpu::PanelBias::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::PanelConvert::getOperationName().str());
+  PatternContribution pattern;
+  pattern.name = "matrix-epilogue";
+  pattern.at = "mojo@realized";
+  pattern.kind = PatternKind::Conversion;
+  pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
+                        const TargetProfile &) {
+    patterns.add<LowerPanelBias, LowerPanelConvert>(*types, patterns.getContext());
+    patterns.add<LowerPanelRoundBf16>(*types, patterns.getContext(), PatternBenefit(2));
+  };
+  pattern.dependentDialects = [](DialectRegistry &r) {
+    r.insert<intentdsl::cpu::CpuDialect, RowMojoDialect>();
+  };
+  unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
+}
 
 llvm::Error describeMojoMatrixPackage(func::FuncOp fn, Operation &prog,
                                       llvm::raw_pwrite_stream &out) {
@@ -308,27 +319,12 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   }
 
   Value dstArg = domain.getOperand(0);
-  SmallVector<EpilogueStep> epilogue;
-  bool usesRoundBf16 = false;
-  for (auto &op : domain.getRegion(0).front()) {
-    auto n = op.getName().stripDialect();
-    if (n == "add_columns") {
-      unsigned bIdx = views.size();
-      addOrigin(op.getOperand(1),
-                {cast<MemRefType>(dstArg.getType()).getRank() == 1
-                     ? PanelCoord::Dest
-                     : PanelCoord::Col},
-                {0});
-      epilogue.push_back({EpilogueStep::Bias, bIdx, {}, {}});
-    } else if (n == "convert_matrix") {
-      Type fromT =
-          cast<ShapedType>(op.getOperand(0).getType()).getElementType();
-      Type toT = cast<ShapedType>(op.getResult(0).getType()).getElementType();
-      if (toT.isBF16() && fromT.isF32())
-        usesRoundBf16 = true;
-      epilogue.push_back({EpilogueStep::Convert, 0, fromT, toT});
-    }
-  }
+  intentdsl::cpu::MatrixEpilogue epilogue(domain);
+  unsigned firstBias = views.size();
+  PanelCoord biasCoord = cast<MemRefType>(dstArg.getType()).getRank() == 1
+                            ? PanelCoord::Dest : PanelCoord::Col;
+  for (Value bias : epilogue.biases())
+    addOrigin(bias, {biasCoord}, {0});
 
   if (kind == "window_contract")
     addOrigin(dstArg,
@@ -392,7 +388,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   OperationState pfnState(loc, "mojo_row.panel_fn");
   pfnState.addAttribute("param_dtypes", b.getArrayAttr(paramDtypes));
   pfnState.addAttribute("uses_brgemm", b.getBoolAttr(usesBrgemm));
-  pfnState.addAttribute("uses_round_bf16", b.getBoolAttr(usesRoundBf16));
+  pfnState.addAttribute("uses_round_bf16", b.getBoolAttr(epilogue.roundsBf16()));
   pfnState.addAttribute("uses_vnni", b.getBoolAttr(usesVnni || usesBf16Dot));
   pfnState.addAttribute("uses_stack", b.getBoolAttr(usesStack));
   pfnState.addAttribute("tile_bounds", b.getDenseI64ArrayAttr({mr, nr}));
@@ -415,6 +411,21 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       argExtCBuf = pfnBb.addArgument(b.getIndexType(), loc);
   }
   b.setInsertionPointToEnd(&pfnBb);
+
+  auto emitEpilogue = [&](Value accumulator, Value column, int64_t width) {
+    return epilogue.apply(
+        b, loc, accumulator,
+        [&](unsigned i) -> Value {
+          unsigned slot = firstBias + i;
+          const auto &view = views[slot];
+          Value ptr = panelPtrs[slot];
+          Value offset = makeAddr(b, loc, ptr, {column}, view.panelStrides);
+          return b.create<MojoLoadVec>(
+              loc, mlirVecType(b, width, view.dtype), ptr, offset, width,
+              view.panelStrides.back());
+        },
+        [&](Type element) { return VectorType::get({width}, element); });
+  };
 
   auto implNamedAttr = b.getNamedAttr("ci.implementation", implAttr);
   struct DeferredTailClamp {
@@ -468,8 +479,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                      {b.getNamedAttr("width", b.getI64IntegerAttr(lanes)),
                       b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
                   ->getResult(0);
-          Value epi = emitEpilogue(b, loc, vec, cIdx, lanes, epilogue,
-                                   panelPtrs, views);
+          Value epi = emitEpilogue(vec, cIdx, lanes);
           emitStoreOut(b, loc, panelPtrs.back(), rIdx, cIdx, epi, lanes,
                        views.back());
         }
@@ -526,8 +536,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                  {b.getNamedAttr("width", b.getI64IntegerAttr(lanes)),
                   b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
               ->getResult(0);
-      Value epi = emitEpilogue(b, loc, vec, cVecIv, lanes, epilogue, panelPtrs,
-                               views);
+      Value epi = emitEpilogue(vec, cVecIv, lanes);
       emitStoreOut(b, loc, panelPtrs.back(), rIv, cVecIv, epi, lanes,
                    views.back());
       makeOp(b, loc, "end");
@@ -553,8 +562,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                  {b.getNamedAttr("width", b.getI64IntegerAttr(1)),
                   b.getNamedAttr("lane_stride", b.getI64IntegerAttr(1))})
               ->getResult(0);
-      Value epi = emitEpilogue(b, loc, sca, cScaIv, 1, epilogue, panelPtrs,
-                               views);
+      Value epi = emitEpilogue(sca, cScaIv, 1);
       emitStoreOut(b, loc, panelPtrs.back(), rIv, cScaIv, epi, 1, views.back());
       makeOp(b, loc, "end");
     }
@@ -673,8 +681,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           Value accVal =
               makeOp(b, loc, "acc_read", {accs[m * vectors + v]}, {accumulator})
                   ->getResult(0);
-          Value epi = emitEpilogue(b, loc, accVal, cCoord, 16, epilogue,
-                                   panelPtrs, views);
+          Value epi = emitEpilogue(accVal, cCoord, 16);
           emitStoreOut(b, loc, panelPtrs.back(), rCoord, cCoord, epi, 16,
                        views.back());
         }
@@ -841,8 +848,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           Value accVal =
               makeOp(b, loc, "acc_read", {accs[r * vectors + v]}, {accVecTy})
                   ->getResult(0);
-          Value epi = emitEpilogue(b, loc, accVal, cCoord, w, epilogue,
-                                   panelPtrs, views);
+          Value epi = emitEpilogue(accVal, cCoord, w);
           emitStoreOut(b, loc, panelPtrs.back(), rCoord, cCoord, epi, w,
                        views.back());
         }

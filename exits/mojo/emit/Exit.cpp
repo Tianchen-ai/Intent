@@ -18,6 +18,7 @@ void registerHostTransferPatterns(Unit &, DialectGate &);
 void registerEmptySuitePattern(Unit &, DialectGate &);
 void registerOwnerTaskPatterns(Unit &, DialectGate &);
 void registerMemoryPatterns(Unit &, DialectGate &);
+void registerMatrixEpiloguePatterns(Unit &, DialectGate &);
 void dialect(DialectRegistry &);
 TerminalPrinter mojoTerminalPrinter();
 void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &, int64_t);
@@ -232,6 +233,7 @@ void bind(Unit &u) {
   registerHostTransferPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerOwnerTaskPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerMemoryPatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
+  registerMatrixEpiloguePatterns(u, u.boundaries[u.boundaries.size() - 2].value.gate);
   registerEmptySuitePattern(u, u.boundaries.back().value.gate);
   ExitImplementation exit;
   exit.terminal = mojoTerminalPrinter();
