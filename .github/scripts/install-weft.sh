@@ -7,7 +7,8 @@ python="${VIRTUAL_ENV:?}/bin/python"
 arch=$(uname -m)
 abi=$("$python" -c 'import sysconfig; print(sysconfig.get_config_var("SOABI"))')
 cache="${CI_ROOT:?}/weft/$arch"
-dest="$cache/$abi/$WEFT_SHA"
+# Keep native wheels separate from older caches containing release-tagged wheels.
+dest="$cache/native/$abi/$WEFT_SHA"
 mkdir -p "$(dirname "$dest")"
 (
   # Different candidate wheels also share the oneDNN external project's tree.
@@ -53,15 +54,7 @@ mkdir -p "$(dirname "$dest")"
   export CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-4}
   export CMAKE_ARGS="-DLLVM_DIR=$llvm/lib/cmake/llvm -DMLIR_DIR=$llvm/lib/cmake/mlir -DWEFT_CLANG_ROOT=$llvm -DWEFT_OPENMP_LIBRARY=$omp_lib -DWEFT_OPENMP_INCLUDE_DIR=$omp_inc -DWEFT_ONEDNN_CACHE_DIR=$cache/onednn"
   "$python" -m pip wheel --no-deps --no-cache-dir -w "$tmp/raw" "$src/third_party/weft"
-  if [[ "$arch" == riscv64 ]]; then
-    "$python" -m pip install auditwheel patchelf
-    "$python" -m auditwheel repair --only-plat --plat manylinux_2_38_riscv64 \
-      --exclude libweft_compiler.so --exclude libweft_runtime.so --exclude libomp.so \
-      -w "$tmp/repaired" "$tmp"/raw/weft_core-*.whl
-    mv "$tmp/repaired" "$dest"
-  else
-    mv "$tmp/raw" "$dest"
-  fi
+  mv "$tmp/raw" "$dest"
 ) 9>"$cache/build.lock"
 
 "$python" -m pip install --no-deps --force-reinstall "$dest"/weft_core-*.whl
