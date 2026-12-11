@@ -65,12 +65,6 @@ struct WeftTypeSpec {
   }
 };
 
-struct SlotSpec {
-  WeftTypeSpec t;
-  SmallVector<int64_t> panelStrides;
-  bool writes;
-};
-
 Value slicePanel(OpBuilder &b, Location loc, Value viewArgument,
                  ArrayRef<std::optional<Value>> coords, bool admit) {
   auto view = cast<WeftType>(viewArgument.getType());
@@ -389,31 +383,22 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   if (failed(intentdsl::cpu::materializeValuePanelHost(fn)))
     return failure();
   intentdsl::cpu::MatrixBuffers buffers(fn);
-  SmallVector<SlotSpec, 8> slots;
-  for (auto view : task->getRegion(0).front().getOps<intentdsl::cpu::PanelView>()) {
-    WeftTypeSpec type{view.getElementType(), {}, {}};
-    type.dims.assign(view.getExtents().begin(), view.getExtents().end());
-    type.axes.assign(view.getAxes().begin(), view.getAxes().end());
-    for (auto [dim, axis] : llvm::zip(type.dims, type.axes))
-      if (axis == 2 && dim < 0)
-        dim = -2;
-    slots.push_back({std::move(type), SmallVector<int64_t>(view.getStrides()),
-                     view.getWrites()});
-  }
-
   Location loc = fn.getLoc();
   OpBuilder b(&fn.front().front());
 
   SmallVector<Attribute> viewTypes, argWrites;
   SmallVector<int64_t> taskRanks, contigSlots, stridedSlots;
-  for (auto [i, sl] : llvm::enumerate(slots)) {
-    taskRanks.push_back(int64_t(sl.t.dims.size()));
-    if (sl.panelStrides.empty())
-      contigSlots.push_back(int64_t(i));
-    else
-      stridedSlots.push_back(int64_t(i));
-    viewTypes.push_back(TypeAttr::get(sl.t.viewType(ctx)));
-    argWrites.push_back(b.getBoolAttr(sl.writes));
+  auto views = task->getRegion(0).front().getOps<intentdsl::cpu::PanelView>();
+  for (auto [i, view] : llvm::enumerate(views)) {
+    SmallVector<int64_t> dims(view.getExtents()), axes(view.getAxes());
+    for (auto [dim, axis] : llvm::zip(dims, axes))
+      if (axis == 2 && dim < 0)
+        dim = -2;
+    taskRanks.push_back(dims.size());
+    (view.getStrides().empty() ? contigSlots : stridedSlots).push_back(i);
+    viewTypes.push_back(TypeAttr::get(
+        WeftType::getView(ctx, view.getElementType(), dims, axes)));
+    argWrites.push_back(view.getWritesAttr());
   }
 
   OperationState progState(
@@ -451,14 +436,14 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
                                          ? "write" : "read"));
   tkState.addAttribute("arg_access", b.getArrayAttr(access));
   tkState.addAttribute("arg_aliases",
-                       b.getDenseI64ArrayAttr(SmallVector<int64_t>(slots.size(), 0)));
+                       b.getDenseI64ArrayAttr(SmallVector<int64_t>(viewTypes.size(), 0)));
   tkState.addAttribute("shape_symbols", b.getArrayAttr({
       FlatSymbolRefAttr::get(ctx, "R"), FlatSymbolRefAttr::get(ctx, "C")}));
   tkState.addAttribute("strided_slots", b.getDenseI64ArrayAttr(stridedSlots));
   Block &tkBb = tkState.addRegion()->emplaceBlock();
   SmallVector<Value> viewArgs;
-  for (size_t i = 0; i < slots.size(); ++i)
-    viewArgs.push_back(tkBb.addArgument(slots[i].t.viewType(ctx), loc));
+  for (Attribute type : viewTypes)
+    viewArgs.push_back(tkBb.addArgument(cast<TypeAttr>(type).getValue(), loc));
   Value symR = tkBb.addArgument(b.getIndexType(), loc);
   Value symC = tkBb.addArgument(b.getIndexType(), loc);
   tkBb.addArgument(WeftType::getRootDomain(ctx), loc);

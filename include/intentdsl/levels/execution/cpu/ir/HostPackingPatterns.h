@@ -15,7 +15,8 @@ struct LowerPackingPrimitive : mlir::OpConversionPattern<Source> {
   mlir::LogicalResult matchAndRewrite(
       Source op, typename Source::Adaptor args,
       mlir::ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<Destination>(op, op->getResultTypes(), args.getOperands());
+    rw.replaceOpWithNewOp<Destination>(op, op->getResultTypes(), args.getOperands(),
+                                       op->getAttrs());
     return mlir::success();
   }
 };

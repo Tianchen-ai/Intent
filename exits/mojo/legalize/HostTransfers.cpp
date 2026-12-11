@@ -67,6 +67,31 @@ struct LowerBrgemmSelect : OpConversionPattern<intentdsl::cpu::BrgemmSelect> {
   }
 };
 
+struct LowerPanelWorkspaceAcquire
+    : OpConversionPattern<intentdsl::cpu::PanelWorkspaceAcquire> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelWorkspaceAcquire op,
+                                OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<MojoHostAlloc>(
+        op, op.getType(), args.getCount(), args.getCleanup(), op.getElementAttr(),
+        op.getSlotAttr(), op.getPlacementAttr(), op.getElementBytesAttr(),
+        op.getCleanupSlotsAttr());
+    return success();
+  }
+};
+
+struct LowerPanelWorkspaceRelease
+    : OpConversionPattern<intentdsl::cpu::PanelWorkspaceRelease> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::cpu::PanelWorkspaceRelease op,
+                                OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<MojoHostFree>(op, args.getPointer(), op.getSlotAttr());
+    return success();
+  }
+};
+
 struct LowerDot4Quad : OpConversionPattern<intentdsl::cpu::PackDot4Quad> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(intentdsl::cpu::PackDot4Quad op, OpAdaptor args,
@@ -258,6 +283,42 @@ struct LowerHostAllocation : OpConversionPattern<MojoHostAlloc> {
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                   compilerinfra::DialectGate &gate) {
   using namespace intentdsl::cpu;
+  for (StringRef op : {HostWorkerOk::getOperationName(),
+                       HostPointerValid::getOperationName(),
+                       HostContinueIf::getOperationName(),
+                       HostTileCoordinates::getOperationName(),
+                       HostGroupedBounds::getOperationName(),
+                       HostRouteCoordinates::getOperationName(),
+                       BrgemmScratchAcquire::getOperationName(),
+                       BrgemmScratchRelease::getOperationName(),
+                       BrgemmContextBegin::getOperationName(),
+                       BrgemmContextEnd::getOperationName(),
+                       BrgemmAccumulate::getOperationName(),
+                       PanelWorkspaceAcquire::getOperationName(),
+                       PanelWorkspaceRelease::getOperationName()})
+    gate.illegalOps.insert(op.str());
+  compilerinfra::PatternContribution hostSchedule;
+  hostSchedule.name = "host-schedule";
+  hostSchedule.at = "mojo@realized";
+  hostSchedule.kind = compilerinfra::PatternKind::Conversion;
+  hostSchedule.populate = [](RewritePatternSet &patterns, TypeConverter *types,
+                              const compilerinfra::TargetProfile &) {
+    using intentdsl::cpu::detail::LowerPackingPrimitive;
+    patterns.add<LowerPanelWorkspaceAcquire, LowerPanelWorkspaceRelease,
+                 LowerPackingPrimitive<HostWorkerOk, MojoHostThrOk>,
+                 LowerPackingPrimitive<HostPointerValid, MojoHostPtrValid>,
+                 LowerPackingPrimitive<HostContinueIf, MojoHostGuardContinue>,
+                 LowerPackingPrimitive<HostTileCoordinates, MojoHostTileCoords>,
+                 LowerPackingPrimitive<HostGroupedBounds, MojoHostGroupedBounds>,
+                 LowerPackingPrimitive<HostRouteCoordinates, MojoHostRouteCoords>,
+                 LowerPackingPrimitive<BrgemmScratchAcquire, MojoHostThreadScratchAlloc>,
+                 LowerPackingPrimitive<BrgemmScratchRelease, MojoHostThreadScratchFree>,
+                 LowerPackingPrimitive<BrgemmContextBegin, MojoHostBrgemmCtxDecl>,
+                 LowerPackingPrimitive<BrgemmContextEnd, MojoHostBrgemmCtxRelease>,
+                 LowerPackingPrimitive<BrgemmAccumulate, MojoHostBrgemmAccCall>>(
+        *types, patterns.getContext());
+  };
+  unit.patterns.push_back({std::move(hostSchedule), COMPILERINFRA_SOURCE});
   gate.illegalOps.insert(PanelInvoke::getOperationName().str());
   gate.illegalOps.insert(BrgemmPlanDecl::getOperationName().str());
   gate.illegalOps.insert(BrgemmLookup::getOperationName().str());

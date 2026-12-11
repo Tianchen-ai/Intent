@@ -239,9 +239,13 @@ struct ScheduleVectorLoops
       }
       intentdsl::cpu::materializeHostThreadPartition(fn, testColumnCount);
       intentdsl::cpu::materializeRoutedScatter(fn);
-      if (!blockedViews)
+      if (!blockedViews) {
         intentdsl::cpu::materializeBrgemmPlan(fn);
-      else if (failed(intentdsl::cpu::materializeValuePanelHost(fn))) {
+        if (failed(intentdsl::cpu::materializePointerPanelHost(fn))) {
+          signalPassFailure();
+          return;
+        }
+      } else if (failed(intentdsl::cpu::materializeValuePanelHost(fn))) {
         signalPassFailure();
         return;
       }

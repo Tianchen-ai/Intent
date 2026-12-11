@@ -122,6 +122,31 @@ def Cpu_HostThreadId : Inst<"host_thread_id"> {
 def Cpu_HostErrorPending : Inst<"host_error_pending"> {
   let results = (outs I1:$pending);
 }
+def Cpu_HostWorkerOk : Inst<"host_worker_ok"> {
+  let results = (outs I1:$ok);
+}
+def Cpu_HostPointerValid : Inst<"host_pointer_valid"> {
+  let arguments = (ins AnyType:$pointer);
+  let results = (outs I1:$valid);
+}
+def Cpu_HostTileCoordinates : Inst<"host_tile_coordinates"> {
+  let arguments = (ins Index:$job, BoolAttr:$windowed, BoolAttr:$grouped,
+                       I64Attr:$head_extent, I64Attr:$chunk_extent,
+                       I64Attr:$col_group);
+  let results = (outs Index:$group, Index:$column, Index:$initial_row,
+                       Index:$initial_end, Index:$batch, Index:$chunk, Index:$head);
+}
+def Cpu_HostGroupedBounds : Inst<"host_grouped_bounds"> {
+  let arguments = (ins Index:$row, Index:$group, AnyType:$offsets,
+                       I64Attr:$offsets_stride);
+  let results = (outs Index:$start, Index:$end);
+}
+def Cpu_HostRouteCoordinates : Inst<"host_route_coordinates"> {
+  let arguments = (ins Index:$row, Index:$end, Index:$column,
+                       Variadic<AnyType>:$routes, BoolAttr:$routed,
+                       I64Attr:$routes_stride, I64Attr:$multiplicity);
+  let results = (outs Index:$destination, Index:$source, Index:$rows, Index:$columns);
+}
 def Cpu_HostContinueIf : Inst<"host_continue_if"> {
   let arguments = (ins I1:$condition);
 }
@@ -310,6 +335,19 @@ def Cpu_BrgemmSelect : Inst<"brgemm_select"> {
   let arguments = (ins Index:$rows, Index:$columns, Optional<Index>:$reduction_offset,
                        BoolAttr:$enter_once);
   let results = (outs Index:$context_slot);
+}
+def Cpu_BrgemmScratchAcquire : Inst<"brgemm_scratch_acquire"> {
+  let arguments = (ins I64Attr:$stack_bytes, I64Attr:$alignment);
+  let results = (outs Index:$scratch);
+}
+def Cpu_BrgemmScratchRelease : Inst<"brgemm_scratch_release"> {
+  let arguments = (ins Index:$scratch, I64Attr:$stack_bytes);
+}
+def Cpu_BrgemmContextBegin : Inst<"brgemm_context_begin">;
+def Cpu_BrgemmContextEnd : Inst<"brgemm_context_end">;
+def Cpu_BrgemmAccumulate : Inst<"brgemm_accumulate"> {
+  let arguments = (ins Index:$handle, Index:$lhs, Index:$rhs, Index:$output,
+                       Index:$scratch);
 }
 def Cpu_ReleaseBuffer : Inst<"release_buffer"> {
   let arguments = (ins AnyTypeOf<[AnyMemRef, Index]>:$buffer, StrAttr:$placement,

@@ -46,6 +46,7 @@ void invokePanel(mlir::OpBuilder &, mlir::Location, mlir::ValueRange views,
                  mlir::Value brgemm = {}, mlir::Value scratch = {},
                  mlir::Value externalAccumulator = {});
 mlir::LogicalResult materializeValuePanelHost(mlir::func::FuncOp);
+mlir::LogicalResult materializePointerPanelHost(mlir::func::FuncOp);
 void bindMatrixHost(mlir::OpBuilder &, mlir::Operation *task,
                     mlir::ValueRange arguments, mlir::Value workers);
 struct MatrixJobCounts {
