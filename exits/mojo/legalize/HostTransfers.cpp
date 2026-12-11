@@ -19,6 +19,19 @@ struct MatrixPackingTarget {
   using Span = MojoHostSpanOp;
   using Dialect = RowMojoDialect;
 
+  static void replaceAllocation(ConversionPatternRewriter &rw,
+                                intentdsl::cpu::AllocBuffer op, Value count,
+                                ValueRange cleanup) {
+    rw.replaceOpWithNewOp<MojoHostAlloc>(
+        op, op.getBuffer().getType(), count, cleanup, op.getStorageTypeAttr(),
+        op.getWorkspaceSlotAttr(), op.getPlacementAttr(), op.getElementBytesAttr(),
+        op.getCleanupSlotsAttr());
+  }
+  static void replaceRelease(ConversionPatternRewriter &rw,
+                             intentdsl::cpu::ReleaseBuffer op, Value ptr) {
+    rw.replaceOpWithNewOp<MojoHostFree>(op, ptr, op.getWorkspaceSlotAttr());
+  }
+
   static Region &createLoop(ConversionPatternRewriter &rw, scf::ForOp op,
                             scf::ForOp::Adaptor args) {
     auto loc = op.getLoc();
@@ -136,6 +149,8 @@ struct LowerHostAllocation : OpConversionPattern<MojoHostAlloc> {
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                   compilerinfra::DialectGate &gate) {
   intentdsl::cpu::registerHostPacking<MatrixPackingTarget>(unit, gate, "mojo@realized");
+  intentdsl::cpu::registerHostWorkspace<MatrixPackingTarget>(unit, gate,
+                                                             "mojo@realized");
   gate.illegalOps.insert(MojoHostSpanOp::getOperationName().str());
   gate.illegalOps.insert(MojoHostElemOp::getOperationName().str());
   compilerinfra::PatternContribution pattern;

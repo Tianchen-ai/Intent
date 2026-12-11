@@ -1035,38 +1035,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   Value mb_v = host.index(mbStatic), nc_v = host.index(ncStatic),
         jobs_v = host.index(jobsStatic);
 
-  llvm::DenseMap<Value, std::pair<Value, int64_t>> hostBufs;
-  Value leftBuf, rhsBuf, membersBuf;
-  SmallVector<Value> activeHeapPtrs;
-  SmallVector<int64_t> activeHeapSlots;
-  for (Operation *aop : buffers.allocations) {
-    StringRef role = aop->getAttrOfType<StringAttr>("role").getValue();
-    StringRef place = aop->getAttrOfType<StringAttr>("placement").getValue();
-    int64_t elemBytes =
-        aop->getAttrOfType<IntegerAttr>("element_bytes").getInt();
-    int64_t wsSlot = role == "lhs-panels"   ? 0
-                     : role == "rhs-panels" ? 1
-                     : role == "routed-lhs" ? 2
-                                            : 3;
-    if (useTlsPanelStream && (wsSlot == 0 || wsSlot == 1))
-      continue;
-    Type elemTy = elemBytes == 4 ? f32Ty : elemBytes == 2 ? u16Ty : u8Ty;
-    int64_t count = aop->getAttrOfType<IntegerAttr>("elements").getInt();
-    Value buf =
-        host.allocate(host.index(count), elemTy, wsSlot, place, elemBytes,
-                      std::nullopt, activeHeapPtrs, activeHeapSlots);
-    hostBufs[aop->getResult(0)] = {buf, wsSlot};
-    if (wsSlot == 0)
-      leftBuf = buf;
-    else if (wsSlot == 1)
-      rhsBuf = buf;
-    else if (wsSlot == 2)
-      membersBuf = buf;
-    if (place == "heap") {
-      activeHeapPtrs.push_back(buf);
-      activeHeapSlots.push_back(wsSlot);
-    }
-  }
+  auto workspace = buffers.bindWorkspace(b);
+  auto [leftBuf, rhsBuf, membersBuf, scratchBuf] = workspace.slots;
 
   host.enter(&hBb);
   if (usesBrgemm) {
@@ -1120,7 +1090,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     // emit lookup directly when r_seen[rt] is nonzero!
     auto emitLookup = [&](StringRef planTable, Value kVal, int64_t addC) {
       SmallVector<Value> ops{rtIv, ciIv, cVal, kVal};
-      ops.append(activeHeapPtrs.begin(), activeHeapPtrs.end());
+      ops.append(workspace.heapBuffers.begin(), workspace.heapBuffers.end());
       b.create<MojoHostBrgemmLookup>(
           loc, TypeRange{}, ops,
           ArrayRef<NamedAttribute>{
@@ -1130,7 +1100,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
               b.getNamedAttr("lda", b.getI64IntegerAttr(lda)),
               b.getNamedAttr("ldb", b.getI64IntegerAttr(ldb)),
               b.getNamedAttr("cleanup_slots",
-                             b.getDenseI64ArrayAttr(activeHeapSlots)),
+                             b.getDenseI64ArrayAttr(workspace.heapSlots)),
               b.getNamedAttr("plan_table", b.getStringAttr(planTable)),
               b.getNamedAttr("add_c", b.getI64IntegerAttr(addC))});
     };
@@ -1176,7 +1146,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
             SmallVector<int64_t> opSlots;
             for (Value v : pop->getOperands().drop_back())
               opSlots.push_back(slotOf(v));
-            Value dstBuf = hostBufs.lookup(pop->getOperands().back()).first;
+            Value dstBuf = workspace.binding.lookup(pop->getOperands().back());
 
             intentdsl::cpu::PanelHost panel{host, b,    *pop, hostArgs, dstBuf,
                                             z0,   c1,   M_v,  N_v,      K_v,
@@ -1830,15 +1800,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   }
 
   host.enter(&hBb);
-  for (Operation *rop : buffers.releases) {
-    auto it = hostBufs.find(rop->getOperand(0));
-    if (it == hostBufs.end())
-      continue;
-    b.create<MojoHostFree>(
-        loc, TypeRange{}, ValueRange{it->second.first},
-        ArrayRef<NamedAttribute>{
-            b.getNamedAttr("ws_slot", b.getI64IntegerAttr(it->second.second))});
-  }
+  buffers.releaseWorkspace(b, workspace);
 
   // Erase old cpu@buffers ops (keep prog and func.return)
   SmallVector<Operation *> toErase;

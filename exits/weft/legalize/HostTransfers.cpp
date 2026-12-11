@@ -19,6 +19,19 @@ struct MatrixPackingTarget {
   using Span = HostSpanOp;
   using Dialect = WeftHostDialect;
 
+  static void replaceAllocation(ConversionPatternRewriter &rw,
+                                intentdsl::cpu::AllocBuffer op, Value count,
+                                ValueRange cleanup) {
+    rw.replaceOpWithNewOp<HostAllocOp>(
+        op, op.getBuffer().getType(), count, cleanup, op.getStorageTypeAttr(),
+        op.getWorkspaceSlotAttr(), op.getPlacementAttr(), op.getElementBytesAttr(),
+        op.getElementsAttr(), op.getCleanupSlotsAttr());
+  }
+  static void replaceRelease(ConversionPatternRewriter &rw,
+                             intentdsl::cpu::ReleaseBuffer op, Value ptr) {
+    rw.replaceOpWithNewOp<HostFreeOp>(op, ptr, op.getWorkspaceSlotAttr(), UnitAttr{});
+  }
+
   static Region &createLoop(ConversionPatternRewriter &rw, scf::ForOp op,
                             scf::ForOp::Adaptor args) {
     auto loc = op.getLoc();
@@ -148,6 +161,8 @@ struct LowerHostAllocation : OpConversionPattern<HostAllocOp> {
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                   compilerinfra::DialectGate &gate) {
   intentdsl::cpu::registerHostPacking<MatrixPackingTarget>(unit, gate, "weft@realized");
+  intentdsl::cpu::registerHostWorkspace<MatrixPackingTarget>(unit, gate,
+                                                             "weft@realized");
   gate.illegalOps.insert(HostSpanOp::getOperationName().str());
   gate.illegalOps.insert(HostElemOp::getOperationName().str());
   compilerinfra::PatternContribution pattern;

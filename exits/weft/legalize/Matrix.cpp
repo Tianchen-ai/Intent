@@ -947,44 +947,14 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
   Value mb_v = host.index(mbStatic), nc_v = host.index(ncStatic),
         jobs_v = host.index(jobsStatic);
 
-  llvm::DenseMap<Value, std::pair<Value, int64_t>> hostBufs;
-  Value leftBuf, rhsBuf, membersBuf;
-  SmallVector<Value> activeHeapPtrs;
-  SmallVector<int64_t> activeHeapSlots;
-  for (Operation *aop : buffers.allocations) {
-    StringRef role = aop->getAttrOfType<StringAttr>("role").getValue();
-    StringRef place = aop->getAttrOfType<StringAttr>("placement").getValue();
-    int64_t elemBytes =
-        aop->getAttrOfType<IntegerAttr>("element_bytes").getInt();
-    int64_t wsSlot = role == "lhs-panels"   ? 0
-                     : role == "rhs-panels" ? 1
-                     : role == "routed-lhs" ? 2
-                                            : 3;
-    if (useTlsPanelStream && (wsSlot == 0 || wsSlot == 1))
-      continue;
-    Type elemTy = elemBytes == 4 ? f32Ty : elemBytes == 2 ? u16Ty : u8Ty;
-    int64_t count = aop->getAttrOfType<IntegerAttr>("elements").getInt();
-    Value buf =
-        host.allocate(host.index(count), elemTy, wsSlot, place, elemBytes,
-                      count, activeHeapPtrs, activeHeapSlots);
-    hostBufs[aop->getResult(0)] = {buf, wsSlot};
-    if (wsSlot == 0)
-      leftBuf = buf;
-    else if (wsSlot == 1)
-      rhsBuf = buf;
-    else if (wsSlot == 2)
-      membersBuf = buf;
-    if (place == "heap") {
-      activeHeapPtrs.push_back(buf);
-      activeHeapSlots.push_back(wsSlot);
-    }
-  }
+  auto workspace = buffers.bindWorkspace(b);
+  auto [leftBuf, rhsBuf, membersBuf, scratchBuf] = workspace.slots;
   Value routedTailBuffer;
   constexpr int64_t tailSlot = 3;
   if (padRoutedRows)
     routedTailBuffer = host.allocate(host.mul(workersVal, host.index(mr * K)),
                                      u16Ty, tailSlot, "heap", 2, std::nullopt,
-                                     activeHeapPtrs, activeHeapSlots);
+                                     workspace.heapBuffers, workspace.heapSlots);
 
   bool fuseHostParallel =
       !useTlsPanelStream && !buffers.preparations.empty() &&
@@ -1014,7 +984,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
           b, teamRootBb, [&](Operation *pop, bool more) -> LogicalResult {
             bool hasNextPrep = more && fuseHostParallel;
             StringRef pk = pop->getAttrOfType<StringAttr>("kind").getValue();
-            Value dstBuf = hostBufs.lookup(pop->getOperands().back()).first;
+            Value dstBuf = workspace.binding.lookup(pop->getOperands().back());
             SmallVector<int64_t> opSlots;
             for (Value v : pop->getOperands().drop_back())
               opSlots.push_back(slotOf(v));
@@ -1575,15 +1545,7 @@ LogicalResult lowerWeftMatrix(func::FuncOp fn, const RecordFields &record) {
         loc, TypeRange{}, ValueRange{routedTailBuffer},
         ArrayRef<NamedAttribute>{
             b.getNamedAttr("ws_slot", b.getI64IntegerAttr(tailSlot))});
-  for (Operation *rop : buffers.releases) {
-    auto it = hostBufs.find(rop->getOperand(0));
-    if (it == hostBufs.end())
-      continue;
-    b.create<intentdsl::wefthost::HostFreeOp>(
-        loc, TypeRange{}, ValueRange{it->second.first},
-        ArrayRef<NamedAttribute>{
-            b.getNamedAttr("ws_slot", b.getI64IntegerAttr(it->second.second))});
-  }
+  buffers.releaseWorkspace(b, workspace);
 
   SmallVector<Operation *> toErase;
   for (auto &op : fn.front())

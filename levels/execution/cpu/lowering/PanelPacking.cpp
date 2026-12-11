@@ -1,5 +1,6 @@
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
+#include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -511,6 +512,9 @@ void materializePanelPreparations(func::FuncOp fn, bool zeroTailSpan) {
     return;
   auto &domain = task->getRegion(0).front().front();
   bool streamed = domain.hasAttr("cpu.stream_panel_group");
+  if (llvm::any_of(fn.getOps<AllocBuffer>(),
+                   [](AllocBuffer op) { return !op.getWorkspaceSlotAttr(); }))
+    bindWorkspaceLifetime(fn, streamed);
   auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
   auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
   int64_t n = extents[1], nr = tile[1], columnPanels = nr > 0 ? (n + nr - 1) / nr : 0;

@@ -2,6 +2,7 @@
 
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Transforms/DialectConversion.h"
 
@@ -112,6 +113,35 @@ struct PackingElement : mlir::OpConversionPattern<PanelElement> {
     return mlir::success();
   }
 };
+
+template <typename Target>
+struct WorkspaceAcquire : mlir::OpConversionPattern<AllocBuffer> {
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      AllocBuffer op, OpAdaptor args,
+      mlir::ConversionPatternRewriter &rw) const override {
+    if (!op.getWorkspaceSlotAttr() || !op.getStorageTypeAttr() ||
+        !op.getBuffer().getType().isIndex() || op.getStreamLocal())
+      return rw.notifyMatchFailure(op, "workspace has no host binding");
+    auto count = rw.create<mlir::arith::ConstantIndexOp>(op.getLoc(),
+                                                        op.getElements());
+    Target::replaceAllocation(rw, op, count, args.getCleanup());
+    return mlir::success();
+  }
+};
+
+template <typename Target>
+struct WorkspaceRelease : mlir::OpConversionPattern<ReleaseBuffer> {
+  using OpConversionPattern::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(
+      ReleaseBuffer op, OpAdaptor args,
+      mlir::ConversionPatternRewriter &rw) const override {
+    if (!op.getWorkspaceSlotAttr())
+      return rw.notifyMatchFailure(op, "workspace has no slot");
+    Target::replaceRelease(rw, op, args.getBuffer());
+    return mlir::success();
+  }
+};
 } // namespace detail
 
 template <typename Target>
@@ -137,6 +167,26 @@ void registerHostPacking(compilerinfra::Unit &unit, compilerinfra::DialectGate &
   };
   pattern.dependentDialects = [](mlir::DialectRegistry &r) {
     r.insert<CpuDialect, typename Target::Dialect, mlir::scf::SCFDialect>();
+  };
+  unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
+}
+
+template <typename Target>
+void registerHostWorkspace(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate,
+                           llvm::StringRef boundary) {
+  gate.illegalOps.insert(AllocBuffer::getOperationName().str());
+  gate.illegalOps.insert(ReleaseBuffer::getOperationName().str());
+  compilerinfra::PatternContribution pattern;
+  pattern.name = "host-workspace";
+  pattern.at = boundary.str();
+  pattern.kind = compilerinfra::PatternKind::Conversion;
+  pattern.populate = [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *types,
+                        const compilerinfra::TargetProfile &) {
+    patterns.add<detail::WorkspaceAcquire<Target>, detail::WorkspaceRelease<Target>>(
+        *types, patterns.getContext());
+  };
+  pattern.dependentDialects = [](mlir::DialectRegistry &r) {
+    r.insert<CpuDialect, typename Target::Dialect, mlir::arith::ArithDialect>();
   };
   unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
 }

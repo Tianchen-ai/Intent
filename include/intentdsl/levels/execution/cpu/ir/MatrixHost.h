@@ -1,6 +1,8 @@
 #pragma once
 #include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/IRMapping.h"
+#include <array>
 
 namespace intentdsl::cpu {
 enum class PanelCoord {
@@ -70,10 +72,20 @@ MatrixRouting matrixRouting(mlir::Operation &domain);
 std::pair<mlir::Value, mlir::Value> routedPanel(HostBuilder &, mlir::Value lo,
     mlir::Value hi, mlir::Value tileOffset, mlir::Value routeCount);
 
+struct MatrixWorkspace {
+  mlir::IRMapping binding;
+  std::array<mlir::Value, 4> slots;
+  llvm::SmallVector<mlir::Value> heapBuffers;
+  llvm::SmallVector<int64_t> heapSlots;
+};
+void bindWorkspaceLifetime(mlir::func::FuncOp, bool stream);
+
 struct MatrixBuffers {
   llvm::SmallVector<mlir::Operation *> allocations, preparations, releases;
   mlir::Operation *streamLeft = nullptr, *streamRight = nullptr;
   explicit MatrixBuffers(mlir::func::FuncOp);
+  MatrixWorkspace bindWorkspace(mlir::OpBuilder &) const;
+  void releaseWorkspace(mlir::OpBuilder &, MatrixWorkspace &) const;
   void addHostRequirements(mlir::OperationState &, mlir::Operation &dot,
                            llvm::StringRef packing) const;
   mlir::LogicalResult

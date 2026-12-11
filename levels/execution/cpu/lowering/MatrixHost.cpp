@@ -4,6 +4,7 @@
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
+#include "llvm/ADT/StringSwitch.h"
 
 namespace intentdsl::cpu {
 using namespace mlir;
@@ -274,14 +275,13 @@ std::pair<Value, Value> routedPanel(HostBuilder &host, Value lo, Value hi,
 
 MatrixBuffers::MatrixBuffers(func::FuncOp fn) {
   for (auto &op : fn.front()) {
-    auto name = op.getName().getStringRef();
-    if (name == "cpu.alloc_buffer")
+    if (isa<AllocBuffer>(op))
       allocations.push_back(&op);
-    else if (name == "cpu.release_buffer")
+    else if (isa<ReleaseBuffer>(op))
       releases.push_back(&op);
-    else if (name == "cpu.prepare_panels") {
+    else if (auto prep = dyn_cast<PreparePanels>(op)) {
       preparations.push_back(&op);
-      auto kind = op.getAttrOfType<StringAttr>("kind");
+      auto kind = prep.getKind();
       if (kind == "widen-lhs-f32")
         streamLeft = &op;
       if (kind == "widen-pack-rhs-f32")
@@ -289,6 +289,68 @@ MatrixBuffers::MatrixBuffers(func::FuncOp fn) {
     }
   }
 }
+
+void bindWorkspaceLifetime(func::FuncOp fn, bool stream) {
+  Builder b(fn.getContext());
+  SmallVector<Value> cleanup;
+  SmallVector<int64_t> cleanupSlots;
+  for (auto &op : fn.front()) {
+    if (auto alloc = dyn_cast<AllocBuffer>(op)) {
+      int64_t slot = llvm::StringSwitch<int64_t>(alloc.getRole())
+                         .Case("lhs-panels", 0)
+                         .Case("rhs-panels", 1)
+                         .Case("routed-lhs", 2)
+                         .Default(3);
+      alloc.setWorkspaceSlotAttr(b.getI64IntegerAttr(slot));
+      Type storage = b.getIntegerType(alloc.getElementBytes() == 2 ? 16 : 8,
+                                      /*isSigned=*/false);
+      if (alloc.getElementBytes() == 4)
+        storage = b.getF32Type();
+      alloc.setStorageTypeAttr(TypeAttr::get(storage));
+      if (stream && slot < 2) {
+        alloc.setStreamLocalAttr(b.getUnitAttr());
+        continue;
+      }
+      alloc.getCleanupMutable().assign(cleanup);
+      if (!cleanupSlots.empty())
+        alloc.setCleanupSlotsAttr(b.getDenseI64ArrayAttr(cleanupSlots));
+      if (alloc.getPlacement() == "heap") {
+        cleanup.push_back(alloc.getBuffer());
+        cleanupSlots.push_back(slot);
+      }
+    } else if (auto release = dyn_cast<ReleaseBuffer>(op)) {
+      auto alloc = release.getBuffer().getDefiningOp<AllocBuffer>();
+      release.setWorkspaceSlotAttr(alloc.getWorkspaceSlotAttr());
+    }
+  }
+}
+
+MatrixWorkspace MatrixBuffers::bindWorkspace(OpBuilder &b) const {
+  MatrixWorkspace workspace;
+  for (auto *op : allocations) {
+    auto alloc = cast<AllocBuffer>(op);
+    if (alloc.getStreamLocal())
+      continue;
+    auto bound = cast<AllocBuffer>(b.clone(*op, workspace.binding));
+    Value ptr = bound.getBuffer();
+    ptr.setType(b.getIndexType());
+    int64_t slot = *alloc.getWorkspaceSlot();
+    workspace.slots[slot] = ptr;
+    if (alloc.getPlacement() == "heap") {
+      workspace.heapBuffers.push_back(ptr);
+      workspace.heapSlots.push_back(slot);
+    }
+  }
+  return workspace;
+}
+
+void MatrixBuffers::releaseWorkspace(OpBuilder &b,
+                                     MatrixWorkspace &workspace) const {
+  for (auto *op : releases)
+    if (workspace.binding.contains(cast<ReleaseBuffer>(op).getBuffer()))
+      b.clone(*op, workspace.binding);
+}
+
 void MatrixBuffers::addHostRequirements(OperationState &hfnState,
                                         Operation &dot,
                                         StringRef packing) const {

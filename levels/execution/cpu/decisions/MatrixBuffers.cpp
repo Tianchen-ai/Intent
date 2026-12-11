@@ -377,6 +377,7 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
     rel.addAttribute("placement", rw.getStringAttr(place));
     rw.create(rel);
   }
+  bindWorkspaceLifetime(fn, domain.hasAttr("cpu.stream_panel_group"));
   return llvm::Error::success();
 }
 

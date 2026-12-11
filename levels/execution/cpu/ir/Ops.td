@@ -71,8 +71,14 @@ def MatrixTasks : Inst<"matrix_task",[SingleBlock]> {
   let arguments=(ins Variadic<AnyMemRef>:$captures);let results=(outs Index:$completion);let regions=(region AnyRegion:$body);
 }
 def Cpu_AllocBuffer : Inst<"alloc_buffer"> {
-  let arguments=(ins StrAttr:$placement, I64Attr:$elements, I64Attr:$element_bytes, I64Attr:$alignment, StrAttr:$role);
-  let results=(outs AnyMemRef:$buffer);
+  let arguments = (ins Variadic<AnyTypeOf<[AnyMemRef, Index]>>:$cleanup,
+                       StrAttr:$placement, I64Attr:$elements,
+                       I64Attr:$element_bytes, I64Attr:$alignment, StrAttr:$role,
+                       OptionalAttr<I64Attr>:$workspace_slot,
+                       OptionalAttr<TypeAttr>:$storage_type,
+                       OptionalAttr<DenseI64ArrayAttr>:$cleanup_slots,
+                       OptionalAttr<UnitAttr>:$stream_local);
+  let results = (outs AnyTypeOf<[AnyMemRef, Index]>:$buffer);
 }
 def Cpu_PreparePanels : Inst<"prepare_panels"> {
   let arguments=(ins Variadic<AnyMemRef>:$operands, StrAttr:$kind);
@@ -131,7 +137,8 @@ def Cpu_PanelScale : Inst<"panel_scale", [Pure, AllTypesMatch<["panel", "result"
   let results = (outs AnyType:$result);
 }
 def Cpu_ReleaseBuffer : Inst<"release_buffer"> {
-  let arguments=(ins AnyMemRef:$buffer, StrAttr:$placement);
+  let arguments = (ins AnyTypeOf<[AnyMemRef, Index]>:$buffer, StrAttr:$placement,
+                       OptionalAttr<I64Attr>:$workspace_slot);
 }
 def Cpu_LocalBuffer : Inst<"local_buffer"> {
   let arguments=(ins I64Attr:$elements, TypeAttr:$element_type, StrAttr:$role);
