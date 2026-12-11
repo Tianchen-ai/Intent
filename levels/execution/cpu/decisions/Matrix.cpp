@@ -588,6 +588,7 @@ void matrixTasks(Unit &u) {
     }
     op->setAttr("cpu.extents",
                 b.getDenseI64ArrayAttr({g->m, g->n, g->k, g->batches}));
+    cpu::bindPackedPanelGeometry(*op, dot, b);
     bool grouped = bool(kir::contractOffsets(dot));
     bool rectangular = !grouped && !g->routed;
     auto fixedTile = [](int64_t extent, int64_t tile) {

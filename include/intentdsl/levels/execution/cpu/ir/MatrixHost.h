@@ -35,6 +35,16 @@ mlir::FailureOr<PanelLayout> readContractLayout(mlir::Operation &domain,
                                                 unsigned operand);
 void bindContractLayouts(mlir::Operation &domain, mlir::Operation &dot,
                          mlir::Builder &);
+
+struct PackedPanelGeometry {
+  int64_t lhsRowStride;
+  int64_t rhsStorageDepth;
+  int64_t rhsReductionGroup;
+};
+void bindPackedPanelGeometry(mlir::Operation &domain, mlir::Operation &dot,
+                             mlir::Builder &);
+PackedPanelGeometry readPackedPanelGeometry(mlir::Operation &domain);
+
 struct MatrixRouting {
   int64_t offsetsSlot = -1, offsetsStride = 0, routesSlot = -1,
           routesStride = 0, multiplicity = 1;

@@ -210,6 +210,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
 
   int64_t M = extents[0], N = extents[1], K = extents[2], G = extents[3];
   int64_t mr = tile[0], nr = tile[1], depth = tile[2], lanes = tile[3];
+  auto geometry = intentdsl::cpu::readPackedPanelGeometry(domain);
 
   auto abiJson =
       llvm::cantFail(llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi")));
@@ -255,9 +256,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
     }
     if (packing == "f32-panels-per-call") {
       views[0].dtype = views[1].dtype = "f32";
-      int64_t lhsPanelStride =
-          routed ? K : intentdsl::cpu::paddedLhsPanelStride(K);
-      views[0].panelStrides = {lhsPanelStride, 1};
+      views[0].panelStrides = {geometry.lhsRowStride, 1};
       views[1].panelStrides = {nr, 1};
     } else if (!packing.empty()) {
       views[1].panelStrides = {nr, 1};
@@ -568,7 +567,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   } else if (usesVnni || usesBf16Dot) {
     // Packed dot products share a register block and a row-tail loop.
     int64_t vectors = nr / 16;
-    int64_t kStep = usesBf16Dot ? 2 : 4;
+    int64_t kStep = geometry.rhsReductionGroup;
     auto accumulator = mlirVecType(b, 16, usesBf16Dot ? "float32" : "int32");
     auto u8Vec64Ty = mlirVecType(b, 64, "uint8");
     auto rhsVector = mlirVecType(b, 16 * kStep, usesBf16Dot ? "bf16" : "int8");
@@ -1237,7 +1236,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
               Value gV = ncStatic ? host.div(pIv, nc_v) : z0;
               Value cV = ncStatic ? host.mul(host.rem(pIv, nc_v), nr_v) : z0;
               Value outPtr = host.address(
-                  u8Ty, false, dstBuf, host.mul(pIv, host.index(nr * (K + 4))));
+                  u8Ty, false, dstBuf,
+                  host.mul(pIv, host.index(nr * geometry.rhsStorageDepth)));
               Value corrPtr = host.address(
                   u32Ty, false,
                   host.address(u8Ty, false, outPtr, host.index(K * nr)), z0);
@@ -1391,7 +1391,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
       basePtr = host.address(
           f32Ty, false, leftBuf,
           host.mul(rowIdx,
-                   host.index(intentdsl::cpu::paddedLhsPanelStride(K))));
+                   host.index(geometry.lhsRowStride)));
     } else if (i == 1 &&
                (packing == "mapped-right-per-call" ||
                 packing == "mapped-f32-panels" ||
@@ -1404,7 +1404,8 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
                        ? host.div(env.c, nr_v)
                        : host.add(host.mul(env.g, nc_v), host.div(env.c, nr_v));
       basePtr = host.address(u8Ty, false, rhsBuf,
-                             host.mul(pIdx, host.index(nr * (K + 4))));
+                             host.mul(pIdx, host.index(
+                                 nr * geometry.rhsStorageDepth)));
     } else if (i == 1 && (packing == "rhs-panels-per-call" ||
                           packing == "f32-panels-per-call" ||
                           packing == "decoded-f32-panels" ||
@@ -1416,15 +1417,12 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
           (packing == "f32-panels-per-call" || packing == "decoded-f32-panels")
               ? 4
               : argElemBytes;
-      int64_t kAlignBlk = argElemBytes == 1 ? 4 : 2;
-      int64_t kSpan = packing == "vnni-pack32-panels"
-                          ? (((K + kAlignBlk - 1) / kAlignBlk) * kAlignBlk)
-                          : K;
       Value pIdx = bb < 0
                        ? host.div(env.c, nr_v)
                        : host.add(host.mul(env.g, nc_v), host.div(env.c, nr_v));
       basePtr = host.address(u8Ty, false, rhsBuf,
-                             host.mul(pIdx, host.index(kSpan * nr * pBytes)));
+                             host.mul(pIdx, host.index(
+                                 geometry.rhsStorageDepth * nr * pBytes)));
     } else {
       basePtr =
           host.address(u8Ty, false, hostArgs[v.slot],
@@ -1467,7 +1465,7 @@ LogicalResult lowerMojoMatrix(func::FuncOp fn) {
   HostCoordEnv routedEnv{};
 
   if (useTlsPanelStream) {
-    int64_t ldaPad = intentdsl::cpu::paddedLhsPanelStride(K);
+    int64_t ldaPad = geometry.lhsRowStride;
     int64_t ldb = views[1].panelStrides[0];
     int64_t kLastStatic = ((K - 1) / kBrgemmKc) * kBrgemmKc;
     Operation *tinfo = makeOp(b, loc, "host_omp_thread_info", {},

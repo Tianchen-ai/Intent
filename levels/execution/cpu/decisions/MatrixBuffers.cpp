@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
@@ -106,6 +107,7 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
   int64_t M = extents[0], N = extents[1], K = extents[2], G = extents[3];
   int64_t nr = tile[1];
   int64_t tiles = nr > 0 ? (N + nr - 1) / nr : 0;
+  auto geometry = readPackedPanelGeometry(domain);
 
   Location loc = task->getLoc();
   OpBuilder::InsertionGuard guard(rw);
@@ -217,8 +219,9 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
     auto b = dot.getOperand(1);
     int64_t batch = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
     int64_t banks = batch < 0 ? 1 : G;
-    Value rhs = allocBuf("heap", clampCount(banks, tiles, nr, K + 4), 1,
-                         "rhs-panels", i8Ty);
+    Value rhs = allocBuf("heap",
+                         clampCount(banks, tiles, nr, geometry.rhsStorageDepth),
+                         1, "rhs-panels", i8Ty);
     emitPrep({b, rhs}, "pack-signed-dot4",
              {rw.getNamedAttr("rhs_k", dot.getAttr("rhs_k")),
               rw.getNamedAttr("rhs_batch", dot.getAttr("rhs_batch")),
@@ -227,8 +230,8 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
     auto b = dot.getOperand(1);
     auto bTy = cast<MemRefType>(b.getType()).getElementType();
     int64_t bytes = bTy.getIntOrFloatBitWidth() / 8;
-    int64_t kBlk = bTy.isInteger(8) ? 4 : 2;
-    int64_t kPad = ((K + kBlk - 1) / kBlk) * kBlk;
+    int64_t kBlk = geometry.rhsReductionGroup;
+    int64_t kPad = geometry.rhsStorageDepth;
     int64_t batch = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
     int64_t banks = batch < 0 ? 1 : G;
     Value rhs = allocBuf("heap", clampCount(banks, tiles, kPad, nr), bytes,
@@ -264,7 +267,7 @@ llvm::Error materializeMatrixBuffers(func::FuncOp fn, RewriterBase &rw,
       auto a = dot.getOperand(0);
       int64_t ab = dot.getAttrOfType<IntegerAttr>("lhs_batch").getInt();
       int64_t lhsBanks = ab < 0 ? 1 : G;
-      int64_t lhsStride = paddedLhsPanelStride(K);
+      int64_t lhsStride = geometry.lhsRowStride;
       Value left = allocBuf("heap", clampCount(lhsBanks, M, lhsStride), 4,
                             "lhs-panels", f32Ty);
       emitPrep({a, left}, "widen-lhs-f32",

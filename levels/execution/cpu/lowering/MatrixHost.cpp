@@ -92,6 +92,50 @@ FailureOr<PanelLayout> readContractLayout(Operation &domain, unsigned operand) {
     return domain.emitError("missing matrix panel axis");
   return layout;
 }
+
+namespace {
+PackedPanelGeometry planPackedPanelGeometry(Operation &domain, Operation &dot) {
+  int64_t depth = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents")[2];
+  auto attr = domain.getAttrOfType<StringAttr>("cpu.packing");
+  StringRef packing = attr ? attr.getValue() : StringRef{};
+  PackedPanelGeometry geometry{depth, depth, 1};
+  if (packing == "f32-panels-per-call" && !domain.hasAttr("cpu.route_storage"))
+    geometry.lhsRowStride = paddedLhsPanelStride(depth);
+  if (packing == "signed-dot4-panels") {
+    // A packed RHS tile ends with one 32-bit correction per output column.
+    geometry.rhsStorageDepth += 4;
+    geometry.rhsReductionGroup = 4;
+  } else if (packing == "vnni-pack32-panels") {
+    auto elem = cast<MemRefType>(dot.getOperand(1).getType()).getElementType();
+    geometry.rhsReductionGroup = elem.isInteger(8) ? 4 : 2;
+    geometry.rhsStorageDepth =
+        llvm::alignTo(depth, geometry.rhsReductionGroup);
+  }
+  return geometry;
+}
+} // namespace
+
+void bindPackedPanelGeometry(Operation &domain, Operation &dot, Builder &b) {
+  auto geometry = planPackedPanelGeometry(domain, dot);
+  domain.setAttr("cpu.lhs_panel_row_stride",
+                 b.getI64IntegerAttr(geometry.lhsRowStride));
+  domain.setAttr("cpu.rhs_panel_storage_depth",
+                 b.getI64IntegerAttr(geometry.rhsStorageDepth));
+  domain.setAttr("cpu.rhs_panel_reduction_group",
+                 b.getI64IntegerAttr(geometry.rhsReductionGroup));
+}
+
+PackedPanelGeometry readPackedPanelGeometry(Operation &domain) {
+  auto row = domain.getAttrOfType<IntegerAttr>("cpu.lhs_panel_row_stride");
+  auto depth = domain.getAttrOfType<IntegerAttr>("cpu.rhs_panel_storage_depth");
+  auto group = domain.getAttrOfType<IntegerAttr>("cpu.rhs_panel_reduction_group");
+  if (row && depth && group)
+    return {row.getInt(), depth.getInt(), group.getInt()};
+  // CPU checkpoints produced before these attributes used the same packing
+  // contract with implicit geometry.
+  return planPackedPanelGeometry(domain, calculation(domain));
+}
+
 MatrixRouting matrixRouting(Operation &domain) {
   MatrixRouting result;
   auto fn = domain.getParentOfType<func::FuncOp>();
