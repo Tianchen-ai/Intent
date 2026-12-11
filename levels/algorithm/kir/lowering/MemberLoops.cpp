@@ -157,20 +157,23 @@ void fuseReadFolds(Block &body, bool disjointOutputs) {
                                      first.getResults().end());
     SmallVector<Operation *> after;
     bool barrier = false;
+    auto depends = [&](Value v) { return later.contains(v); };
     for (auto *p = first->getNextNode(); p != next; p = p->getNextNode()) {
-      if (p->getNumRegions() || (!isPure(p) && !publication(p))) {
+      bool branch = isa<scf::IfOp>(p) && isMemoryEffectFree(p);
+      if (!branch && (p->getNumRegions() || (!isPure(p) && !publication(p)))) {
         barrier = true;
         break;
       }
-      if (publication(p) || llvm::any_of(p->getOperands(),
-                       [&](Value v) { return later.contains(v); })) {
+      // Even if its condition is independent, a guarded epilogue can
+      // consume the result of the first fold in its body. Keep it after
+      // the fused loop so it still sees the completed reduction.
+      if (branch || publication(p) || llvm::any_of(p->getOperands(), depends)) {
         after.push_back(p);
         later.insert(p->getResults().begin(), p->getResults().end());
       }
     }
     llvm::SetVector<Value> used;
     getUsedValuesDefinedAbove(next->getRegions(), used);
-    auto depends = [&](Value v) { return later.contains(v); };
     if (barrier || llvm::any_of(used, depends) ||
         llvm::any_of(next->getOperands(), depends)) {
       first = next;
