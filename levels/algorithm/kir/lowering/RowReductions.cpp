@@ -840,12 +840,16 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect,
   OwningOpRef<func::FuncOp> trial(fn.clone());
   if (!lowerRows(*trial, dialect, binary64Rows))
     return false;
-  // A block scan cannot be spread over independent tiles. Leave a source
-  // program for the generic panel lowerer if whole-row residency is unproven.
+  // A scan published directly as a row has an ordered carry in the
+  // member projection. It can stream through a single owner even when
+  // the exit has no resident row wide enough for all members.
   if (dialect == "block") {
     auto &loop = trial->front().front();
     bool resident = llvm::any_of(loop.getRegion(0).front(), [](Operation &op) {
-      return isa<MemberScan, MemberColumnSum>(&op);
+      if (auto scan = dyn_cast<MemberScan>(op))
+        return !scan.getPrefix().hasOneUse() ||
+               !isa<MemberWrite>(*scan.getPrefix().getUsers().begin());
+      return isa<MemberColumnSum>(op);
     });
     if (resident) {
       auto slot = (*trial)->getAttrOfType<IntegerAttr>("kir.domain_arg").getInt();
