@@ -6,6 +6,7 @@
 #include "intentdsl/levels/execution/block/ir/OwnerChoice.h"
 
 namespace compilerinfra { struct TargetProfile; }
+namespace intentdsl { struct CallFacts; }
 namespace intentdsl::block {
 inline iblock::MemberStripAttr memberStrip(mlir::scf::ForOp loop) {
   return loop->getAttrOfType<iblock::MemberStripAttr>("block.member_strip");
@@ -31,6 +32,10 @@ struct MemberStrip {
   std::optional<ExtremeCarry> extreme = std::nullopt;
   IndexedPrefix indexedPrefix = IndexedPrefix::OneHot;
 };
+std::optional<MemberStrip>
+classifyMemberStrip(mlir::func::FuncOp, mlir::Operation &space, int64_t rows,
+                    mlir::scf::ForOp, const compilerinfra::TargetProfile &,
+                    const CallFacts *facts = nullptr);
 int64_t memberStripWidth(mlir::scf::ForOp, mlir::Operation &space,
                          int64_t extent, int64_t ownerTile,
                          const compilerinfra::TargetProfile &);

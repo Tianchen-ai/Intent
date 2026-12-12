@@ -45,7 +45,7 @@ static bool hasUniformPhiloxKey(iblock::PhiloxUniform op, func::FuncOp fn) {
 }
 
 static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
-                           scf::ForOp loop) {
+                           scf::ForOp loop, const CallFacts *facts) {
   if (loop.getNumResults() != 0 ||
       !matchPattern(loop.getLowerBound(), m_Zero()) ||
       !matchPattern(loop.getStep(), m_One()))
@@ -158,7 +158,14 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
       return std::nullopt;
     auto attr = fn.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(),
                                                  "block.alias_group");
-    return attr ? std::optional<int64_t>(attr.getInt()) : std::nullopt;
+    if (attr)
+      return attr.getInt();
+    // During cost estimation the selected layout has not been attached yet.
+    if (facts && !fn->hasAttr("kir.iteration") &&
+        arg.getArgNumber() < facts->arguments.size())
+      if (auto *desc = facts->arguments[arg.getArgNumber()].getAsObject())
+        return desc->getInteger("alias_group");
+    return std::nullopt;
   };
   for (size_t i = 0; i < stores.size(); ++i) {
     auto sg = aliasGroup(stores[i].getMemRef());
@@ -202,7 +209,7 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
             auto x = getConstantIntValue(a), y = getConstantIntValue(b);
             return x && y && *x != *y;
           });
-          if (!distinct || !injectiveSliceLayout(fn, view, nullptr))
+          if (!distinct || !injectiveSliceLayout(fn, view, facts))
             return false;
           continue;
         }
@@ -232,7 +239,7 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
           auto output = memberOffset(write.back(), loop);
           auto size = getConstantIntValue(loop.getUpperBound());
           if (!input || !output || !size ||
-              !injectiveSliceLayout(fn, cast<BlockArgument>(ld.getMemRef()), nullptr))
+              !injectiveSliceLayout(fn, cast<BlockArgument>(ld.getMemRef()), facts))
             return false;
           if (std::abs(*input - *output) >= *size)
             continue;
@@ -526,12 +533,10 @@ static StringRef prefixStrategy(IndexedPrefix strategy) {
   llvm_unreachable("unknown indexed prefix strategy");
 }
 
-static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
-                                                      Operation &space,
-                                                      int64_t rows,
-                                                      scf::ForOp loop,
-                                                      const compilerinfra::TargetProfile &p,
-                                                      const CallFacts *facts = nullptr) {
+std::optional<MemberStrip>
+classifyMemberStrip(func::FuncOp fn, Operation &space, int64_t rows,
+                    scf::ForOp loop, const compilerinfra::TargetProfile &p,
+                    const CallFacts *facts) {
   if (loop->hasAttr("block.contribution_width"))
     return std::nullopt;
   if (auto write = indexedMemberUpdate(loop)) {
@@ -546,7 +551,7 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
                        false};
   }
   if (!loop.getNumResults()) {
-    if (!independentMap(fn, space, rows, loop))
+    if (!independentMap(fn, space, rows, loop, facts))
       return std::nullopt;
     auto budget = space.getAttrOfType<IntegerAttr>("block.token_span");
     auto extent = space.getAttrOfType<IntegerAttr>("block.row_projection");
@@ -565,10 +570,12 @@ static std::optional<MemberStrip> classifyMemberStrip(func::FuncOp fn,
       return MemberStrip{std::min<int64_t>(width, llvm::PowerOf2Ceil(perBlock)),
                          false};
     }
-    return MemberStrip{
-        std::max<int64_t>(
-            16, std::min<int64_t>(4096, budget ? budget.getInt() : 512) / rows),
-        false};
+    int64_t width = std::max<int64_t>(
+        16, std::min<int64_t>(4096, budget ? budget.getInt() : 512) / rows);
+    if (auto n = getConstantIntValue(loop.getUpperBound());
+        n && *n > 0 && *n < width && loop->getParentOfType<scf::ForOp>())
+      width = std::max<int64_t>(16, llvm::PowerOf2Ceil(*n));
+    return MemberStrip{width, false};
   }
   auto extreme = stableExtreme(loop);
   int64_t payload = indexedCarryExtent(loop);

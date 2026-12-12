@@ -19,7 +19,7 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 void orderedCost(Unit &u) {
   u.costModels.push_back(
-      {{"owner-issue", u.qualify("ordered-owners"), "2",
+      {{"owner-issue", u.qualify("ordered-owners"), "3",
         [](mlir::Operation *op, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -514,6 +514,20 @@ void orderedCost(Unit &u) {
             // tiles can cover the entire reduction and occupy more SMs.
             double memberSteps = 1.;
             op->walk([&](mlir::scf::ForOp loop) {
+              // A nested publication exposes its serial panels when there
+              // aren't enough independent blocks to occupy the device.
+              auto outer = loop->getParentOfType<mlir::scf::ForOp>();
+              if (!loop.getNumResults() && outer && blocks < f->participants) {
+                auto extent = intentdsl::block::orderedStaticLoopExtent(loop, fnOp, f);
+                auto visits = intentdsl::block::orderedStaticLoopExtent(outer, fnOp, f);
+                if (!extent || *extent <= 0 || !visits || *visits <= 0)
+                  return;
+                if (auto strip = intentdsl::block::classifyMemberStrip(
+                        fnOp, *op, w, loop, ctx.target, f))
+                  memberSteps += double(*visits) *
+                                 llvm::divideCeil(*extent, strip->width);
+                return;
+              }
               if (loop.getNumResults() != 1 ||
                   !loop.getRegionIterArgs()[0].hasOneUse() ||
                   !mlir::matchPattern(loop.getLowerBound(), mlir::m_Zero()) ||
