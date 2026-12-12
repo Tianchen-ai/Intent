@@ -124,7 +124,8 @@ void bind(Unit &u) {
         "CNNL_COMPUTATION_HIGH_PRECISION; MLU370 [256, 4096] FP32 vs FP64 "
         "max_abs 1.62e-9). Ordinary vector exp/exp2 uses SLEEF xexpf "
         "Cody-Waite polynomial (<=1 ULP including subnormal outputs). With "
-        "fastmath<afn> (LLVM LangRef: Fast-Math Flags, afn), BANG C selects "
+        "fastmath<afn> (LLVM LangRef: Fast-Math Flags, afn), BANG C keeps "
+        "u10 for FP32 row domains. Other domains may select "
         "__bang_active_exphp (cncc bang_device_functions_math.h; MLU370 "
         "[-15, 15] max relative error 8.88e-4).",
         [](const compilerinfra::TargetProfile &p, const llvm::json::Object &)

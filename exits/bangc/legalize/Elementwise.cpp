@@ -1,6 +1,7 @@
 #include "Rows.h"
 #include "LocalMap.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
+#include "intentdsl/levels/algorithm/kir/ir/Domain.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -189,8 +190,13 @@ struct LocalExp : LocalMapConversion<ExpOp> {
     if (!args.getScratch() || !isa<MemRefType>(source.getType()) ||
         !elementType(source).isF32() || !elementType(args.getOutput()).isF32())
       return b.notifyMatchFailure(op, "requires f32 input and scratch in NRAM");
-    bool approximate = hasFastMath(scalar, arith::FastMathFlags::afn,
-                                   profile.numerical);
+    // The MLU370 SFU has up to 8.88e-4 relative error on [-15, 15].
+    // FP32 rows need u10 even when afn permits an approximation.
+    auto fn = op->getParentOfType<func::FuncOp>();
+    auto slot = intentdsl::domainSlot(fn);
+    bool fp32Row = slot >= 0 && elementType(fn.getArgument(slot)).isF32();
+    bool approximate = !fp32Row &&
+                       hasFastMath(scalar, arith::FastMathFlags::afn, profile.numerical);
     constexpr bool baseTwo = std::is_same_v<ExpOp, math::Exp2Op>;
     StringRef key = approximate ? (baseTwo ? "approximate-exp2" : "approximate-exp")
                                 : (baseTwo ? "exp2-u10" : "exp-u10");
