@@ -1,9 +1,11 @@
+#include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "Printer.h"
 #include "llvm/Support/JSON.h"
 
 namespace CI_UNIT_NAMESPACE {
 TerminalPrinter weftTerminalPrinter() {
   TerminalPrinter p;
+  intentdsl::cpu::registerHostCalls(p);
   p.forbidCodeStringAttrs = true;
 
   const std::initializer_list<llvm::StringRef> denormModes = {
@@ -81,10 +83,6 @@ TerminalPrinter weftTerminalPrinter() {
                         {"tls"});
   p.allowEnumStringAttr(HostOmpForOp::getOperationName(), "schedule",
                         {"static", "dynamic"});
-  p.allowEnumStringAttr(HostDecodeLhsSpanOp::getOperationName(),
-                        "format", {"mxfp4"});
-  p.allowEnumStringAttr(HostDecodeRhsSpanOp::getOperationName(),
-                        "format", {"mxfp4"});
 
   auto &rules = p.operations;
   // Declarative container & structural rules.

@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/cpu/ir/HostBuilder.h"
 #include "Printer.h"
 #include "intentdsl/levels/algorithm/kir/ir/Elementwise.h"
 #include "llvm/Support/JSON.h"
@@ -5,6 +6,7 @@
 namespace CI_UNIT_NAMESPACE {
 TerminalPrinter mojoTerminalPrinter() {
   TerminalPrinter p;
+  intentdsl::cpu::registerHostCalls(p);
   p.forbidCodeStringAttrs = true;
   auto &rules = p.operations;
 
@@ -48,10 +50,6 @@ TerminalPrinter mojoTerminalPrinter() {
   p.allowEnumStringAttr(MojoHostFn::getOperationName(), "quant_formats", {"mxfp4"});
   p.allowEnumStringAttr(MojoHostAlloc::getOperationName(), "placement",
                         {"tls"});
-  p.allowEnumStringAttr(MojoHostDecodeLhsSpanOp::getOperationName(),
-                        "format", {"mxfp4"});
-  p.allowEnumStringAttr(MojoHostDecodeRhsSpanOp::getOperationName(),
-                        "format", {"mxfp4"});
 
   rules[ModuleOp::getOperationName().str()] = PrintRule::format("");
   rules[func::FuncOp::getOperationName().str()] = PrintRule::format("");

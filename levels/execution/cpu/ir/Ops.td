@@ -5,7 +5,7 @@ include "mlir/Interfaces/SideEffectInterfaces.td"
 def Cpu_Dialect : Dialect {
   let name = "cpu";
   let dependentDialects = ["::mlir::linalg::LinalgDialect", "::mlir::affine::AffineDialect",
-                           "::mlir::LLVM::LLVMDialect"];
+                           "::mlir::LLVM::LLVMDialect", "::mlir::emitc::EmitCDialect"];
   let cppNamespace = "::intentdsl::cpu";
   let useDefaultAttributePrinterParser = 1;
 }
@@ -84,6 +84,7 @@ def Cpu_AllocBuffer : Inst<"alloc_buffer"> {
   let results = (outs AnyTypeOf<[AnyMemRef, Index]>:$buffer);
 }
 def Cpu_PreparePanels : Inst<"prepare_panels"> {
+  let description = [{Selects and binds the storage and preparation regions required by the chosen matrix engine.}];
   let arguments=(ins Variadic<AnyMemRef>:$operands, StrAttr:$kind,
                      OptionalAttr<I64Attr>:$host_region);
   let results=(outs Index:$completion);
@@ -105,36 +106,11 @@ def Cpu_HostPointerValid : Inst<"host_pointer_valid"> {
   let arguments = (ins AnyType:$pointer);
   let results = (outs I1:$valid);
 }
-def Cpu_HostTileCoordinates : Inst<"host_tile_coordinates"> {
-  let arguments = (ins Index:$job, BoolAttr:$windowed, BoolAttr:$grouped,
-                       I64Attr:$head_extent, I64Attr:$chunk_extent,
-                       I64Attr:$col_group);
-  let results = (outs Index:$group, Index:$column, Index:$initial_row,
-                       Index:$initial_end, Index:$batch, Index:$chunk, Index:$head);
-}
-def Cpu_HostGroupedBounds : Inst<"host_grouped_bounds"> {
-  let arguments = (ins Index:$row, Index:$group, AnyType:$offsets,
-                       I64Attr:$offsets_stride);
-  let results = (outs Index:$start, Index:$end);
-}
-def Cpu_HostRouteCoordinates : Inst<"host_route_coordinates"> {
-  let arguments = (ins Index:$row, Index:$end, Index:$column,
-                       Variadic<AnyType>:$routes, BoolAttr:$routed,
-                       I64Attr:$routes_stride, I64Attr:$multiplicity);
-  let results = (outs Index:$destination, Index:$source, Index:$rows, Index:$columns);
-}
 def Cpu_HostContinueIf : Inst<"host_continue_if"> {
   let arguments = (ins I1:$condition);
 }
-def Cpu_HostIndexVar : Inst<"host_index_var"> {
-  let arguments = (ins Index:$input, BoolAttr:$is_mutable,
-                       OptionalAttr<I64Attr>:$max_bound);
-  let results = (outs Index:$value);
-}
-def Cpu_HostIndexAssign : Inst<"host_index_assign"> {
-  let arguments = (ins Index:$target, Index:$value);
-}
 def Cpu_PanelWorkspaceAcquire : Inst<"panel_workspace_acquire"> {
+  let description = [{Acquires a reusable host workspace slot and carries the cleanup contract for failed allocations.}];
   let description = [{The host runtime leases a numbered workspace per call or
     per worker. If allocation fails it releases the earlier leases in cleanup order.}];
   let arguments = (ins Index:$count, Variadic<AnyTypeOf<[AnyMemRef, Index]>>:$cleanup, TypeAttr:$element,
@@ -144,17 +120,6 @@ def Cpu_PanelWorkspaceAcquire : Inst<"panel_workspace_acquire"> {
   let results = (outs AnyMemRef:$pointer);
 }
 def Cpu_HostSchedule : Inst<"host_schedule", [SingleBlock, IsolatedFromAbove]> {
-  let regions = (region SizedRegion<1>:$body);
-}
-def Cpu_HostThreadPartition : Inst<"host_thread_partition",
-                                     [SingleBlock, IsolatedFromAbove]> {
-  let regions = (region SizedRegion<1>:$body);
-}
-def Cpu_ThreadPartitionYield : Inst<"thread_partition_yield", [Terminator]> {
-  let arguments = (ins Variadic<Index>:$bounds);
-}
-def Cpu_RoutedScatter : Inst<"routed_scatter", [SingleBlock, IsolatedFromAbove]> {
-  let summary = "Publish a private output panel in route-table order";
   let regions = (region SizedRegion<1>:$body);
 }
 def Cpu_HostWorksharing : AttrDef<Cpu_Dialect, "HostWorksharing"> {
@@ -169,11 +134,6 @@ def Cpu_HostTeam : Inst<"host_team", [SingleBlock]> {
                        BoolAttr:$release_hardware, BoolAttr:$check_worker,
                        BoolAttr:$reduce_status);
   let regions = (region SizedRegion<1>:$body);
-}
-def Cpu_PanelSpan : Inst<"panel_span"> {
-  let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op,
-                       I64Attr:$elem_bytes, OptionalAttr<DenseI64ArrayAttr>:$params,
-                       OptionalAttr<StrAttr>:$format);
 }
 def Cpu_Mx8Scale : Inst<"mx8_scale"> {
   let arguments = (ins AnyType:$source, Index:$offset);
@@ -192,13 +152,10 @@ def Cpu_Mx8DecodeElement : Inst<"mx8_decode_element"> {
                        Index:$scale);
 }
 def Cpu_PackDot4Quad : Inst<"pack_dot4_quad"> {
+  let description = [{Packs the native VNNI group and accumulates the corresponding column correction.}];
   let arguments = (ins AnyType:$destination, AnyType:$source,
                        AnyType:$correction, Index:$column,
                        DenseI64ArrayAttr:$strides);
-}
-def Cpu_PanelElement : Inst<"panel_element"> {
-  let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op, I64Attr:$elem_bytes,
-                        OptionalAttr<TypeAttr>:$dst_type, OptionalAttr<TypeAttr>:$src_type);
 }
 def Cpu_PanelEncoding : AttrDef<Cpu_Dialect, "PanelEncoding"> {
   let mnemonic = "panel_encoding";
@@ -233,9 +190,11 @@ def Cpu_PanelBrgemm : Inst<"panel_brgemm"> {
   let results = (outs I32:$status);
 }
 def Cpu_CheckPanelStatus : Inst<"check_panel_status"> {
+  let description = [{Propagates a failed runtime engine status through the synchronous panel ABI.}];
   let arguments = (ins I32:$status);
 }
 def Cpu_BoundPanel : Inst<"bound_panel", [SingleBlock, IsolatedFromAbove]> {
+  let description = [{Binds engine parameters and logical axes for the separately compiled panel entry point.}];
   let arguments = (ins ArrayAttr:$axes);
   let regions = (region SizedRegion<1>:$body);
 }
@@ -256,11 +215,9 @@ def Cpu_MatrixExecutable : Inst<"matrix_executable", [SingleBlock]> {
   let hasVerifier = 1;
 }
 def Cpu_PanelInvoke : Inst<"panel_invoke"> {
+  let description = [{Invokes the selected compiled panel entry with its parameter layout and optional engine context.}];
   let arguments = (ins Variadic<AnyType>:$arguments, I64Attr:$arity,
                        DenseI64ArrayAttr:$strides, BoolAttr:$uses_brgemm);
-}
-def Cpu_BrgemmPlan : Inst<"brgemm_plan", [SingleBlock, IsolatedFromAbove]> {
-  let regions = (region SizedRegion<1>:$body);
 }
 def Cpu_BrgemmPlanDecl : Inst<"brgemm_plan_decl">;
 def Cpu_BrgemmMarkRows : Inst<"brgemm_mark_rows"> {

@@ -76,71 +76,13 @@ void addHostMemoryRules(TerminalPrinter &p) {
                return llvm::Error::success();
              });
 
-  rules[HostCopySpanOp::getOperationName().str()] = PrintRule::format(
-      "memcpy($0, $1, (size_t)($2) * {elem_bytes}ULL);");
-  rules[HostZeroSpanOp::getOperationName().str()] = PrintRule::format(
-      "memset($0, 0, (size_t)($1) * {elem_bytes}ULL);");
-  rules[HostWidenBf16SpanOp::getOperationName().str()] = PrintRule::format(
-      "widen_bf16_span((float*)($0), (const uint16_t*)($1), $2);");
-  rules[HostWidenF16SpanOp::getOperationName().str()] = PrintRule::format(
-      "widen_f16_span((float*)($0), (const uint16_t*)($1), $2);");
-  rules[HostWidenTransposeBf16SpanOp::getOperationName().str()] = PrintRule::format(
-      "widen_transpose_bf16_panel((float*)($0), (const uint16_t*)($1), $2, $3, $4, $5);");
-  rules[HostWidenTransposeF16SpanOp::getOperationName().str()] = PrintRule::format(
-      "widen_transpose_f16_panel((float*)($0), (const uint16_t*)($1), $2, $3, $4, $5);");
-  rules[HostPackTransposeU16SpanOp::getOperationName().str()] = PrintRule::format(
-      "pack_transpose_u16_panel((uint16_t*)($0), (const uint16_t*)($1), $2, $3, $4, $5);");
-
-  addEnterRule(p, HostDecodeLhsSpanOp::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) {
-               auto id = intentdsl::cpu::sanitizeQuantIdent(
-                   view.attrOfType<StringAttr>("format").getValue());
-               auto prm = view.attrOfType<DenseI64ArrayAttr>("params");
-               c.line("intent_decode_block_lhs_row_" + id + "((float*)(" +
-                      view.operand(0).str() + "), (const uint8_t*)(" +
-                      view.operand(1).str() + "), " + std::to_string(prm[0]) +
-                      "LL, " + std::to_string(prm[1]) + "LL, (const void*)(" +
-                      view.operand(2).str() + "), " + std::to_string(prm[2]) +
-                      "LL, " + std::to_string(prm[3]) + ", " +
-                      view.operand(3).str() + ");");
-               return llvm::Error::success();
-             });
-  addEnterRule(p, HostDecodeRhsSpanOp::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) {
-               auto id = intentdsl::cpu::sanitizeQuantIdent(
-                   view.attrOfType<StringAttr>("format").getValue());
-               auto prm = view.attrOfType<DenseI64ArrayAttr>("params");
-               c.line("intent_decode_block_rhs_panel_" + id + "((float*)(" +
-                      view.operand(0).str() + "), (const uint8_t*)(" +
-                      view.operand(1).str() + "), " + std::to_string(prm[0]) +
-                      "LL, " + std::to_string(prm[1]) + "LL, " +
-                      std::to_string(prm[2]) + "LL, (const void*)(" +
-                      view.operand(2).str() + "), " + std::to_string(prm[3]) +
-                      "LL, " + std::to_string(prm[4]) + "LL, " +
-                      std::to_string(prm[5]) + ", " + std::to_string(prm[6]) +
-                      "LL, " + view.operand(3).str() + ", " +
-                      view.operand(4).str() + ", " + view.operand(5).str() +
-                      ", " + view.operand(6).str() + ");");
-               return llvm::Error::success();
-             });
-
-  auto elementCopy = [&](StringRef operation, StringRef conversion) {
-    addEnterRule(p, operation, [conversion](const LocalOpView &view, PrintContext &c) {
-      auto dst = cHostScalarType(view.attrOfType<TypeAttr>("dst_type").getValue());
-      auto src = cHostScalarType(view.attrOfType<TypeAttr>("src_type").getValue());
-      std::string rhs = "((const " + src + "*)(" + view.operand(2).str() +
-                        "))[" + view.operand(3).str() + "]";
-      if (!conversion.empty())
-        rhs = conversion.str() + "(" + rhs + ")";
-      c.line("((" + dst + "*)(" + view.operand(0).str() + "))[" +
-             view.operand(1).str() + "] = " + rhs + ";");
-      return llvm::Error::success();
-    });
-  };
-  elementCopy(HostCopyElementOp::getOperationName(), "");
-  elementCopy(HostExpandBf16ElementOp::getOperationName(), "expand_bf");
-  elementCopy(HostExpandF16ElementOp::getOperationName(), "expand_f16");
-
+  addEnterRule(p, HostCopyElementOp::getOperationName(),
+               [](const LocalOpView &v, PrintContext &c) {
+    auto t = cHostScalarType(v.attrOfType<TypeAttr>("element").getValue());
+    c.line("((" + t + "*)(" + v.operand(0).str() + "))[" + v.operand(1).str() +
+           "] = ((const " + t + "*)(" + v.operand(2).str() + "))[" + v.operand(3).str() + "];");
+    return llvm::Error::success();
+  });
   addEnterRule(p, HostStoreElementOp::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) {
                auto dst =
@@ -149,8 +91,6 @@ void addHostMemoryRules(TerminalPrinter &p) {
                       view.operand(1).str() + "] = " + view.operand(2).str() + ";");
                return llvm::Error::success();
              });
-  rules[HostCopyBytesOp::getOperationName().str()] =
-      PrintRule::format("memcpy($0, $1, {elem_bytes});");
   rules[HostMx8ScaleElementOp::getOperationName().str()] = PrintRule::format(
       "((float*)($0))[$1] = g_mx8_scale[((const uint8_t*)($2))[$3]];");
   rules[HostMx8MulElementOp::getOperationName().str()] = PrintRule::format(

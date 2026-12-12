@@ -623,8 +623,6 @@ LogicalResult materializeMatrixSchedule(func::FuncOp fn, const MatrixMachine *ma
   if (failed(views.plan(kernel)) ||
       failed(materializeMatrixPanelEngines(fn, kernel, views.params)))
     return failure();
-  materializeHostThreadPartition(fn, matrix && matrix->testGridColumnCount);
-  materializeRoutedScatter(fn);
   return materializeMatrixHostSchedule(fn, independentPacking, kernel, views.params);
 }
 
@@ -673,179 +671,6 @@ void addMatrixHostRequirements(OperationState &state, MatrixExecutable executabl
                          "uses_u16_pack_transpose", "uses_minimumf", "quant_formats"})
     if (Attribute attr = executable->getAttr(name))
       state.addAttribute(name, attr);
-}
-
-void materializeHostThreadPartition(func::FuncOp fn, bool testColumnCount) {
-  auto *task = findMatrixTask(fn);
-  if (!task)
-    return;
-  Block &taskBody = task->getRegion(0).front();
-  if (!taskBody.getOps<HostThreadPartition>().empty())
-    return;
-  Operation &domain = taskBody.front();
-  bool stream = domain.hasAttr("cpu.stream_panel_group");
-  bool grid = domain.hasAttr("cpu.grid_2d") && testColumnCount;
-  if (!stream && !grid)
-    return;
-
-  Location loc = fn.getLoc();
-  OpBuilder b(taskBody.getTerminator());
-  auto partition = b.create<HostThreadPartition>(loc);
-  Block &body = partition.getBody().emplaceBlock();
-  Value rowTiles = body.addArgument(b.getIndexType(), loc);
-  Value columnTiles = body.addArgument(b.getIndexType(), loc);
-  Value zero = body.addArgument(b.getIndexType(), loc);
-  Value one = body.addArgument(b.getIndexType(), loc);
-  b.setInsertionPointToStart(&body);
-  HostBuilder host(b, loc);
-  auto info = b.create<HostThreadInfo>(loc, b.getIndexType(), b.getIndexType());
-  Value id = info.getId(), count = info.getCount();
-  auto interval = [&](Value tiles, Value thread, Value threads) {
-    Value begin = host.div(host.mul(tiles, thread), threads);
-    Value end = host.div(host.mul(tiles, host.add(thread, one)), threads);
-    return std::pair{begin, end};
-  };
-  if (stream) {
-    auto [lo, hi] = interval(columnTiles, id, count);
-    b.create<ThreadPartitionYield>(loc, ValueRange{lo, hi});
-    return;
-  }
-
-  Value columnThreads;
-  auto divisible = [&](int64_t divisor) {
-    return host.cmp(arith::CmpIPredicate::eq,
-                    host.rem(count, host.index(divisor)), zero);
-  };
-  if (testColumnCount) {
-    auto canSplit = [&](int64_t divisor) {
-      Value enough = host.cmp(arith::CmpIPredicate::sge, columnTiles,
-                              host.index(divisor));
-      return host.bitAnd(divisible(divisor), enough);
-    };
-    Value can4 = canSplit(4), can2 = canSplit(2);
-    columnThreads = host.select(can4, host.index(4),
-                                host.select(can2, host.index(2), one));
-  } else {
-    auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
-    auto tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
-    auto columns = llvm::divideCeil(extents[1], tile[1]);
-    Value can4 = divisible(4), can2 = divisible(2);
-    columnThreads =
-        columns >= 4 ? host.select(can4, host.index(4),
-                                   host.select(can2, host.index(2), one))
-                     : columns >= 2 ? host.select(can2, host.index(2), one) : one;
-  }
-  Value rowThreads = host.div(count, columnThreads);
-  Value column = host.rem(id, columnThreads);
-  Value row = host.div(id, columnThreads);
-  auto [c0, c1] = interval(columnTiles, column, columnThreads);
-  auto [r0, r1] = interval(rowTiles, row, rowThreads);
-  b.create<ThreadPartitionYield>(loc, ValueRange{c0, c1, r0, r1});
-}
-
-std::array<Value, 4> bindHostThreadPartition(OpBuilder &b, Operation *task,
-                                             Value rowTiles, Value columnTiles,
-                                             Value zero, Value one) {
-  auto partitions = task->getRegion(0).front().getOps<HostThreadPartition>();
-  auto &body = (*partitions.begin()).getBody().front();
-  IRMapping values;
-  std::array<Value, 4> arguments{rowTiles, columnTiles, zero, one};
-  for (auto [parameter, arg] : llvm::zip_equal(body.getArguments(), arguments))
-    values.map(parameter, arg);
-  for (auto &op : body.without_terminator())
-    b.clone(op, values);
-  std::array<Value, 4> bounds{};
-  for (auto [i, value] : llvm::enumerate(body.getTerminator()->getOperands()))
-    bounds[i] = values.lookup(value);
-  return bounds;
-}
-
-void materializeBrgemmPlan(func::FuncOp fn, ArrayRef<PanelParameter> views) {
-  auto *task = findMatrixTask(fn);
-  if (!task)
-    return;
-  Block &taskBody = task->getRegion(0).front();
-  Operation &domain = taskBody.front();
-  if (matrixEngine(domain) != MatrixEngine::Brgemm ||
-      !taskBody.getOps<BrgemmPlan>().empty())
-    return;
-  auto rowsAndColumns = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
-  auto routing = matrixRouting(domain);
-  Type inputType = brgemmElementType(domain);
-
-  Location loc = fn.getLoc();
-  OpBuilder b(taskBody.getTerminator());
-  auto plan = b.create<BrgemmPlan>(loc);
-  Block &body = plan.getBody().emplaceBlock();
-  b.setInsertionPointToStart(&body);
-  auto arg = [&] { return body.addArgument(b.getIndexType(), loc); };
-  Value zero = arg(), one = arg(), m = arg(), n = arg(), k = arg(), groups = arg();
-  Value panelWidth = arg(), jobs = arg();
-  Value offsets;
-  if (routing.offsetsSlot >= 0)
-    offsets = body.addArgument(fn.getArgument(routing.offsetsSlot).getType(), loc);
-  SmallVector<Value> cleanup;
-  SmallVector<int64_t> slots;
-  for (AllocBuffer buffer : fn.getOps<AllocBuffer>())
-    if (buffer.getPlacement() == "heap" && !buffer.getStreamLocal()) {
-      cleanup.push_back(arg());
-      slots.push_back(*buffer.getWorkspaceSlot());
-    }
-  b.create<BrgemmPlanDecl>(loc);
-  auto endOp = b.create<end>(loc);
-  b.setInsertionPoint(endOp);
-  HostBuilder host(b, loc);
-  Block *ifWork = host.guard(host.bitAnd(host.cmp(arith::CmpIPredicate::sgt, jobs, zero),
-                                          host.cmp(arith::CmpIPredicate::sgt, k, zero)));
-  host.enter(ifWork);
-  if (offsets) {
-    Block *groupLoop = host.loop(zero, groups, one);
-    host.enter(groupLoop);
-    Value group = groupLoop->getArgument(0);
-    Value hi = host.loadIndex(
-        offsets, host.mul(host.add(group, one), host.index(routing.offsetsStride)),
-        b.getI32Type());
-    Value lo = host.loadIndex(offsets, host.mul(group, host.index(routing.offsetsStride)),
-                               b.getI32Type());
-    b.create<BrgemmMarkRows>(loc, host.sub(hi, lo));
-    host.enter(ifWork);
-  } else {
-    b.create<BrgemmMarkRows>(loc, m);
-  }
-  Block *columns = host.loop(zero, host.index(2), one);
-  host.enter(columns);
-  Value columnClass = columns->getArgument(0);
-  Value full = host.select(host.cmp(arith::CmpIPredicate::sge, n, panelWidth),
-                           panelWidth, zero);
-  Value remaining = host.rem(n, panelWidth);
-  Value width = host.select(host.cmp(arith::CmpIPredicate::eq, columnClass, zero),
-                            full, remaining);
-  host.enter(host.guard(host.cmp(arith::CmpIPredicate::sgt, width, zero)));
-  Block *rows = host.loop(one, host.index(rowsAndColumns[0] + 1), one);
-  host.enter(rows);
-  // oneDNN measures ldb in logical columns. A packed B row advances
-  // one complete group of K elements for each of those columns.
-  const PanelParameter &rhs = views[1];
-  int64_t groupSize = rhs.extents.size() == 3 ? rhs.extents.back() : 1;
-  int64_t ldb = rhs.strides.front() / groupSize;
-  b.create<BrgemmLookup>(
-      loc, rows->getArgument(0), columnClass, width, k, cleanup,
-      TypeAttr::get(inputType), b.getI64IntegerAttr(views[0].strides[0]),
-      b.getI64IntegerAttr(ldb), b.getDenseI64ArrayAttr(slots));
-}
-
-void bindBrgemmPlan(OpBuilder &b, Operation *task, ValueRange arguments,
-                    Value offsets, ValueRange cleanup) {
-  auto plan = *task->getRegion(0).front().getOps<BrgemmPlan>().begin();
-  auto &body = plan.getBody().front();
-  SmallVector<Value> values(arguments);
-  if (offsets)
-    values.push_back(offsets);
-  llvm::append_range(values, cleanup);
-  IRMapping mapping;
-  mapping.map(body.getArguments(), values);
-  for (auto &op : body.without_terminator())
-    b.clone(op, mapping);
 }
 
 void invokePanel(OpBuilder &b, Location loc, ValueRange views, Value rows,
@@ -1181,11 +1006,7 @@ Type PanelHost::inputStorage() const {
 }
 void PanelHost::widenInput(Value destIndex, Value source, Value sourceIndex) {
   auto type = element(0);
-  host.element(type.isBF16()  ? "expand_bf"
-               : type.isF16() ? "expand_f16"
-                              : "assign",
-               dest, destIndex, b.getF32Type(), source, sourceIndex,
-               inputStorage(), 4);
+  host.element(b.getF32Type(), dest, destIndex, type, source, sourceIndex);
 }
 void PanelHost::mappedWindow(Block *group, DenseI64ArrayAttr outputShape,
                              bool staticScratch) {

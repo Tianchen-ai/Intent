@@ -54,48 +54,8 @@ using intentdsl::wefthost::WeftTypeKind;
 TerminalPrinter weftTerminalPrinter();
 void populateMatrixMemory(RewritePatternSet &);
 
-namespace {
-struct WeftTypeSpec {
-  Type elemTy;
-  SmallVector<int64_t> dims, axes;
-
-  WeftType viewType(MLIRContext *ctx) const {
-    return WeftType::getView(ctx, elemTy, dims, axes);
-  }
-  WeftType sliceType(MLIRContext *ctx) const {
-    return WeftType::getSlice(ctx, elemTy, dims, axes);
-  }
-  Type valueType(MLIRContext *ctx) const {
-    if (dims.empty())
-      return elemTy;
-    return WeftType::getValue(ctx, elemTy, dims, axes);
-  }
-};
-
-Value slicePanel(OpBuilder &b, Location loc, Value viewArgument,
-                 ArrayRef<std::optional<Value>> coords, bool admit) {
-  auto view = cast<WeftType>(viewArgument.getType());
-  WeftTypeSpec sub{view.getElementType(), {}, {}};
-  SmallVector<Attribute> selectors;
-  SmallVector<Value> operands{viewArgument};
-  for (auto [axis, coordinate] : llvm::enumerate(coords)) {
-    if (coordinate) {
-      selectors.push_back(b.getStringAttr("index"));
-      operands.push_back(*coordinate);
-    } else {
-      selectors.push_back(b.getStringAttr("all"));
-      sub.dims.push_back(view.getDims()[axis]);
-      sub.axes.push_back(view.getAxes()[axis]);
-    }
-  }
-  auto *ctx = b.getContext();
-  Type slice = sub.sliceType(ctx);
-  Type result = admit ? sub.valueType(ctx) : slice;
-  return b.create<TaskSliceOp>(loc, result, operands, b.getArrayAttr(selectors),
-                               TypeAttr::get(slice), b.getBoolAttr(admit));
-}
-
-} // namespace
+Value slice(OpBuilder &, Location, Value view, ValueRange indices, unsigned remainingAxes,
+            Type valueType, bool admit);
 
 Type lowerPanelCarrier(Type type) {
   if (auto vector = dyn_cast<VectorType>(type))
@@ -110,8 +70,8 @@ Type lowerPanelCarrier(Type type) {
   for (auto [dim, axis] : llvm::zip(dims, axes))
     if (ShapedType::isDynamic(dim))
       dim = axis == 2 ? -2 : -1;
-  WeftTypeSpec spec{tensor.getElementType(), std::move(dims), SmallVector<int64_t>(axes)};
-  return spec.valueType(type.getContext());
+  return dims.empty() ? tensor.getElementType()
+                      : WeftType::getValue(type.getContext(), tensor.getElementType(), dims, axes);
 }
 
 namespace {
@@ -121,7 +81,7 @@ struct AddColumns : OpConversionPattern<intentdsl::cpu::MatrixAddColumns> {
                                 ConversionPatternRewriter &rw) const override {
     if (!isa<WeftType>(args.getBias().getType()))
       return failure();
-    Value bias = slicePanel(rw, op.getLoc(), args.getBias(), {std::nullopt}, true);
+    Value bias = slice(rw, op.getLoc(), args.getBias(), {}, 1, {}, true);
     rw.replaceOpWithNewOp<TaskBinaryOp>(op, lowerPanelCarrier(op.getType()), args.getInput(), bias,
                                        rw.getStringAttr("add"), arith::FastMathFlagsAttr{});
     return success();
@@ -141,8 +101,7 @@ struct ReadTensor : OpConversionPattern<bufferization::ToTensorOp> {
     }
     if (src.getKind() != WeftTypeKind::View)
       return failure();
-    rw.replaceOp(op, slicePanel(rw, op.getLoc(), args.getMemref(),
-                                SmallVector<std::optional<Value>>(src.getDims().size()), true));
+    rw.replaceOp(op, slice(rw, op.getLoc(), args.getMemref(), {}, src.getDims().size(), {}, true));
     return success();
   }
 };
@@ -192,7 +151,7 @@ struct MatrixBinary : OpConversionPattern<Binary> {
       return failure();
     constexpr bool mul = std::is_same_v<Binary, arith::MulFOp> || std::is_same_v<Binary, arith::MulIOp>;
     rw.template replaceOpWithNewOp<TaskBinaryOp>(op, lowerPanelCarrier(op->getResult(0).getType()),
-        args.getLhs(), args.getRhs(), rw.getStringAttr(mul ? "mul" : "add"), arith::FastMathFlagsAttr{});
+        args.getLhs(), args.getRhs(), rw.getStringAttr(mul ? "mul" : "add"), op->template getAttrOfType<arith::FastMathFlagsAttr>("fastmath"));
     return success();
   }
 };
@@ -206,7 +165,7 @@ struct PublishTensor : OpConversionPattern<bufferization::MaterializeInDestinati
     if (!type || op.getNumResults())
       return failure();
     if (type.getKind() == WeftTypeKind::View)
-      dest = slicePanel(rw, op.getLoc(), dest, SmallVector<std::optional<Value>>(type.getDims().size()), false);
+      dest = slice(rw, op.getLoc(), dest, {}, type.getDims().size(), {}, false);
     else if (type.getKind() != WeftTypeKind::Slice)
       return failure();
     rw.replaceOpWithNewOp<TaskCommitOp>(op, args.getSource(), dest);
@@ -255,7 +214,7 @@ struct RowSubview : OpConversionPattern<memref::SubViewOp> {
           return isa<bufferization::MaterializeInDestinationOp>(use);
         }))
       return failure();
-    rw.replaceOp(op, slicePanel(rw, op.getLoc(), args.getSource(), {args.getOffsets().front(), std::nullopt}, read));
+    rw.replaceOp(op, slice(rw, op.getLoc(), args.getSource(), args.getOffsets(), 1, {}, read));
     return success();
   }
 };

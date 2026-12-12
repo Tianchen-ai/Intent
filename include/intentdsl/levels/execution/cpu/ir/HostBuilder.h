@@ -2,7 +2,10 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include <optional>
 
+namespace compilerinfra { struct TerminalPrinter; }
+
 namespace intentdsl::cpu {
+void registerHostCalls(compilerinfra::TerminalPrinter &printer);
 // Build the CPU matrix host schedule and its software packing loops.
 class HostBuilder {
 public:
@@ -40,12 +43,11 @@ public:
                    mlir::Type resTy = {});
   mlir::Value loadIndex(mlir::Value basePtr, mlir::Value idx,
                         mlir::Type elemTy);
-  void span(llvm::StringRef opKind, mlir::ValueRange args, int64_t eb,
-            llvm::ArrayRef<int64_t> params = {}, mlir::Attribute fmtAttr = {});
-  void element(llvm::StringRef opKind, mlir::Value dstPtr, mlir::Value dstIdx,
-               mlir::Type dstTy, mlir::Value srcPtr, mlir::Value srcIdx,
-               mlir::Type srcTy, int64_t eb);
-  void copyElement(mlir::Value dstPtr, mlir::Value srcPtr, int64_t eb);
+  mlir::Value cPointer(mlir::Value source);
+  void call(llvm::StringRef callee, mlir::ValueRange args);
+  void span(llvm::StringRef callee, mlir::ValueRange args, int64_t bytes);
+  void element(mlir::Type dstTy, mlir::Value dstPtr, mlir::Value dstIdx,
+               mlir::Type srcTy, mlir::Value srcPtr, mlir::Value srcIdx);
   mlir::Value allocate(mlir::Value count, mlir::Type elemTy, int64_t wsSlot,
                        llvm::StringRef place, int64_t elemBytes,
                        std::optional<int64_t> staticCnt = std::nullopt,

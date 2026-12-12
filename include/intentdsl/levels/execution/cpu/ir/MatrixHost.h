@@ -50,11 +50,6 @@ mlir::Value convertMatrixElement(mlir::OpBuilder &, mlir::Location, mlir::Value,
 void materializeLanePanel(mlir::OpBuilder &, mlir::Operation &domain,
                           llvm::ArrayRef<PanelParameter>, mlir::Block &body);
 void bindMatrixBody(mlir::OpBuilder &, mlir::Region &, mlir::ValueRange args);
-void materializeHostThreadPartition(mlir::func::FuncOp, bool testColumnCount);
-void materializeBrgemmPlan(mlir::func::FuncOp, llvm::ArrayRef<PanelParameter>);
-void bindBrgemmPlan(mlir::OpBuilder &, mlir::Operation *task,
-                    mlir::ValueRange arguments, mlir::Value offsets,
-                    mlir::ValueRange cleanup);
 void invokePanel(mlir::OpBuilder &, mlir::Location, mlir::ValueRange views,
                  mlir::Value rows, mlir::Value columns,
                  llvm::ArrayRef<int64_t> strides = {},
@@ -66,10 +61,6 @@ struct MatrixJobCounts {
   int64_t rows, columns, jobs;
 };
 MatrixJobCounts matrixJobCounts(mlir::Operation &domain);
-std::array<mlir::Value, 4>
-bindHostThreadPartition(mlir::OpBuilder &, mlir::Operation *task,
-                        mlir::Value rowTiles, mlir::Value columnTiles,
-                        mlir::Value zero, mlir::Value one);
 struct PanelOrigin {
   mlir::Value zero, group, column, row, src, dest, batch, chunk, head, depth;
   int64_t tileWidth, multiplicity;

@@ -372,8 +372,7 @@ LogicalResult verifyMatrixBuffers(func::FuncOp fn, const TargetProfile &p,
     return failure();
   auto *next = region.getNextNode();
   for (; next != &body.back(); next = next->getNextNode())
-    if (!isa<HostThreadPartition, BoundPanel, RoutedScatter,
-             BrgemmPlan, HostSchedule>(next))
+    if (!isa<BoundPanel, HostSchedule>(next))
       return next->emitError("unexpected operation in the matrix task");
   if (task->getAttrOfType<StringAttr>("cpu.realization") != realization ||
       task->hasAttr("cpu.storage"))

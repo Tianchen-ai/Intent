@@ -206,11 +206,8 @@ void recordNonfinite(OpBuilder &b, Location loc, Value flag, Value source,
   auto mask = APFloat::getInf(element.getFloatSemantics()).bitcastToAPInt();
   auto bits = IntegerType::get(b.getContext(), mask.getBitWidth(), IntegerType::Unsigned);
   auto *check =
-      makeHostOp(b, loc, "host_elem_op", {flag, source, index}, {},
-                 {b.getNamedAttr("op", b.getStringAttr("or_nonfinite")),
-                  b.getNamedAttr("src_type", TypeAttr::get(bits)),
-                  b.getNamedAttr("elem_bytes",
-                                 b.getI64IntegerAttr(mask.getBitWidth() / 8)),
+      makeHostOp(b, loc, "host_elem_or_nonfinite", {flag, source, index}, {},
+                 {b.getNamedAttr("src_type", TypeAttr::get(bits)),
                   b.getNamedAttr("exponent_mask",
                                  b.getI64IntegerAttr(mask.getZExtValue()))});
   if (limit)
@@ -289,12 +286,8 @@ Value packHost(OpBuilder &b, Operation &team, Value hostSlotArg, const Panel &p,
     Value srcIdx = add(base, srcSub);
     Value dstIdx =
         add(base, add(mul(add(mul(gIv, cIdx(p.n)), nIv), cIdx(2)), cIdx(lane)));
-    makeHostOp(b, loc, "host_elem_op",
-               {packedBuf, dstIdx, hostSlotArg, srcIdx}, {},
-               {b.getNamedAttr("op", b.getStringAttr("assign")),
-                b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(2)),
-                b.getNamedAttr("dst_type", TypeAttr::get(u16Ty)),
-                b.getNamedAttr("src_type", TypeAttr::get(u16Ty))});
+    makeHostOp(b, loc, "host_elem_assign", {packedBuf, dstIdx, hostSlotArg, srcIdx}, {},
+               {b.getNamedAttr("element", TypeAttr::get(u16Ty))});
     // A zero weight still propagates NaN and infinity through the value dot.
     if (hasOrRed)
       recordNonfinite(b, loc, nonfiniteVar, hostSlotArg, srcIdx, element,

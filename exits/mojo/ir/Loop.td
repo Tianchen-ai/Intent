@@ -185,59 +185,9 @@ def MojoHostPtrOffset : RowInst<"host_ptr_offset"> {
   let arguments=(ins AnyType:$base_ptr, Index:$offset, TypeAttr:$elem_type, BoolAttr:$is_const);
   let results=(outs Index:$ptr);
 }
-def MojoHostSpanOp : RowInst<"host_span_op"> {
-  let arguments=(ins Variadic<AnyType>:$args, StrAttr:$op, I64Attr:$elem_bytes,
-                     OptionalAttr<DenseI64ArrayAttr>:$params,
-                     OptionalAttr<StrAttr>:$format);
-}
-def MojoHostCopySpanOp : RowInst<"host_span_op_memcpy"> {
-  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$count, I64Attr:$elem_bytes);
-}
-def MojoHostZeroSpanOp : RowInst<"host_span_op_zero"> {
-  let arguments = (ins AnyType:$dst, AnyType:$count, I64Attr:$elem_bytes);
-}
-def MojoHostWidenBf16SpanOp : RowInst<"host_span_op_widen_bf16"> {
-  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$count);
-}
-def MojoHostWidenF16SpanOp : RowInst<"host_span_op_widen_f16"> {
-  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$count);
-}
-def MojoHostWidenTransposeBf16SpanOp : RowInst<"host_span_op_widen_transpose_bf16"> {
-  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$depth, AnyType:$valid, AnyType:$width, AnyType:$pitch);
-}
-def MojoHostWidenTransposeF16SpanOp : RowInst<"host_span_op_widen_transpose_f16"> {
-  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$depth, AnyType:$valid, AnyType:$width, AnyType:$pitch);
-}
-def MojoHostPackTransposeU16SpanOp : RowInst<"host_span_op_pack_transpose_u16"> {
-  let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$depth, AnyType:$valid, AnyType:$width, AnyType:$pitch);
-}
-def MojoHostDecodeLhsSpanOp : RowInst<"host_span_op_decode_quant_block_lhs"> {
-  let arguments = (ins Variadic<AnyType>:$args, DenseI64ArrayAttr:$params, StrAttr:$format);
-}
-def MojoHostDecodeRhsSpanOp : RowInst<"host_span_op_decode_quant_block_rhs"> {
-  let arguments = (ins Variadic<AnyType>:$args, DenseI64ArrayAttr:$params, StrAttr:$format);
-}
 
-def MojoHostElemOp : RowInst<"host_elem_op"> {
-  let arguments=(ins Variadic<AnyType>:$args, StrAttr:$op, I64Attr:$elem_bytes,
-                     OptionalAttr<TypeAttr>:$dst_type,
-                     OptionalAttr<TypeAttr>:$src_type,
-                     OptionalAttr<DenseI64ArrayAttr>:$strides);
-}
-def MojoHostCopyElementOp : RowInst<"host_elem_assign"> {
-  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$src, AnyType:$src_index, TypeAttr:$dst_type, TypeAttr:$src_type);
-}
 def MojoHostStoreElementOp : RowInst<"host_elem_store"> {
   let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$value, TypeAttr:$dst_type);
-}
-def MojoHostExpandBf16ElementOp : RowInst<"host_elem_expand_bf"> {
-  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$src, AnyType:$src_index, TypeAttr:$dst_type, TypeAttr:$src_type);
-}
-def MojoHostExpandF16ElementOp : RowInst<"host_elem_expand_f16"> {
-  let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$src, AnyType:$src_index, TypeAttr:$dst_type, TypeAttr:$src_type);
-}
-def MojoHostCopyBytesOp : RowInst<"host_elem_memcpy"> {
-  let arguments = (ins AnyType:$dst, AnyType:$src, I64Attr:$elem_bytes);
 }
 def MojoHostDecodeMx8ElementOp : RowInst<"host_elem_decode_mx8"> {
   let arguments = (ins AnyType:$dst, AnyType:$dst_index, AnyType:$value, AnyType:$scale);
@@ -272,21 +222,6 @@ def MojoHostBrgemmCtxSwitch : RowInst<"host_brgemm_ctx_switch"> {
   let results=(outs Index:$bh);
 }
 def MojoHostBrgemmCtxRelease : RowInst<"host_brgemm_ctx_release"> {}
-def MojoHostTileCoords : RowInst<"host_tile_coords"> {
-  let arguments=(ins Index:$job, BoolAttr:$windowed, BoolAttr:$grouped,
-                     I64Attr:$head_extent, I64Attr:$chunk_extent, I64Attr:$col_group);
-  let results=(outs Index:$g, Index:$c, Index:$r_init, Index:$end_init,
-                    Index:$batch, Index:$chunk, Index:$head);
-}
-def MojoHostGroupedBounds : RowInst<"host_grouped_bounds"> {
-  let arguments=(ins Index:$r_in, Index:$g, AnyType:$offsets_ptr, I64Attr:$offsets_stride);
-  let results=(outs Index:$r_out, Index:$end_out);
-}
-def MojoHostRouteCoords : RowInst<"host_route_coords"> {
-  let arguments=(ins Index:$r_in, Index:$end_in, Index:$c_in, Variadic<AnyType>:$routes_ptr,
-                     BoolAttr:$routed, I64Attr:$routes_stride, I64Attr:$multiplicity);
-  let results=(outs Index:$dest, Index:$src, Index:$row_span, Index:$col_span);
-}
 def MojoHostCallPanel : RowInst<"host_call_panel"> {
   let arguments=(ins Variadic<AnyType>:$args, I64Attr:$arity,
                      BoolAttr:$uses_brgemm);

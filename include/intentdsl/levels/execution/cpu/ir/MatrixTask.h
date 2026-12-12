@@ -64,7 +64,6 @@ struct MatrixMachine {
   bool useStreamTailSpan = false;
   // A preparation can launch a team with its own worker count and predicate.
   bool independentPackingTeams = false;
-  bool testGridColumnCount = false;
   bool nativePanelProduct = false;
   unsigned f32OuterRegisters = 0;
   std::vector<MatrixImplementation> contracts;

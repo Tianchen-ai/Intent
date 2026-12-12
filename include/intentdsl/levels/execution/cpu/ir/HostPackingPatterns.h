@@ -7,6 +7,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Analysis/FlatLinearValueConstraints.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -158,11 +159,13 @@ struct HostStack : mlir::OpConversionPattern<mlir::memref::AllocaOp> {
   }
 };
 
-template <typename Op>
+template <typename Target, typename Op>
 struct PointerBits : mlir::OpConversionPattern<Op> {
   using mlir::OpConversionPattern<Op>::OpConversionPattern;
   mlir::LogicalResult matchAndRewrite(Op op, typename Op::Adaptor args,
                                       mlir::ConversionPatternRewriter &rw) const override {
+    if (!op->template getParentOfType<typename Target::Host>())
+      return mlir::failure();
     rw.replaceOp(op, args.getOperands().front());
     return mlir::success();
   }
@@ -186,29 +189,41 @@ struct PackingAddress : mlir::OpConversionPattern<mlir::LLVM::GEPOp> {
   }
 };
 
-template <typename Target>
-struct PackingStore : mlir::OpConversionPattern<mlir::memref::StoreOp> {
-  using OpConversionPattern::OpConversionPattern;
-  mlir::LogicalResult matchAndRewrite(
-      mlir::memref::StoreOp op, OpAdaptor args,
-      mlir::ConversionPatternRewriter &rw) const override {
-    if (!op->template getParentOfType<typename Target::Host>() || args.getIndices().size() != 1)
+template <typename Target, typename Op>
+struct HostAccess : mlir::OpConversionPattern<Op> {
+  using mlir::OpConversionPattern<Op>::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(Op op, typename Op::Adaptor args,
+                                      mlir::ConversionPatternRewriter &rw) const override {
+    if (!op->template getParentOfType<typename Target::Host>())
       return mlir::failure();
-    rw.replaceOpWithNewOp<typename Target::Store>(op, args.getMemref(), args.getIndices().front(),
-        args.getValue(), mlir::TypeAttr::get(op.getValue().getType()));
-    return mlir::success();
-  }
-};
-
-template <typename Target>
-struct PackingSpan : mlir::OpConversionPattern<PanelSpan> {
-  using OpConversionPattern::OpConversionPattern;
-  mlir::LogicalResult matchAndRewrite(
-      PanelSpan op, OpAdaptor args,
-      mlir::ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<typename Target::Span>(
-        op, args.getOperands(), op.getOpAttr(), op.getElemBytesAttr(),
-        op.getParamsAttr(), op.getFormatAttr());
+    mlir::Value base, index;
+    if constexpr (std::is_same_v<Op, mlir::memref::LoadOp> ||
+                  std::is_same_v<Op, mlir::memref::StoreOp>) {
+      base = args.getMemref();
+      if (!args.getIndices().empty()) {
+        auto [strides, offset] = op.getMemRefType().getStridesAndOffset();
+        if (strides.size() != 1 || mlir::ShapedType::isDynamic(strides.front()))
+          return mlir::failure();
+        index = args.getIndices().front();
+        if (strides.front() != 1) {
+          auto stride = rw.create<mlir::arith::ConstantIndexOp>(op.getLoc(), strides.front());
+          index = rw.create<mlir::arith::MulIOp>(op.getLoc(), index, stride);
+        }
+      }
+    } else {
+      if (op.getVolatile_() || op.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic)
+        return mlir::failure();
+      base = args.getAddr();
+    }
+    if (!index)
+      index = rw.create<mlir::arith::ConstantIndexOp>(op.getLoc(), 0);
+    if constexpr (std::is_same_v<Op, mlir::LLVM::LoadOp> ||
+                  std::is_same_v<Op, mlir::memref::LoadOp>)
+      rw.template replaceOpWithNewOp<typename Target::Load>(
+          op, op.getType(), base, index, mlir::TypeAttr::get(op.getType()));
+    else
+      rw.template replaceOpWithNewOp<typename Target::Store>(
+          op, base, index, args.getValue(), mlir::TypeAttr::get(op.getValue().getType()));
     return mlir::success();
   }
 };
@@ -277,17 +292,6 @@ struct LowerDistributedLoop : mlir::OpConversionPattern<mlir::scf::ForallOp> {
 };
 
 template <typename Target>
-struct PackingElement : mlir::OpConversionPattern<PanelElement> {
-  using OpConversionPattern::OpConversionPattern;
-  mlir::LogicalResult matchAndRewrite(
-      PanelElement op, OpAdaptor args,
-      mlir::ConversionPatternRewriter &rw) const override {
-    Target::replaceElement(rw, op, args);
-    return mlir::success();
-  }
-};
-
-template <typename Target>
 struct WorkspaceAcquire : mlir::OpConversionPattern<AllocBuffer> {
   using OpConversionPattern::OpConversionPattern;
   mlir::LogicalResult matchAndRewrite(
@@ -342,8 +346,6 @@ void registerHostWorksharing(compilerinfra::Unit &unit, compilerinfra::DialectGa
 template <typename Target>
 void registerHostPacking(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate,
                          llvm::StringRef boundary) {
-  gate.illegalOps.insert(PanelSpan::getOperationName().str());
-  gate.illegalOps.insert(PanelElement::getOperationName().str());
   compilerinfra::PatternContribution pattern;
   pattern.name = "host-panel-packing";
   pattern.at = boundary.str();
@@ -352,28 +354,44 @@ void registerHostPacking(compilerinfra::Unit &unit, compilerinfra::DialectGate &
                         const compilerinfra::TargetProfile &) {
     patterns.add<detail::PackingLoop<Target>, detail::PackingGuard<Target>>(
         *types, patterns.getContext(), mlir::PatternBenefit(2));
-    patterns.add<detail::PackingAddress<Target>, detail::PointerBits<mlir::LLVM::IntToPtrOp>,
-                 detail::PointerBits<mlir::arith::IndexCastUIOp>,
-                 detail::PackingStore<Target>, detail::PackingSpan<Target>,
-                 detail::PackingElement<Target>>(
+    patterns.add<detail::PackingAddress<Target>, detail::PointerBits<Target, mlir::LLVM::IntToPtrOp>,
+                 detail::PointerBits<Target, mlir::arith::IndexCastUIOp>,
+                 detail::PointerBits<Target, mlir::LLVM::PtrToIntOp>, detail::HostAccess<Target, mlir::memref::LoadOp>,
+                 detail::HostAccess<Target, mlir::memref::StoreOp>,
+                 detail::HostAccess<Target, mlir::LLVM::LoadOp>, detail::HostAccess<Target, mlir::LLVM::StoreOp>>(
         patterns.getContext());
-    patterns.add<detail::HostOrigin<Target>, detail::HostView<Target>, detail::PointerBits<mlir::memref::ExtractAlignedPointerAsIndexOp>,
+    patterns.add<detail::HostOrigin<Target>, detail::HostView<Target>, detail::PointerBits<Target, mlir::memref::ExtractAlignedPointerAsIndexOp>,
                  detail::HostStack<Target>>(patterns.getContext());
     Target::addPackingPrimitives(patterns, *types);
   };
   for (auto name : {mlir::affine::AffineApplyOp::getOperationName(),
-                    mlir::LLVM::GEPOp::getOperationName(), mlir::LLVM::IntToPtrOp::getOperationName(),
+                    mlir::LLVM::PtrToIntOp::getOperationName(), mlir::LLVM::LoadOp::getOperationName(),
+                    mlir::LLVM::StoreOp::getOperationName(), mlir::LLVM::GEPOp::getOperationName(), mlir::LLVM::IntToPtrOp::getOperationName(),
                     mlir::memref::ReinterpretCastOp::getOperationName(),
-                    mlir::memref::ExtractAlignedPointerAsIndexOp::getOperationName(),
                     mlir::memref::AllocaOp::getOperationName()})
     pattern.dynamicOps.emplace(name.str(), [](mlir::Operation *op,
             const compilerinfra::TargetProfile &) {
       return !op->getParentOfType<typename Target::Host>();
     });
+  pattern.dynamicOps.emplace(mlir::memref::ExtractAlignedPointerAsIndexOp::getOperationName().str(),
+      [](mlir::Operation *op, const compilerinfra::TargetProfile &) {
+        if (!op->getParentOfType<typename Target::Host>())
+          return true;
+        // The C entry takes a one-pointer view ABI. A direct C cast needs its
+        // uintptr_t value; GEP and load consumers already accept the pointer.
+        return mlir::isa<mlir::BlockArgument>(op->getOperand(0)) &&
+               llvm::any_of(op->getUsers(), [](mlir::Operation *use) {
+                 return mlir::isa<mlir::emitc::CastOp>(use);
+               });
+      });
   pattern.dynamicOps.emplace(mlir::arith::IndexCastUIOp::getOperationName().str(),
       [](mlir::Operation *op, const compilerinfra::TargetProfile &) {
-        return !op->getParentOfType<typename Target::Host>() ||
-               !op->getOperand(0).getType().isIndex() || !op->getResult(0).getType().isInteger(64);
+        if (!op->getParentOfType<typename Target::Host>())
+          return true;
+        auto input = op->getOperand(0);
+        auto result = op->getResult(0).getType();
+        return !(input.getType().isIndex() && result.isInteger(64)) &&
+               !(input.getDefiningOp<mlir::LLVM::PtrToIntOp>() && result.isIndex());
       });
   pattern.dependentDialects = [](mlir::DialectRegistry &r) {
     r.insert<CpuDialect, typename Target::Dialect, mlir::scf::SCFDialect>();

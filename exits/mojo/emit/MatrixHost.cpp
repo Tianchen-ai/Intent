@@ -289,71 +289,6 @@ void addHostRules(TerminalPrinter &p) {
                return llvm::Error::success();
              });
 
-  rules[MojoHostCopySpanOp::getOperationName().str()] = PrintRule::format(
-      "memcpy($0, $1, (size_t)($2) * {elem_bytes}ULL);");
-  rules[MojoHostZeroSpanOp::getOperationName().str()] = PrintRule::format(
-      "memset($0, 0, (size_t)($1) * {elem_bytes}ULL);");
-  rules[MojoHostWidenBf16SpanOp::getOperationName().str()] = PrintRule::format(
-      "widen_bf16_span((float*)($0), (const uint16_t*)($1), $2);");
-  rules[MojoHostWidenF16SpanOp::getOperationName().str()] = PrintRule::format(
-      "widen_f16_span((float*)($0), (const uint16_t*)($1), $2);");
-  rules[MojoHostWidenTransposeBf16SpanOp::getOperationName().str()] = PrintRule::format(
-      "widen_transpose_bf16_panel((float*)($0), (const uint16_t*)($1), $2, $3, $4, $5);");
-  rules[MojoHostWidenTransposeF16SpanOp::getOperationName().str()] = PrintRule::format(
-      "widen_transpose_f16_panel((float*)($0), (const uint16_t*)($1), $2, $3, $4, $5);");
-  rules[MojoHostPackTransposeU16SpanOp::getOperationName().str()] = PrintRule::format(
-      "pack_transpose_u16_panel((uint16_t*)($0), (const uint16_t*)($1), $2, $3, $4, $5);");
-
-  addEnterRule(p, MojoHostDecodeLhsSpanOp::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) {
-               auto id = intentdsl::cpu::sanitizeQuantIdent(
-                   view.attrOfType<StringAttr>("format").getValue());
-               auto p = view.attrOfType<DenseI64ArrayAttr>("params");
-               c.line("intent_decode_block_lhs_row_" + id + "((float*)(" +
-                      view.operand(0).str() + "), (const uint8_t*)(" +
-                      view.operand(1).str() + "), " + std::to_string(p[0]) +
-                      "LL, " + std::to_string(p[1]) + "LL, " +
-                      view.operand(2).str() + ", " + std::to_string(p[2]) +
-                      "LL, " + std::to_string(p[3]) + ", " +
-                      view.operand(3).str() + ");");
-               return llvm::Error::success();
-             });
-  addEnterRule(p, MojoHostDecodeRhsSpanOp::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) {
-               auto id = intentdsl::cpu::sanitizeQuantIdent(
-                   view.attrOfType<StringAttr>("format").getValue());
-               auto p = view.attrOfType<DenseI64ArrayAttr>("params");
-               c.line("intent_decode_block_rhs_panel_" + id + "((float*)(" +
-                      view.operand(0).str() + "), (const uint8_t*)(" +
-                      view.operand(1).str() + "), " + std::to_string(p[0]) +
-                      "LL, " + std::to_string(p[1]) + "LL, " +
-                      std::to_string(p[2]) + "LL, " + view.operand(2).str() +
-                      ", " + std::to_string(p[3]) + "LL, " +
-                      std::to_string(p[4]) + "LL, " + std::to_string(p[5]) +
-                      ", " + std::to_string(p[6]) + "LL, " +
-                      view.operand(3).str() + ", " + view.operand(4).str() +
-                      ", " + view.operand(5).str() + ", " +
-                      view.operand(6).str() + ");");
-               return llvm::Error::success();
-             });
-
-  auto elementCopy = [&](StringRef operation, StringRef conversion) {
-    addEnterRule(p, operation, [conversion](const LocalOpView &view, PrintContext &c) {
-      auto dst = cHostScalarType(view.attrOfType<TypeAttr>("dst_type").getValue());
-      auto src = cHostScalarType(view.attrOfType<TypeAttr>("src_type").getValue());
-      std::string rhs = "((const " + src + "*)(" + view.operand(2).str() +
-                        "))[" + view.operand(3).str() + "]";
-      if (!conversion.empty())
-        rhs = conversion.str() + "(" + rhs + ")";
-      c.line("((" + dst + "*)(" + view.operand(0).str() + "))[" +
-             view.operand(1).str() + "] = " + rhs + ";");
-      return llvm::Error::success();
-    });
-  };
-  elementCopy(MojoHostCopyElementOp::getOperationName(), "");
-  elementCopy(MojoHostExpandBf16ElementOp::getOperationName(), "expand_bf");
-  elementCopy(MojoHostExpandF16ElementOp::getOperationName(), "expand_f16");
-
   addEnterRule(p, MojoHostStoreElementOp::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) {
                auto dst =
@@ -362,8 +297,6 @@ void addHostRules(TerminalPrinter &p) {
                       view.operand(1).str() + "] = " + view.operand(2).str() + ";");
                return llvm::Error::success();
              });
-  rules[MojoHostCopyBytesOp::getOperationName().str()] =
-      PrintRule::format("memcpy($0, $1, {elem_bytes});");
   rules[MojoHostDecodeMx8ElementOp::getOperationName().str()] = PrintRule::format(
       "((float*)($0))[$1] = decode_mx8((unsigned)($2), (unsigned)($3));");
   addEnterRule(p, MojoHostPackDot4QuadOp::getOperationName(),
@@ -475,95 +408,6 @@ void addHostRules(TerminalPrinter &p) {
                         bh + ") != 0) { rc |= 3; thr_ok = 0; continue; } brg_active = " +
                         bh + "; }");
                }
-               return llvm::Error::success();
-             });
-
-  addEnterRule(p, MojoHostTileCoords::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               bool win = view.attrOfType<BoolAttr>("windowed").getValue();
-               bool grp = view.attrOfType<BoolAttr>("grouped").getValue();
-               int64_t cg = view.attrOfType<IntegerAttr>("col_group").getInt();
-               std::string job = view.operand(0).str();
-               std::string gR = view.result(0).str(), cR = view.result(1).str(),
-                           rR = view.result(2).str(), eR = view.result(3).str(),
-                           bR = view.result(4).str(), chR = view.result(5).str(),
-                           hR = view.result(6).str();
-               c.line("const int64_t " + gR + " = (" + job + ") / (nc * mb);");
-               c.line("int64_t " + cR + ", " + rR + ", " + eR + " = M;");
-               if (!win && !grp && cg > 1) {
-                 std::string cgS = std::to_string(cg);
-                 c.line("{ const int64_t _rem = (" + job +
-                        ") % (nc * mb), _fcg = (nc / " + cgS + ") * " + cgS +
-                        ";");
-                 c.line("  if (_rem < _fcg * mb) { const int64_t _ci = _rem / (" +
-                        cgS + " * mb), _cr = _rem % (" + cgS + " * mb); " + cR +
-                        " = (_ci * " + cgS + " + _cr % " + cgS + ") * nr; " +
-                        rR + " = (_cr / " + cgS + ") * mr; }");
-                 c.line("  else { const int64_t _tr = _rem - _fcg * mb; " + cR +
-                        " = (_fcg + _tr / mb) * nr; " + rR +
-                        " = (_tr % mb) * mr; } }");
-               } else {
-                 c.line("{ const int64_t _rem = (" + job + ") % (nc * mb); " +
-                        cR + " = (_rem / mb) * nr; " + rR +
-                        " = (_rem % mb) * mr; }");
-               }
-               if (win) {
-                 int64_t H =
-                     view.attrOfType<IntegerAttr>("head_extent").getInt();
-                 int64_t chunks =
-                     view.attrOfType<IntegerAttr>("chunk_extent").getInt();
-                 c.line("const int64_t " + hR + "=" + gR + "%" +
-                        std::to_string(H) + ", " + chR + "=" + gR + "/" +
-                        std::to_string(H) + "%" + std::to_string(chunks) +
-                        ", " + bR + "=" + gR + "/" + std::to_string(H) + "/" +
-                        std::to_string(chunks) + ";");
-               } else {
-                 c.line("const int64_t " + bR + "=0, " + chR + "=0, " + hR +
-                        "=0;");
-               }
-               return llvm::Error::success();
-             });
-
-  addEnterRule(p, MojoHostGroupedBounds::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               int64_t oSt =
-                   view.attrOfType<IntegerAttr>("offsets_stride").getInt();
-               std::string ptr = view.operand(2).str();
-               std::string g = view.operand(1).str();
-               c.line("const int64_t " + view.result(0).str() + " = (" +
-                      view.operand(0).str() + ") + ((const int32_t*)(" + ptr +
-                      "))[(" + g + ")*" + std::to_string(oSt) + "LL];");
-               c.line("const int64_t " + view.result(1).str() +
-                      " = ((const int32_t*)(" + ptr + "))[((" + g + ")+1)*" +
-                      std::to_string(oSt) + "LL];");
-               return llvm::Error::success();
-             });
-
-  addEnterRule(p, MojoHostRouteCoords::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               std::string r = view.operand(0).str(),
-                           end = view.operand(1).str(),
-                           col = view.operand(2).str();
-               std::string dstR = view.result(0).str(),
-                           srcR = view.result(1).str(),
-                           RR = view.result(2).str(),
-                           CR = view.result(3).str();
-               if (view.attrOfType<BoolAttr>("routed").getValue()) {
-                 int64_t rSt =
-                     view.attrOfType<IntegerAttr>("routes_stride").getInt();
-                 int64_t mult =
-                     view.attrOfType<IntegerAttr>("multiplicity").getInt();
-                 c.line("const int64_t " + dstR + " = ((const int32_t*)(" +
-                        view.operand(3).str() + "))[(" + r + ")*" +
-                        std::to_string(rSt) + "LL], " + srcR + " = " + dstR +
-                        " / " + std::to_string(mult) + "LL;");
-               } else {
-                 c.line("const int64_t " + dstR + " = " + r + ", " + srcR +
-                        " = " + r + ";");
-               }
-               c.line("const int64_t " + RR + " = (" + end + ")-(" + r +
-                      ") < mr ? (" + end + ")-(" + r + ") : mr, " + CR +
-                      " = N-(" + col + ") < nr ? N-(" + col + ") : nr;");
                return llvm::Error::success();
              });
 

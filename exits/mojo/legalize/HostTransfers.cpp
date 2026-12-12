@@ -12,6 +12,7 @@ using namespace mlir;
 using namespace intentdsl::rowmojo;
 
 namespace {
+
 struct LowerPanelInvoke : OpConversionPattern<intentdsl::cpu::PanelInvoke> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(intentdsl::cpu::PanelInvoke op, OpAdaptor args,
@@ -105,7 +106,6 @@ struct MatrixPackingTarget {
   using Address = MojoHostPtrOffset;
   using Load = MojoHostLoadScalar;
   using Store = MojoHostStoreElementOp;
-  using Span = MojoHostSpanOp;
   using Dialect = RowMojoDialect;
 
   static void addPackingPrimitives(RewritePatternSet &patterns, TypeConverter &types) {
@@ -167,82 +167,8 @@ struct MatrixPackingTarget {
     return rw.create<MojoHostFor>(loc, lo, hi, step).getBody();
   }
 
-  static void replaceElement(ConversionPatternRewriter &rw,
-                             intentdsl::cpu::PanelElement op,
-                             intentdsl::cpu::PanelElement::Adaptor args) {
-    rw.replaceOpWithNewOp<MojoHostElemOp>(
-        op, args.getOperands(), op.getOpAttr(), op.getElemBytesAttr(),
-        op.getDstTypeAttr(), op.getSrcTypeAttr(), DenseI64ArrayAttr{});
-  }
 };
 
-struct LowerHostSpan : OpConversionPattern<MojoHostSpanOp> {
-  using OpConversionPattern::OpConversionPattern;
-
-  LogicalResult matchAndRewrite(MojoHostSpanOp op, OpAdaptor operands,
-                                ConversionPatternRewriter &rw) const override {
-    StringRef instruction = llvm::StringSwitch<StringRef>(op.getOp())
-        .Case("memcpy", MojoHostCopySpanOp::getOperationName())
-        .Case("zero", MojoHostZeroSpanOp::getOperationName())
-        .Case("widen_bf16", MojoHostWidenBf16SpanOp::getOperationName())
-        .Case("widen_f16", MojoHostWidenF16SpanOp::getOperationName())
-        .Case("widen_transpose_bf16", MojoHostWidenTransposeBf16SpanOp::getOperationName())
-        .Case("widen_transpose_f16", MojoHostWidenTransposeF16SpanOp::getOperationName())
-        .Case("pack_transpose_u16", MojoHostPackTransposeU16SpanOp::getOperationName())
-        .Case("decode_quant_block_lhs", MojoHostDecodeLhsSpanOp::getOperationName())
-        .Case("decode_quant_block_rhs", MojoHostDecodeRhsSpanOp::getOperationName())
-        .Default({});
-    if (instruction.empty())
-      return rw.notifyMatchFailure(op, "unknown host span operation");
-    OperationState state(op.getLoc(), instruction);
-    state.addOperands(operands.getArgs());
-    if (instruction == MojoHostDecodeLhsSpanOp::getOperationName() ||
-        instruction == MojoHostDecodeRhsSpanOp::getOperationName()) {
-      if (!op.getParamsAttr() || !op.getFormatAttr())
-        return rw.notifyMatchFailure(op, "quantized span requires format and panel parameters");
-      state.addAttribute("params", op.getParamsAttr());
-      state.addAttribute("format", op.getFormatAttr());
-    } else if (instruction == MojoHostCopySpanOp::getOperationName() ||
-               instruction == MojoHostZeroSpanOp::getOperationName()) {
-      state.addAttribute("elem_bytes", op.getElemBytesAttr());
-    }
-    rw.create(state);
-    rw.eraseOp(op);
-    return success();
-  }
-};
-struct LowerHostElement : OpConversionPattern<MojoHostElemOp> {
-  using OpConversionPattern::OpConversionPattern;
-
-  LogicalResult matchAndRewrite(MojoHostElemOp op, OpAdaptor operands,
-                                ConversionPatternRewriter &rw) const override {
-    StringRef kind = op.getOp();
-    if (kind == "assign" && operands.getArgs().size() == 3)
-      kind = "store";
-    StringRef instruction = llvm::StringSwitch<StringRef>(kind)
-        .Case("assign", MojoHostCopyElementOp::getOperationName())
-        .Case("store", MojoHostStoreElementOp::getOperationName())
-        .Case("expand_bf", MojoHostExpandBf16ElementOp::getOperationName())
-        .Case("expand_f16", MojoHostExpandF16ElementOp::getOperationName())
-        .Case("memcpy", MojoHostCopyBytesOp::getOperationName())
-        .Case("decode_mx8", MojoHostDecodeMx8ElementOp::getOperationName())
-        .Case("dot4_quad", MojoHostPackDot4QuadOp::getOperationName())
-        .Default({});
-    if (instruction.empty())
-      return rw.notifyMatchFailure(op, "unknown host element operation");
-
-    OperationState state(op.getLoc(), instruction);
-    state.addOperands(operands.getArgs());
-    for (StringRef name : {"dst_type", "src_type", "strides"})
-      if (auto attr = op->getAttr(name))
-        state.addAttribute(name, attr);
-    if (kind == "memcpy")
-      state.addAttribute("elem_bytes", op.getElemBytesAttr());
-    rw.create(state);
-    rw.eraseOp(op);
-    return success();
-  }
-};
 struct LowerHostAllocation : OpConversionPattern<MojoHostAlloc> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -276,9 +202,6 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   for (StringRef op : {HostWorkerOk::getOperationName(),
                        HostPointerValid::getOperationName(),
                        HostContinueIf::getOperationName(),
-                       HostTileCoordinates::getOperationName(),
-                       HostGroupedBounds::getOperationName(),
-                       HostRouteCoordinates::getOperationName(),
                        BrgemmScratchAcquire::getOperationName(),
                        BrgemmScratchRelease::getOperationName(),
                        BrgemmContextBegin::getOperationName(),
@@ -296,9 +219,6 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
                  LowerPackingPrimitive<HostWorkerOk, MojoHostThrOk>,
                  LowerPackingPrimitive<HostPointerValid, MojoHostPtrValid>,
                  LowerPackingPrimitive<HostContinueIf, MojoHostGuardContinue>,
-                 LowerPackingPrimitive<HostTileCoordinates, MojoHostTileCoords>,
-                 LowerPackingPrimitive<HostGroupedBounds, MojoHostGroupedBounds>,
-                 LowerPackingPrimitive<HostRouteCoordinates, MojoHostRouteCoords>,
                  LowerPackingPrimitive<BrgemmScratchAcquire, MojoHostThreadScratchAlloc>,
                  LowerPackingPrimitive<BrgemmScratchRelease, MojoHostThreadScratchFree>,
                  LowerPackingPrimitive<BrgemmContextBegin, MojoHostBrgemmCtxDecl>,
@@ -331,15 +251,13 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   intentdsl::cpu::registerHostPacking<MatrixPackingTarget>(unit, gate, "mojo@realized");
   intentdsl::cpu::registerHostWorkspace<MatrixPackingTarget>(unit, gate,
                                                              "mojo@realized");
-  gate.illegalOps.insert(MojoHostSpanOp::getOperationName().str());
-  gate.illegalOps.insert(MojoHostElemOp::getOperationName().str());
   compilerinfra::PatternContribution pattern;
   pattern.name = "host-transfers";
   pattern.at = "mojo@realized";
   pattern.kind = compilerinfra::PatternKind::Conversion;
   pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                         const compilerinfra::TargetProfile &) {
-    patterns.add<LowerHostSpan, LowerHostElement, LowerHostAllocation>(
+    patterns.add<LowerHostAllocation>(
         patterns.getContext());
   };
   pattern.dynamicOps = {

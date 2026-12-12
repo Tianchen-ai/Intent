@@ -2,8 +2,11 @@
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/EmitC/IR/EmitC.h"
+#include "compilerinfra/Terminal.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 
 namespace intentdsl::cpu {
@@ -147,24 +150,77 @@ Value HostBuilder::loadIndex(Value basePtr, Value idx, Type elemTy) {
   return load(basePtr, idx, elemTy, b.getIndexType());
 }
 
-void HostBuilder::span(StringRef opKind, ValueRange args, int64_t eb,
-                       ArrayRef<int64_t> params, Attribute fmtAttr) {
-  b.create<PanelSpan>(loc, args, b.getStringAttr(opKind), b.getI64IntegerAttr(eb),
-                      params.empty() ? DenseI64ArrayAttr{} : b.getDenseI64ArrayAttr(params),
-                      dyn_cast_or_null<StringAttr>(fmtAttr));
+// The host C ABI accepts ordinary pointers. Strided coordinates are resolved
+// before crossing this boundary, including the offset of derived views.
+void registerHostCalls(compilerinfra::TerminalPrinter &printer) {
+  printer.operations[memref::ExtractAlignedPointerAsIndexOp::getOperationName().str()] =
+      compilerinfra::PrintRule::format("const uintptr_t $r0 = (uintptr_t)$0;");
+  auto call = emitc::CallOpaqueOp::getOperationName();
+  printer.allowEnumStringAttr(call, "callee",
+      {"memcpy", "memset", "widen_f16_span", "widen_bf16_span",
+       "widen_transpose_f16_panel", "widen_transpose_bf16_panel", "pack_transpose_u16_panel",
+       "intent_decode_block_lhs_row_mxfp4", "intent_decode_block_rhs_panel_mxfp4"});
+  printer.operations[call.str()] = compilerinfra::PrintRule::format("{callee}($operands);");
+  printer.operations[emitc::CastOp::getOperationName().str()] = compilerinfra::PrintRule::local(
+      [](const compilerinfra::LocalOpView &op, compilerinfra::PrintPoint point,
+         compilerinfra::PrintContext &out) -> llvm::Error {
+        if (point != compilerinfra::PrintPoint::Enter)
+          return llvm::Error::success();
+        auto ptr = dyn_cast<emitc::PointerType>(op.resultType(0));
+        auto element = ptr ? dyn_cast<emitc::OpaqueType>(ptr.getPointee()) : emitc::OpaqueType{};
+        if (!element || element.getValue() != "void")
+          return llvm::createStringError("host call expects a C void pointer");
+        out.line("void *" + op.result(0).str() + " = (void *)(uintptr_t)(" + op.operand(0).str() + ");");
+        return llvm::Error::success();
+      });
 }
 
-void HostBuilder::element(StringRef opKind, Value dstPtr, Value dstIdx,
-                          Type dstTy, Value srcPtr, Value srcIdx, Type srcTy,
-                          int64_t eb) {
-  b.create<PanelElement>(loc, ValueRange{dstPtr, dstIdx, srcPtr, srcIdx},
-                         b.getStringAttr(opKind), b.getI64IntegerAttr(eb),
-                         TypeAttr::get(dstTy), TypeAttr::get(srcTy));
+Value HostBuilder::cPointer(Value source) {
+  if (auto view = source.getDefiningOp<memref::ReinterpretCastOp>()) {
+    Value base = view.getSource();
+    while (auto parent = base.getDefiningOp<memref::ReinterpretCastOp>())
+      base = parent.getSource();
+    auto offset = getValueOrCreateConstantIndexOp(b, loc, view.getMixedOffsets().front());
+    source = address(view.getType().getElementType(), false, base, offset);
+  }
+  if (isa<MemRefType>(source.getType()))
+    source = b.create<memref::ExtractAlignedPointerAsIndexOp>(loc, source);
+  else if (isa<LLVM::LLVMPointerType>(source.getType())) {
+    Value bits = b.create<LLVM::PtrToIntOp>(loc, b.getI64Type(), source);
+    source = b.create<arith::IndexCastUIOp>(loc, b.getIndexType(), bits);
+  }
+  auto pointer = emitc::PointerType::get(emitc::OpaqueType::get(b.getContext(), "void"));
+  return b.create<emitc::CastOp>(loc, pointer, source);
 }
 
-void HostBuilder::copyElement(Value dstPtr, Value srcPtr, int64_t eb) {
-  b.create<PanelElement>(loc, ValueRange{dstPtr, srcPtr}, b.getStringAttr("memcpy"),
-                         b.getI64IntegerAttr(eb), TypeAttr{}, TypeAttr{});
+void HostBuilder::call(StringRef callee, ValueRange args) {
+  b.create<emitc::CallOpaqueOp>(loc, TypeRange{}, callee, args);
+}
+
+void HostBuilder::span(StringRef callee, ValueRange args, int64_t bytes) {
+  SmallVector<Value> operands(args);
+  operands[0] = cPointer(args[0]);
+  if (callee == "memset")
+    operands.insert(operands.begin() + 1, index(0));
+  else
+    operands[1] = cPointer(args[1]);
+  if ((callee == "memcpy" || callee == "memset") && bytes != 1)
+    operands.back() = mul(operands.back(), index(bytes));
+  call(callee, operands);
+}
+
+void HostBuilder::element(Type dstTy, Value dstPtr, Value dstIdx,
+                          Type srcTy, Value srcPtr, Value srcIdx) {
+  Value source = address(srcTy, true, srcPtr, srcIdx);
+  // LLVM integer values carry raw bits, including unsigned ABI storage.
+  auto scalar = [&](Type type) -> Type {
+    if (auto integer = dyn_cast<IntegerType>(type))
+      return b.getIntegerType(integer.getWidth());
+    return type;
+  };
+  Value value = b.create<LLVM::LoadOp>(loc, scalar(srcTy), source);
+  Value target = address(dstTy, false, dstPtr, dstIdx);
+  b.create<LLVM::StoreOp>(loc, convertMatrixElement(b, loc, value, scalar(dstTy)), target);
 }
 
 Value HostBuilder::allocate(Value count, Type elemTy, int64_t wsSlot,

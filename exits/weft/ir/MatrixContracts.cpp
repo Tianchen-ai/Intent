@@ -505,7 +505,6 @@ void registerWeftMatrixContracts(Unit &u) {
 void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
                                  bool isRvv, bool packedBfloat, int64_t vectorRegisters) {
   m.independentPackingTeams = true;
-  m.testGridColumnCount = true;
   m.nativePanelProduct = !isRvv;
   m.f32OuterRegisters = 16;
   if (!isRvv)

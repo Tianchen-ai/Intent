@@ -464,21 +464,26 @@ struct Mask : OpRewritePattern<vector::CreateMaskOp> {
   }
 };
 
+} // namespace
+
 Value slice(OpBuilder &b, Location loc, Value view, ValueRange indices,
-            bool wholeAxis, Type type, bool admit) {
+            unsigned remainingAxes, Type valueType, bool admit) {
+  auto layout = cast<WeftType>(view.getType());
+  auto dims = layout.getDims().take_back(remainingAxes);
+  auto axes = layout.getAxes().take_back(remainingAxes);
+  auto element = layout.getElementType();
+  auto sliceType = WeftType::getSlice(b.getContext(), element, dims, axes);
+  if (admit && !valueType)
+    valueType = dims.empty() ? element : WeftType::getValue(b.getContext(), element, dims, axes);
   SmallVector<Value> operands{view};
   llvm::append_range(operands, indices);
   SmallVector<Attribute> selectors(indices.size(), b.getStringAttr("index"));
-  if (wholeAxis)
-    selectors.push_back(b.getStringAttr("all"));
-  auto viewType = cast<WeftType>(view.getType());
-  auto sliceType = WeftType::getSlice(
-      b.getContext(), viewType.getElementType(),
-      wholeAxis ? viewType.getDims().take_back() : ArrayRef<int64_t>(),
-      wholeAxis ? viewType.getAxes().take_back() : ArrayRef<int64_t>());
-  return b.create<TaskSliceOp>(loc, admit ? type : sliceType, operands,
+  selectors.append(remainingAxes, b.getStringAttr("all"));
+  return b.create<TaskSliceOp>(loc, admit ? valueType : sliceType, operands,
                               b.getArrayAttr(selectors), sliceType, admit);
 }
+
+namespace {
 
 // Owner projection keeps the source operand types until host-access
 // legalization. Open the bridge to the already materialized ABI view.
