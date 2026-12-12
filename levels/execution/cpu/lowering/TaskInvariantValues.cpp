@@ -14,6 +14,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/OperationSupport.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/RegionUtils.h"
@@ -66,6 +67,68 @@ DenseSet<Value> immutableOwnerViews(func::FuncOp fn, Operation &task,
 }
 
 namespace {
+// For a fold over [lo, i + 1), the previous iteration already computed the
+// state at i. Clone just the last point, retaining the original arithmetic
+// and publication, including any rounding between them.
+struct CarryGrowingPrefix : OpRewritePattern<scf::ForOp> {
+  CarryGrowingPrefix(MLIRContext *ctx, const CallFacts &facts)
+      : OpRewritePattern(ctx), facts(facts) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp loop, PatternRewriter &rw) const override {
+    auto space = dyn_cast<OrderedOwnerSpace>(loop->getParentOp());
+    auto folds = loop.getBody()->getOps<scf::ForOp>();
+    if (!space || loop.getNumResults() || !llvm::hasSingleElement(folds))
+      return failure();
+    auto fold = *folds.begin();
+    auto end = fold.getUpperBound().getDefiningOp<arith::AddIOp>();
+    if (fold.getNumResults() != 1 ||
+        !fold.getResult(0).getType().isIntOrFloat() || !end ||
+        end.getLhs() != loop.getInductionVar() || !matchPattern(end.getRhs(), m_One()) ||
+        fold.getLowerBound() != loop.getLowerBound() ||
+        !matchPattern(fold.getStep(), m_One()) || !matchPattern(loop.getStep(), m_One()) ||
+        !loop.isDefinedOutsideOfLoop(fold.getInitArgs().front()))
+      return failure();
+    auto fn = loop->getParentOfType<func::FuncOp>();
+    if (!ownerTask(fn))
+      return failure();
+    SetVector<Value> captures;
+    getUsedValuesDefinedAbove(fold.getRegion(), captures);
+    if (llvm::any_of(captures, [&](Value v) { return !loop.isDefinedOutsideOfLoop(v); }))
+      return rw.notifyMatchFailure(fold, "fold body depends on the prefix endpoint");
+    auto immutable = immutableOwnerViews(fn, *space->getParentOp(), *space, facts);
+    for (Operation &op : fold.getBody()->without_terminator()) {
+      if (auto load = dyn_cast<memref::LoadOp>(op); load && immutable.contains(load.getMemref()))
+        continue;
+      if (op.getNumRegions() || !isMemoryEffectFree(&op))
+        return rw.notifyMatchFailure(fold, "prefix reads must be invariant across publications");
+    }
+    rw.setInsertionPoint(loop);
+    auto scan = rw.create<scf::ForOp>(
+        loop.getLoc(), loop.getLowerBound(), loop.getUpperBound(), loop.getStep(),
+        fold.getInitArgs(), [&](OpBuilder &b, Location loc, Value iv, ValueRange state) {
+          IRMapping map;
+          map.map(loop.getInductionVar(), iv);
+          map.map(fold.getInductionVar(), iv);
+          map.map(fold.getRegionIterArgs(), state);
+          for (Operation &op : loop.getBody()->without_terminator()) {
+            if (&op != fold.getOperation()) {
+              b.clone(op, map);
+              continue;
+            }
+            for (Operation &point : fold.getBody()->without_terminator())
+              b.clone(point, map);
+            Value next = fold.getBody()->getTerminator()->getOperand(0);
+            map.map(fold.getResult(0), map.lookupOrDefault(next));
+          }
+          b.create<scf::YieldOp>(loc, map.lookup(fold.getResult(0)));
+        });
+    scan->setAttrs(loop->getAttrs());
+    rw.eraseOp(loop);
+    return success();
+  }
+  const CallFacts &facts;
+};
+
 // Reuse an immutable point stream across dependent reductions and writeback.
 // A native packet stays in SSA. A wider row is staged once per owner.
 void retainRowValues(func::FuncOp fn, Operation &space,
@@ -632,6 +695,14 @@ struct TaskInvariantValues
   }
 };
 } // namespace
+
+void addGrowingPrefixPattern(RewritePatternSet &patterns,
+                             const compilerinfra::TargetProfile &profile) {
+  auto *machine = profile.services.get<RowMachine>();
+  auto *facts = profile.services.get<CallFacts>();
+  if (machine && machine->scalarizesMaskedReads && facts)
+    patterns.add<CarryGrowingPrefix>(patterns.getContext(), *facts);
+}
 
 void addTaskInvariantValuesPass(OpPassManager &pm,
                                 const compilerinfra::TargetProfile &profile) {

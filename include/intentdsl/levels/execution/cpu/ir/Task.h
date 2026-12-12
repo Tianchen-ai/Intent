@@ -72,7 +72,7 @@ struct RowMachine {
   bool materializeMatrixScores = false;
   bool vectorPrivateTransfers = false;
   bool maskedContiguousLoads = false;
-  bool preferScalarSegmentGathers = false;
+  bool scalarizesMaskedReads = false;
   bool boundWidening = false;
   bool integerNarrowCarry = false;
   int64_t wideningPanel =
