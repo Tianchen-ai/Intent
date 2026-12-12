@@ -1085,8 +1085,7 @@ struct Element {
     if (!init || init->getName().getStringRef() != "kir.constant")
       return {};
     auto ident = init->getAttrOfType<FloatAttr>("value");
-    if (!ident || !ident.getValue().isPosZero() || !add ||
-        add->hasAttr("fastmath") || add->hasAttr("denormal-fp-math"))
+    if (!ident || !ident.getValue().isPosZero() || !permitsReassociatedCombine(add))
       return {};
     SmallVector<Coords, 2> prefixes;
     for (Value v : mul->getOperands()) {
