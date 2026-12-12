@@ -232,16 +232,8 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
       }
       return false;
     }
-    if (auto div = dyn_cast<arith::DivFOp>(bop)) {
-      if (!inSubBlock && vecF32.contains(div.getLhs()) && okS(div.getRhs())) {
-        vecF32.insert(div.getResult());
-        sites.push_back(&bop);
-        return true;
-      }
-      return false;
-    }
-    if ((fnName == "arith.addf" || fnName == "arith.subf" ||
-         fnName == "arith.mulf") &&
+    if ((isa<arith::AddFOp, arith::SubFOp, arith::MulFOp>(bop) ||
+         (!inSubBlock && isa<arith::DivFOp>(bop))) &&
         bop.getResult(0).getType().isF32()) {
       Value u0 = bop.getOperand(0), u1 = bop.getOperand(1);
       if ((vecF32.contains(u0) && vecF32.contains(u1)) ||
