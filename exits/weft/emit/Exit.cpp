@@ -227,6 +227,8 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
     caps->wideningPanel = v;
   }
   caps->boundWidening = isRvv;
+  // Masked lookup currently extracts and reinserts each lane in this exit.
+  caps->preferScalarSegmentGathers = isRvv;
   caps->ownerVectorLanes = caps->narrowOwnerVectorLanes = isRvv ? 8 : 16;
   caps->ownerStreamGrainLimit = 65536;
   caps->rankOneOwnerSlices = true;

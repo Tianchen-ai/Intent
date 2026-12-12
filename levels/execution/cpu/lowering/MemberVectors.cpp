@@ -463,6 +463,10 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
       if (guarded && count && *count < 2 * width &&
           !machine.maskedContiguousLoads)
         return reject(&op, "a short guarded range would scalarize memory in every strip");
+      if (machine.preferScalarSegmentGathers && loop->hasAttr("cpu.segment_member") &&
+          !plan.full && !plan.reductions.empty() && !indices.empty() &&
+          plan.lane(indices.back()) == Lane::Varying)
+        return reject(&op, "a masked segment gather would reconstruct the reduction vector lane by lane");
       // Transfers and gathers vary only along the last dimension. Stores
       // require a ramp so distinct lanes cannot publish to the same element.
       if ((!uniform || write) &&
