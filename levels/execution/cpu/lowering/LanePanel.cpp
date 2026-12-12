@@ -117,7 +117,6 @@ void tileLiveLanes(OpBuilder &b, Location loc, Value rows, Value columns,
     if (full)
       bound = b.create<arith::SubIOp>(loc, columnCount, constIdx(b, loc, width - 1));
     auto loop = b.create<scf::ForOp>(loc, begin, bound, stride);
-    loop->setAttr("cpu.panel_tail", b.getBoolAttr(full));
     b.setInsertionPoint(loop.getBody()->getTerminator());
     apply(row, loop.getInductionVar(), width);
     b.setInsertionPoint(rowLoop.getBody()->getTerminator());
@@ -181,7 +180,6 @@ scf::ForOp LanePanel::reductionLoop(Value lo, Value hi, Value step, ValueRange i
       [](OpBuilder &bodyBuilder, Location loc, Value, ValueRange carries) {
         bodyBuilder.create<scf::YieldOp>(loc, carries);
       });
-  loop->setAttr("cpu.panel_reduction", b.getUnitAttr());
   return loop;
 }
 
@@ -210,9 +208,7 @@ void LanePanel::publishGrid(ValueRange results, VectorType type, int64_t rows,
     for (int64_t v = 0; v < vectors; ++v) {
       Value column = columnBase ? addOffset(b, loc, columnBase, v * width)
                                 : constIdx(b, loc, v * width);
-      Value result = b.create<PanelAccumulatorRead>(
-          loc, type, results[r * vectors + v]).getValue();
-      publish(result, row, column, width);
+      publish(results[r * vectors + v], row, column, width);
     }
   }
 }
@@ -291,7 +287,7 @@ void LanePanel::packedDot() {
       }
       for (int64_t m = 0; m < rows; ++m)
         accs[m * vectors + v] =
-            b.create<PanelAccumulatorInit>(loc, accumulator, corr, 16);
+            corr ? corr : b.create<arith::ConstantOp>(loc, accumulator, b.getZeroAttr(accumulator)).getResult();
     }
     Value c0 = constIdx(b, loc, 0), kBound = constIdx(b, loc, K),
           step = constIdx(b, loc, kStep);
@@ -319,9 +315,7 @@ void LanePanel::packedDot() {
                     loc, u8Vec64Ty, panelViews[0], ValueRange{rCoord, kIv},
                     access).getValue();
       for (int64_t v = 0; v < vectors; ++v) {
-        Value slot = kLoop.getRegionIterArgs()[m * vectors + v];
-        Value cur =
-            b.create<PanelAccumulatorRead>(loc, accumulator, slot)->getResult(0);
+        Value cur = kLoop.getRegionIterArgs()[m * vectors + v];
         Value upd;
         if (usesBf16Dot) {
           auto n = b.getAffineDimExpr(0), k = b.getAffineDimExpr(1);
@@ -346,8 +340,7 @@ void LanePanel::packedDot() {
           native->setAttr(implNamedAttr.getName(), implAttr);
           upd = native;
         }
-        next[m * vectors + v] = b.create<PanelAccumulatorUpdate>(
-            loc, accumulator, slot, upd);
+        next[m * vectors + v] = upd;
       }
     }
     kLoop.getBody()->getTerminator()->setOperands(next);
@@ -377,11 +370,8 @@ void LanePanel::simdFma() {
                           Value rBase, Value cBase, Block *targetBb) {
     b.setInsertionPoint(targetBb->getTerminator());
     auto accVecTy = VectorType::get({w}, accType);
-    SmallVector<Value> accs(rows * vectors);
-    for (int64_t r = 0; r < rows; ++r)
-      for (int64_t v = 0; v < vectors; ++v)
-        accs[r * vectors + v] =
-            b.create<PanelAccumulatorInit>(loc, accVecTy, Value{}, w);
+    Value zero = b.create<arith::ConstantOp>(loc, accVecTy, b.getZeroAttr(accVecTy));
+    SmallVector<Value> accs(rows * vectors, zero);
 
     Value c0 = constIdx(b, loc, 0), kTotal = constIdx(b, loc, K),
           kStep = constIdx(b, loc, depth), c1 = constIdx(b, loc, 1);
@@ -409,7 +399,7 @@ void LanePanel::simdFma() {
           b, loc, views[1].element, w, panelViews[1], {kIv, cCoord},
           laneAccess(b, views[1].strides, views[1].strides[1],
                      {K, N}, {0}, {1}));
-      bVecs[v] = b.create<PanelVectorCast>(loc, accVecTy, raw, w, false);
+      bVecs[v] = convertMatrixElement(b, loc, raw, accVecTy);
     }
     bool contigLhsRows = w > 1 && rows >= 2 && (rows & (rows - 1)) == 0 &&
                          views[0].strides[0] == 1 &&
@@ -418,27 +408,32 @@ void LanePanel::simdFma() {
     if (contigLhsRows) {
       Value aRawCol = readLanes(b, loc, views[0].element, rows, panelViews[0],
                                 {rBase, kIv}, laneAccess(b, views[0].strides));
-      aColVec = b.create<PanelVectorCast>(
-          loc, VectorType::get({rows}, accType), aRawCol, rows, false);
+      aColVec = convertMatrixElement(b, loc, aRawCol, VectorType::get({rows}, accType));
     }
     for (int64_t r = 0; r < rows; ++r) {
       Value aVec;
       if (contigLhsRows) {
-        aVec = b.create<PanelBroadcastLane>(loc, accVecTy, aColVec, w, r);
+        aVec = b.create<vector::ShuffleOp>(loc, aColVec, aColVec, SmallVector<int64_t>(w, r));
       } else {
         Value rCoord = addOffset(b, loc, rBase, r);
         Value aSca = readLanes(b, loc, views[0].element, 1, panelViews[0],
                                {rCoord, kIv}, laneAccess(b, views[0].strides));
-        aVec = b.create<PanelVectorCast>(loc, accVecTy, aSca, w, true);
+        aVec = b.create<vector::BroadcastOp>(loc, accVecTy,
+            convertMatrixElement(b, loc, b.create<vector::ExtractOp>(loc, aSca, 0), accType));
       }
       for (int64_t v = 0; v < vectors; ++v) {
-        Value slot = kLoop.getRegionIterArgs()[r * vectors + v];
-        Value cur = b.create<PanelAccumulatorRead>(loc, accVecTy, slot)->getResult(0);
-        auto upd = b.create<PanelFma>(loc, accVecTy, cur, aVec, bVecs[v], isInt,
-                                      views[0].strides, views[1].strides);
-        upd->setAttr(implNamedAttr.getName(), implAttr);
-        next[r * vectors + v] = b.create<PanelAccumulatorUpdate>(
-            loc, accVecTy, slot, upd);
+        Value acc = kLoop.getRegionIterArgs()[r * vectors + v];
+        Value sum;
+        if (isInt) {
+          Value mul = b.create<arith::MulIOp>(loc, aVec, bVecs[v]);
+          sum = b.create<arith::AddIOp>(loc, acc, mul);
+        } else {
+          sum = b.create<vector::FMAOp>(loc, aVec, bVecs[v], acc);
+        }
+        sum.getDefiningOp()->setAttr(implNamedAttr.getName(), implAttr);
+        sum.getDefiningOp()->setAttr("cpu.lhs_strides", b.getDenseI64ArrayAttr(views[0].strides));
+        sum.getDefiningOp()->setAttr("cpu.rhs_strides", b.getDenseI64ArrayAttr(views[1].strides));
+        next[r * vectors + v] = sum;
       }
     }
     kLoop.getBody()->getTerminator()->setOperands(next);

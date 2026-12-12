@@ -1050,7 +1050,7 @@ def test_mojo_ragged_column_panel(tmp_path):
             ir = compiler.compile(source, exit="mojo", through="mojo@realized", text=True).decode()
             package, _ = compiler.compile_measured(source, exit="mojo")
     # Full-height tiles keep reusing RHS lanes on the partial column panel.
-    tiles = [line for line in ir.splitlines() if '"mojo_row.if_full_tile"' in line]
+    tiles = [line for line in ir.splitlines() if "cpu.panel_full_tile" in line]
     assert len(tiles) == 2
     artifact = tmp_path / "panel.cimeas"
     artifact.write_bytes(package)

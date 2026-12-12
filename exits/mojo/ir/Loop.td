@@ -18,20 +18,12 @@ def MojoPanelFn : RowInst<"panel_fn",[SingleBlock, IsolatedFromAbove]> {
   let arguments=(ins ArrayAttr:$param_dtypes, BoolAttr:$uses_brgemm, BoolAttr:$uses_round_bf16, BoolAttr:$uses_vnni, BoolAttr:$uses_stack, OptionalAttr<DenseI64ArrayAttr>:$tile_bounds);
   let regions=(region AnyRegion:$body);
 }
-def MojoIfFullTile : RowInst<"if_full_tile",[SingleBlock]> {
-  let arguments=(ins AnyType:$rows_val, AnyType:$cols_val, I64Attr:$rows, I64Attr:$cols, BoolAttr:$check_cols);
-  let regions=(region AnyRegion:$body);
-}
 def MojoForRange : RowInst<"for_range",[SingleBlock]> {
   let arguments=(ins AnyType:$lb, AnyType:$ub, AnyType:$step);
   let regions=(region AnyRegion:$body);
 }
 def MojoWhile : RowInst<"while_state",[SingleBlock]> {
   let arguments=(ins I1:$condition_slot);let regions=(region AnyRegion:$body);
-}
-def MojoWhileLt : RowInst<"while_lt",[SingleBlock]> {
-  let arguments=(ins AnyType:$init, AnyType:$bound, AnyType:$step, BoolAttr:$check_step);
-  let regions=(region AnyRegion:$body);
 }
 def MojoAsInt : RowInst<"as_int"> {
   let arguments=(ins AnyType:$input);
@@ -44,10 +36,6 @@ def MojoAddress : RowInst<"address"> {
 def MojoStackAlloc : RowInst<"stack_alloc"> {
   let arguments=(ins TypeAttr:$dtype, I64Attr:$count, I64Attr:$alignment, OptionalAttr<StrAttr>:$role);
   let results=(outs Index:$buffer);
-}
-def MojoAccDecl : RowInst<"acc_decl"> {
-  let arguments=(ins Variadic<AnyType>:$init, I64Attr:$width);
-  let results=(outs AnyType:$slot);
 }
 def MojoAccRead : RowInst<"acc_read"> {
   let arguments=(ins AnyType:$slot);
@@ -66,10 +54,6 @@ def MojoLoadI32Xor : RowInst<"load_i32_xor"> {
 }
 def MojoLoadBitcastVec : RowInst<"load_bitcast_vec"> {
   let arguments=(ins AnyType:$ptr, Index:$offset, TypeAttr:$scalar_type, I64Attr:$width);
-  let results=(outs AnyType:$value);
-}
-def MojoSplatCast : RowInst<"splat_cast"> {
-  let arguments=(ins AnyType:$input, I64Attr:$width, BoolAttr:$from_scalar);
   let results=(outs AnyType:$value);
 }
 def MojoSplatLane : RowInst<"splat_lane"> {

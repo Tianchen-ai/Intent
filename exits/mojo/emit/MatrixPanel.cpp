@@ -57,24 +57,6 @@ void addPanelRules(TerminalPrinter &p) {
         return llvm::Error::success();
       });
 
-  rules[MojoIfFullTile::getOperationName().str()] = PrintRule::local(
-      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
-        if (at == PrintPoint::Enter) {
-          std::string cond =
-              "Int(" + view.operand(0).str() + ") == " +
-              std::to_string(view.attrOfType<IntegerAttr>("rows").getInt());
-          if (view.attrOfType<BoolAttr>("check_cols").getValue())
-            cond +=
-                " and Int(" + view.operand(1).str() + ") == " +
-                std::to_string(view.attrOfType<IntegerAttr>("cols").getInt());
-          c.line("if " + cond + ":");
-        } else if (at == PrintPoint::BeginBlock) {
-          c.indent++;
-        } else if (at == PrintPoint::EndBlock) {
-          c.indent--;
-        }
-        return llvm::Error::success();
-      });
 
   rules[MojoForRange::getOperationName().str()] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
@@ -98,24 +80,6 @@ void addPanelRules(TerminalPrinter &p) {
           --c.indent;
         return llvm::Error::success();
       });
-  rules[MojoWhileLt::getOperationName().str()] = PrintRule::local(
-      [](const LocalOpView &view, PrintPoint at, PrintContext &c) -> llvm::Error {
-        if (at == PrintPoint::BeginBlock) {
-          const std::string &iv = view.blockArguments()[0];
-          c.line("var " + iv + " = " + view.operand(0).str());
-          if (view.attrOfType<BoolAttr>("check_step").getValue())
-            c.line("while " + iv + " + " + view.operand(2).str() +
-                   " <= " + view.operand(1).str() + ":");
-          else
-            c.line("while " + iv + " < " + view.operand(1).str() + ":");
-          c.indent++;
-        } else if (at == PrintPoint::EndBlock) {
-          const std::string &iv = view.blockArguments()[0];
-          c.line(iv + " += " + view.operand(2).str());
-          c.indent--;
-        }
-        return llvm::Error::success();
-      });
 
   addEnterRule(p, MojoAddress::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
@@ -131,19 +95,6 @@ void addPanelRules(TerminalPrinter &p) {
                                  std::to_string(st) + ")");
                c.line("var " + view.result(0).str() + " = Int(" +
                       llvm::join(terms, " + ") + ")");
-               return llvm::Error::success();
-             });
-
-  addEnterRule(p, MojoAccDecl::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto w = view.attrOfType<IntegerAttr>("width").getInt();
-               if (view.numOperands() > 0)
-                 c.line("var " + view.result(0).str() + " = " +
-                        view.operand(0).str());
-               else
-                 c.line("var " + view.result(0).str() + " = SIMD[" +
-                        mojoDTypeName(view.resultType(0)) + "," +
-                        std::to_string(w) + "](0)");
                return llvm::Error::success();
              });
 
@@ -168,20 +119,6 @@ void addPanelRules(TerminalPrinter &p) {
                         "+lane*" + std::to_string(st) + "]");
                  c.indent--;
                }
-               return llvm::Error::success();
-             });
-
-  addEnterRule(p, MojoSplatCast::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto in = view.operand(0).str(), res = view.result(0).str();
-               std::string dt = mojoDTypeName(view.resultType(0));
-               auto w = view.attrOfType<IntegerAttr>("width").getInt();
-               if (view.attrOfType<BoolAttr>("from_scalar").getValue())
-                 c.line("var " + res + " = SIMD[" + dt + "," +
-                        std::to_string(w) + "](" + in + "[0].cast[" + dt +
-                        "]())");
-               else
-                 c.line("var " + res + " = " + in + ".cast[" + dt + "]()");
                return llvm::Error::success();
              });
 

@@ -485,6 +485,38 @@ struct UnrollShortVectorCopy : OpRewritePattern<Loop> {
   int64_t maxPackets;
 };
 
+// A selected matrix implementation records the physical input layouts on
+// its multiply-accumulate. Retain them for the native contract verifier.
+template<class Op>
+struct NativeMac : OpRewritePattern<Op> {
+  using OpRewritePattern<Op>::OpRewritePattern;
+  LogicalResult matchAndRewrite(Op op, PatternRewriter &rw) const override {
+    auto lhsLayout = op->template getAttrOfType<DenseI64ArrayAttr>("cpu.lhs_strides");
+    auto rhsLayout = op->template getAttrOfType<DenseI64ArrayAttr>("cpu.rhs_strides");
+    auto impl = op->template getAttrOfType<StringAttr>("ci.implementation");
+    if (!lhsLayout || !rhsLayout || !impl)
+      return failure();
+    Value lhs, rhs, prior;
+    constexpr bool integer = std::is_same_v<Op, arith::AddIOp>;
+    if constexpr (integer) {
+      auto mul = op.getRhs().template getDefiningOp<arith::MulIOp>();
+      if (!mul)
+        return failure();
+      lhs = mul.getLhs();
+      rhs = mul.getRhs();
+      prior = op.getLhs();
+    } else {
+      lhs = op.getLhs();
+      rhs = op.getRhs();
+      prior = op.getAcc();
+    }
+    auto native = rw.template replaceOpWithNewOp<MojoSimdFma>(
+        op, prior.getType(), prior, lhs, rhs, rw.getBoolAttr(integer), lhsLayout, rhsLayout);
+    native->setAttr("ci.implementation", impl);
+    return success();
+  }
+};
+
 struct Fma : OpConversionPattern<vector::FMAOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(vector::FMAOp op, OpAdaptor a,
@@ -496,6 +528,15 @@ struct Fma : OpConversionPattern<vector::FMAOp> {
 } // namespace
 
 void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {
+  compilerinfra::PatternContribution panel;
+  panel.name = "matrix-lanes";
+  panel.at = "mojo@realized";
+  panel.kind = compilerinfra::PatternKind::Rewrite;
+  panel.populate = [](RewritePatternSet &patterns, TypeConverter *, const compilerinfra::TargetProfile &) {
+    patterns.add<NativeMac<vector::FMAOp>, NativeMac<arith::AddIOp>,
+                 StridedTransfer<vector::TransferReadOp>, StridedTransfer<vector::TransferWriteOp>>(patterns.getContext());
+  };
+  unit.patterns.push_back({std::move(panel), COMPILERINFRA_SOURCE});
   compilerinfra::PatternContribution packedRowReduction;
   packedRowReduction.name = "packed-row-reduction";
   packedRowReduction.at = "mojo@realized";
@@ -503,8 +544,7 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
   packedRowReduction.populate =
       [](RewritePatternSet &patterns, TypeConverter *,
          const compilerinfra::TargetProfile &) {
-        patterns.add<ReduceRows16, StridedTransfer<vector::TransferReadOp>,
-                     StridedTransfer<vector::TransferWriteOp>>(patterns.getContext());
+        patterns.add<ReduceRows16>(patterns.getContext());
       };
   packedRowReduction.dependentDialects = [](DialectRegistry &r) {
     r.insert<RowMojoDialect, vector::VectorDialect>();

@@ -55,8 +55,7 @@ struct ForRange : OpConversionPattern<scf::ForOp> {
 
   LogicalResult matchAndRewrite(scf::ForOp op, OpAdaptor a,
                                 ConversionPatternRewriter &rw) const override {
-    if (op->hasAttr("cpu.host_packing") || op->hasAttr("cpu.host_worksharing") ||
-        op->hasAttr("cpu.panel_reduction"))
+    if (op->hasAttr("cpu.host_packing") || op->hasAttr("cpu.host_worksharing"))
       return failure();
     auto loc = op.getLoc();
     SmallVector<Value> slots;

@@ -335,73 +335,6 @@ struct MojoOwnerFnBoundsModel
   }
 };
 
-struct MojoWhileLtBoundsModel
-    : public compilerinfra::IndexedRegionOpInterface::ExternalModel<
-          MojoWhileLtBoundsModel, MojoWhileLt> {
-  LogicalResult getRegionArgBounds(Operation *op, BlockArgument arg,
-                                   compilerinfra::RegionIndexBounds &out) const {
-    if (op->getNumRegions() != 1 || !op->getRegion(0).hasOneBlock() ||
-        arg.getOwner() != &op->getRegion(0).front() ||
-        arg.getArgNumber() != 0 || op->getNumOperands() < 3)
-      return failure();
-    out = compilerinfra::RegionIndexBounds{};
-    out.dynamicLower = op->getOperand(0);
-    out.dynamicUpperExclusive = op->getOperand(1);
-    out.dynamicStep = op->getOperand(2);
-    return success();
-  }
-};
-
-struct MojoWhileLtRangeModel
-    : public InferIntRangeInterface::ExternalModel<MojoWhileLtRangeModel,
-                                                   MojoWhileLt> {
-  void inferResultRanges(Operation *op, ArrayRef<ConstantIntRanges> argRanges,
-                         SetIntRangeFn setResultRanges) const {
-    intrange::detail::defaultInferResultRangesFromOptional(
-        cast<InferIntRangeInterface>(op), argRanges, setResultRanges);
-  }
-  void inferResultRangesFromOptional(Operation *op,
-                                     ArrayRef<IntegerValueRange> argRanges,
-                                     SetIntLatticeFn setResultRanges) const {
-    if (op->getNumRegions() == 0 || op->getRegion(0).empty() ||
-        op->getRegion(0).front().getNumArguments() < 1)
-      return;
-    Value iv = op->getRegion(0).front().getArgument(0);
-    unsigned bw = ConstantIntRanges::getStorageBitwidth(iv.getType());
-    if (bw == 0)
-      return;
-    if (argRanges.size() < 3 || argRanges[0].isUninitialized() ||
-        argRanges[1].isUninitialized() || argRanges[2].isUninitialized()) {
-      setResultRanges(iv, ConstantIntRanges::maxRange(bw));
-      return;
-    }
-    const auto &lbR = argRanges[0].getValue();
-    const auto &ubR = argRanges[1].getValue();
-    const auto &stR = argRanges[2].getValue();
-    APInt lbLo = lbR.smin().sextOrTrunc(bw);
-    APInt lbHi = lbR.smax().sextOrTrunc(bw);
-    APInt ubHi = ubR.smax().sextOrTrunc(bw);
-    APInt stLo = stR.smin().sextOrTrunc(bw);
-    APInt stHi = stR.smax().sextOrTrunc(bw);
-    if (lbLo.isNegative() || !stLo.isStrictlyPositive()) {
-      setResultRanges(iv, ConstantIntRanges::maxRange(bw));
-      return;
-    }
-    if (ubHi.sle(lbLo)) {
-      APInt clampHi = llvm::APIntOps::smax(lbLo, lbHi);
-      setResultRanges(iv, ConstantIntRanges(lbLo, clampHi, lbLo, clampHi));
-      return;
-    }
-    APInt one(bw, 1, /*isSigned=*/true);
-    APInt hi = ubHi - one;
-    if (lbLo == lbHi && stLo == stHi) {
-      APInt trips = (ubHi - one - lbLo).sdiv(stLo);
-      hi = lbLo + trips * stLo;
-    }
-    setResultRanges(iv, ConstantIntRanges(lbLo, hi, lbLo, hi));
-  }
-};
-
 bool flattenMojoLinearTerms(Operation *op, int64_t scale,
                             SmallVectorImpl<Value> &coords,
                             SmallVectorImpl<int64_t> &strides,
@@ -720,10 +653,6 @@ void intentdsl::rowmojo::RowMojoDialect::initialize() {
   MojoPanelFn::attachInterface<MojoPanelFnBoundsModel>(*ctx);
   MojoOwnerFn::attachInterface<AllRegionsBranchModel<MojoOwnerFn>>(*ctx);
   MojoOwnerFn::attachInterface<MojoOwnerFnBoundsModel>(*ctx);
-  MojoIfFullTile::attachInterface<AllRegionsBranchModel<MojoIfFullTile>>(*ctx);
-  MojoWhileLt::attachInterface<AllRegionsBranchModel<MojoWhileLt>>(*ctx);
-  MojoWhileLt::attachInterface<MojoWhileLtBoundsModel>(*ctx);
-  MojoWhileLt::attachInterface<MojoWhileLtRangeModel>(*ctx);
   MojoIf::attachInterface<AllRegionsBranchModel<MojoIf>>(*ctx);
   MojoForRange::attachInterface<AllRegionsBranchModel<MojoForRange>>(*ctx);
   MojoForRange::attachInterface<MojoForRangeLoopModel>(*ctx);

@@ -250,18 +250,6 @@ def Cpu_PanelEncoding : AttrDef<Cpu_Dialect, "PanelEncoding"> {
 def Cpu_PanelAssume : Inst<"panel_assume"> {
   let arguments = (ins Index:$value, Index:$bound, BoolAttr:$upper);
 }
-def Cpu_PanelAccumulatorInit : Inst<"panel_accumulator_init"> {
-  let arguments = (ins Optional<AnyFixedVectorOfNonZeroRank>:$init, I64Attr:$width);
-  let results = (outs AnyFixedVectorOfNonZeroRank:$value);
-}
-def Cpu_PanelAccumulatorRead : Inst<"panel_accumulator_read", [Pure]> {
-  let arguments = (ins AnyFixedVectorOfNonZeroRank:$accumulator);
-  let results = (outs AnyFixedVectorOfNonZeroRank:$value);
-}
-def Cpu_PanelAccumulatorUpdate : Inst<"panel_accumulator_update", [Pure]> {
-  let arguments = (ins AnyFixedVectorOfNonZeroRank:$accumulator, AnyFixedVectorOfNonZeroRank:$value);
-  let results = (outs AnyFixedVectorOfNonZeroRank:$next);
-}
 def Cpu_PanelLoadDot4Lhs : Inst<"panel_load_dot4_lhs"> {
   let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates,
                        Cpu_PanelLaneAccess:$lanes);
@@ -272,21 +260,9 @@ def Cpu_PanelLoadBitcast : Inst<"panel_load_bitcast"> {
                        Cpu_PanelLaneAccess:$lanes, TypeAttr:$scalar_type);
   let results = (outs AnyFixedVectorOfNonZeroRank:$value);
 }
-def Cpu_PanelVectorCast : Inst<"panel_vector_cast", [Pure]> {
-  let arguments = (ins AnyFixedVectorOfNonZeroRank:$input, I64Attr:$width, BoolAttr:$from_scalar);
-  let results = (outs AnyFixedVectorOfNonZeroRank:$value);
-}
-def Cpu_PanelBroadcastLane : Inst<"panel_broadcast_lane", [Pure]> {
-  let arguments = (ins AnyFixedVectorOfNonZeroRank:$input, I64Attr:$width, I64Attr:$lane);
-  let results = (outs AnyFixedVectorOfNonZeroRank:$value);
-}
-def Cpu_PanelFma : Inst<"panel_fma", [Pure]> {
-  let arguments = (ins AnyFixedVectorOfNonZeroRank:$acc, AnyFixedVectorOfNonZeroRank:$lhs, AnyFixedVectorOfNonZeroRank:$rhs,
-                       BoolAttr:$is_int, DenseI64ArrayAttr:$lhs_strides,
-                       DenseI64ArrayAttr:$rhs_strides);
-  let results = (outs AnyFixedVectorOfNonZeroRank:$result);
-}
 def Cpu_PanelDot4 : Inst<"panel_dot4", [Pure]> {
+  let description = [{The VNNI engine consumes unsigned shifted LHS bytes and signed
+    packed RHS groups of four with the plan's column-sum correction.}];
   let arguments = (ins AnyFixedVectorOfNonZeroRank:$acc, AnyFixedVectorOfNonZeroRank:$lhs, AnyFixedVectorOfNonZeroRank:$rhs,
                        DenseI64ArrayAttr:$lhs_strides, StrAttr:$rhs_packing,
                        I64Attr:$rhs_panel_width, I64Attr:$k_extent);

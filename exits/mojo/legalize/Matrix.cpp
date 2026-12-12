@@ -90,131 +90,6 @@ struct LowerCheckPanelStatus
   }
 };
 
-struct LowerFullPanel : OpConversionPattern<scf::IfOp> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(scf::IfOp op, OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    auto shape = op->getAttrOfType<DenseI64ArrayAttr>("cpu.panel_full_tile");
-    if (!shape || shape.size() != 2 || op.getNumResults() ||
-        !op.getElseRegion().empty())
-      return failure();
-    Value condition = args.getCondition();
-    auto both = condition.getDefiningOp<arith::AndIOp>();
-    auto bound = [](Value value, int64_t extent) -> arith::CmpIOp {
-      auto equal = value.getDefiningOp<arith::CmpIOp>();
-      if (!equal || equal.getPredicate() != arith::CmpIPredicate::eq)
-        return {};
-      auto constant = equal.getRhs().getDefiningOp<arith::ConstantIntOp>();
-      return constant && constant.value() == extent ? equal : arith::CmpIOp{};
-    };
-    auto rows = bound(both ? both.getLhs() : condition, shape[0]);
-    auto columns = both ? bound(both.getRhs(), shape[1]) : arith::CmpIOp{};
-    if (!rows || (both && !columns))
-      return failure();
-    auto lowered = rw.create<MojoIfFullTile>(
-        op.getLoc(), rows.getLhs(), columns ? columns.getLhs() : rows.getLhs(),
-        shape[0], shape[1], bool(columns));
-    intentdsl::cpu::detail::movePackingBody<MojoEnd>(rw, op.getThenRegion(),
-                                                     lowered.getBody());
-    auto eraseComparison = [&](arith::CmpIOp compare) {
-      if (compare && compare->hasOneUse()) {
-        Operation *constant = compare.getRhs().getDefiningOp();
-        bool eraseConstant = constant->hasOneUse();
-        rw.eraseOp(compare);
-        if (eraseConstant)
-          rw.eraseOp(constant);
-      }
-    };
-    if (!both || both->hasOneUse()) {
-      if (both)
-        rw.eraseOp(both);
-      eraseComparison(rows);
-      eraseComparison(columns);
-    }
-    rw.eraseOp(op);
-    return success();
-  }
-};
-
-struct LowerPanelTail : OpConversionPattern<scf::ForOp> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(scf::ForOp op, OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    auto fullStep = op->getAttrOfType<BoolAttr>("cpu.panel_tail");
-    if (!fullStep || op.getNumResults())
-      return failure();
-    Value limit = args.getUpperBound();
-    arith::SubIOp peeled;
-    if (fullStep.getValue()) {
-      peeled = limit.getDefiningOp<arith::SubIOp>();
-      auto step = args.getStep().getDefiningOp<arith::ConstantIndexOp>();
-      auto excluded = peeled ? peeled.getRhs().getDefiningOp<arith::ConstantIndexOp>()
-                             : arith::ConstantIndexOp{};
-      if (!step || !excluded || excluded.value() + 1 != step.value())
-        return failure();
-      limit = peeled.getLhs();
-    }
-    auto lowered = rw.create<MojoWhileLt>(op.getLoc(), args.getLowerBound(),
-                                           limit, args.getStep(), fullStep);
-    intentdsl::cpu::detail::movePackingBody<MojoEnd>(rw, op.getRegion(),
-                                                     lowered.getBody());
-    if (peeled && peeled->hasOneUse()) {
-      Operation *excluded = peeled.getRhs().getDefiningOp();
-      bool eraseExcluded = excluded->hasOneUse();
-      rw.eraseOp(peeled);
-      if (eraseExcluded)
-        rw.eraseOp(excluded);
-    }
-    rw.eraseOp(op);
-    return success();
-  }
-};
-
-struct LowerPanelReduction : OpConversionPattern<scf::ForOp> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(scf::ForOp op, OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    if (!op->hasAttr("cpu.panel_reduction"))
-      return failure();
-    auto yield = cast<scf::YieldOp>(op.getBody()->getTerminator());
-    for (auto [carried, next] : llvm::zip_equal(op.getRegionIterArgs(),
-                                               yield.getResults())) {
-      if (next == carried)
-        continue;
-      auto update = next.getDefiningOp<intentdsl::cpu::PanelAccumulatorUpdate>();
-      if (update && update.getAccumulator() == carried)
-        continue;
-      auto inner = next.getDefiningOp<scf::ForOp>();
-      if (!inner || !inner->hasAttr("cpu.panel_reduction") ||
-          inner.getInitArgs()[cast<OpResult>(next).getResultNumber()] != carried)
-        return rw.notifyMatchFailure(op, "panel reduction must update its own carry");
-    }
-    Location loc = op.getLoc();
-    auto loop = rw.create<MojoForRange>(
-        loc, args.getLowerBound(), args.getUpperBound(), args.getStep());
-    auto *body = rw.createBlock(&loop.getBody(), {}, {rw.getIndexType()}, {loc});
-    SmallVector<Value> blockArgs{body->getArgument(0)};
-    llvm::append_range(blockArgs, args.getInitArgs());
-    rw.inlineBlockBefore(op.getBody(), body, body->end(), blockArgs);
-    rw.setInsertionPoint(body->getTerminator());
-    rw.replaceOpWithNewOp<MojoEnd>(body->getTerminator());
-    rw.replaceOp(op, args.getInitArgs());
-    return success();
-  }
-};
-
-struct LowerPanelAccumulatorUpdate
-    : OpConversionPattern<intentdsl::cpu::PanelAccumulatorUpdate> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelAccumulatorUpdate op,
-                                OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    rw.create<MojoAccWrite>(op.getLoc(), args.getAccumulator(), args.getValue());
-    rw.replaceOp(op, args.getAccumulator());
-    return success();
-  }
-};
-
 template <typename Access>
 Value lowerPanelOffset(Access op, typename Access::Adaptor args,
                        ConversionPatternRewriter &rw) {
@@ -247,12 +122,8 @@ struct LowerPanelAccess : OpConversionPattern<Access> {
 
 void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
   using namespace intentdsl::cpu;
-  for (StringRef op : {PanelAccumulatorInit::getOperationName(),
-                       PanelAccumulatorRead::getOperationName(),
-                       PanelAccumulatorUpdate::getOperationName(),
-                       PanelLoadDot4Lhs::getOperationName(), PanelLoadBitcast::getOperationName(),
-                       PanelVectorCast::getOperationName(), PanelBroadcastLane::getOperationName(),
-                       PanelFma::getOperationName(), PanelDot4::getOperationName(),
+  for (StringRef op : {
+                       PanelLoadDot4Lhs::getOperationName(), PanelLoadBitcast::getOperationName(), PanelDot4::getOperationName(),
                        PanelReturn::getOperationName()})
     gate.illegalOps.insert(op.str());
   PatternContribution panel;
@@ -263,18 +134,11 @@ void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
                       const TargetProfile &) {
     using intentdsl::cpu::detail::LowerPackingPrimitive;
     patterns.add<
-        PanelStack, LowerPanelReduction, LowerPanelAccumulatorUpdate,
-        LowerPackingPrimitive<PanelAccumulatorInit, MojoAccDecl>,
-        LowerPackingPrimitive<PanelAccumulatorRead, MojoAccRead>,
+        PanelStack,
         LowerPanelAccess<PanelLoadDot4Lhs>, LowerPanelAccess<PanelLoadBitcast>,
-        LowerPackingPrimitive<PanelVectorCast, MojoSplatCast>,
-        LowerPackingPrimitive<PanelBroadcastLane, MojoSplatLane>,
-        LowerPackingPrimitive<PanelFma, MojoSimdFma>,
         LowerPackingPrimitive<PanelDot4, MojoVnniDot4>,
         LowerPackingPrimitive<PanelReturn, MojoPanelReturn>>(
         *types, patterns.getContext());
-    patterns.add<LowerFullPanel, LowerPanelTail>(*types, patterns.getContext(),
-                                               PatternBenefit(2));
   };
   unit.patterns.push_back({std::move(panel), COMPILERINFRA_SOURCE});
   gate.illegalOps.insert(intentdsl::cpu::PanelBrgemm::getOperationName().str());

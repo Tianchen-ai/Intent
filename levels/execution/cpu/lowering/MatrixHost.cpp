@@ -112,6 +112,41 @@ MemRefType PanelParameter::type() const {
   return MemRefType::get(shape, element, StridedLayoutAttr::get(element.getContext(), 0, strides));
 }
 
+// Matrix arithmetic uses signless integer SSA. Signedness on an ABI
+// element selects the extending/converting op.
+Value convertMatrixElement(OpBuilder &b, Location loc, Value value, Type result) {
+  if (value.getType() == result)
+    return value;
+  Type src = getElementTypeOrSelf(value.getType()), dst = getElementTypeOrSelf(result);
+  bool unsignedInput = src.isUnsignedInteger();
+  if (auto integer = dyn_cast<IntegerType>(src); integer && !integer.isSignless()) {
+    Type signless = b.getIntegerType(integer.getWidth());
+    if (auto shaped = dyn_cast<ShapedType>(value.getType()))
+      signless = shaped.clone(signless);
+    value = b.create<UnrealizedConversionCastOp>(loc, signless, value).getResult(0);
+  }
+  if (value.getType() == result)
+    return value;
+  if (isa<IntegerType>(src)) {
+    if (isa<FloatType>(dst))
+      return unsignedInput ? Value(b.create<arith::UIToFPOp>(loc, result, value))
+                           : Value(b.create<arith::SIToFPOp>(loc, result, value));
+    return unsignedInput ? Value(b.create<arith::ExtUIOp>(loc, result, value))
+                         : Value(b.create<arith::ExtSIOp>(loc, result, value));
+  }
+  if (isa<IntegerType>(dst))
+    return b.create<arith::FPToSIOp>(loc, result, value);
+  if (dst.getIntOrFloatBitWidth() > src.getIntOrFloatBitWidth())
+    return b.create<arith::ExtFOp>(loc, result, value);
+  if (src.getIntOrFloatBitWidth() == dst.getIntOrFloatBitWidth()) {
+    Type wide = b.getF32Type();
+    if (auto shaped = dyn_cast<ShapedType>(result))
+      wide = shaped.clone(wide);
+    value = b.create<arith::ExtFOp>(loc, wide, value);
+  }
+  return b.create<arith::TruncFOp>(loc, result, value);
+}
+
 namespace {
 Type panelArgumentElement(func::FuncOp fn, Value source) {
   Type element = cast<MemRefType>(source.getType()).getElementType();
@@ -350,41 +385,6 @@ void assumePanelShape(OpBuilder &b, Location loc, Operation &domain,
   }
 }
 
-// Matrix arithmetic uses signless integer SSA. Signedness on an ABI
-// element selects the extending/converting op.
-Value convertElement(OpBuilder &b, Location loc, Value value, Type result) {
-  if (value.getType() == result)
-    return value;
-  Type src = getElementTypeOrSelf(value.getType()), dst = getElementTypeOrSelf(result);
-  bool unsignedInput = src.isUnsignedInteger();
-  if (auto integer = dyn_cast<IntegerType>(src); integer && !integer.isSignless()) {
-    Type signless = b.getIntegerType(integer.getWidth());
-    if (auto shaped = dyn_cast<ShapedType>(value.getType()))
-      signless = shaped.clone(signless);
-    value = b.create<UnrealizedConversionCastOp>(loc, signless, value).getResult(0);
-  }
-  if (value.getType() == result)
-    return value;
-  if (isa<IntegerType>(src)) {
-    if (isa<FloatType>(dst))
-      return unsignedInput ? Value(b.create<arith::UIToFPOp>(loc, result, value))
-                           : Value(b.create<arith::SIToFPOp>(loc, result, value));
-    return unsignedInput ? Value(b.create<arith::ExtUIOp>(loc, result, value))
-                         : Value(b.create<arith::ExtSIOp>(loc, result, value));
-  }
-  if (isa<IntegerType>(dst))
-    return b.create<arith::FPToSIOp>(loc, result, value);
-  if (dst.getIntOrFloatBitWidth() > src.getIntOrFloatBitWidth())
-    return b.create<arith::ExtFOp>(loc, result, value);
-  if (src.getIntOrFloatBitWidth() == dst.getIntOrFloatBitWidth()) {
-    Type wide = b.getF32Type();
-    if (auto shaped = dyn_cast<ShapedType>(result))
-      wide = shaped.clone(wide);
-    value = b.create<arith::ExtFOp>(loc, wide, value);
-  }
-  return b.create<arith::TruncFOp>(loc, result, value);
-}
-
 Value rowSubview(OpBuilder &b, Location loc, Value source, Value row, Value columns) {
   auto type = cast<MemRefType>(source.getType());
   auto zero = b.getIndexAttr(0), one = b.getIndexAttr(1);
@@ -489,11 +489,11 @@ void materializeSoftwarePanel(OpBuilder &b, Location loc, Block &body,
       [&](OpBuilder &b, Location loc, Value k, ValueRange accumulators) {
         Value right = b.create<bufferization::ToTensorOp>(
             loc, rowCarrier(rhs), rowSubview(b, loc, panels[1], k, columns));
-        Value bWide = convertElement(b, loc, right, vector);
+        Value bWide = convertMatrixElement(b, loc, right, vector);
         SmallVector<Value, 2> next;
         for (auto [r, acc] : llvm::zip_equal(rowCoordinates, accumulators)) {
           Value left = b.create<memref::LoadOp>(loc, panels[0], ValueRange{r, k});
-          Value aWide = convertElement(b, loc, left, accumulator);
+          Value aWide = convertMatrixElement(b, loc, left, accumulator);
           Value scale = b.create<tensor::SplatOp>(loc, aWide, vector, dynamicColumns);
           if (isa<FloatType>(accumulator)) {
             Value product = b.create<arith::MulFOp>(loc, bWide, scale);
@@ -600,8 +600,8 @@ static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
   Type element = left.element.isInteger(8) ? Type(b.getI32Type())
                                                      : Type(b.getF32Type());
   if (!brgemm && !packedReduction && left.element.isInteger(8)) {
-    a = convertElement(b, loc, a, panelCarrier(left, element));
-    c = convertElement(b, loc, c, panelCarrier(right, element));
+    a = convertMatrixElement(b, loc, a, panelCarrier(left, element));
+    c = convertMatrixElement(b, loc, c, panelCarrier(right, element));
   }
   auto reductionAxes = packedReduction ? b.getDenseI64ArrayAttr({3, 4})
                                         : b.getDenseI64ArrayAttr({3});
@@ -1043,7 +1043,7 @@ Value MatrixEpilogue::apply(
     } else {
       auto convert = cast<MatrixConvertMatrix>(op);
       Type result = carrier(convert.getResult().getType().getElementType());
-      value = convertElement(b, loc, value, result);
+      value = convertMatrixElement(b, loc, value, result);
     }
   }
   return value;

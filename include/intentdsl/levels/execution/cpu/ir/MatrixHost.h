@@ -52,6 +52,7 @@ void addMatrixHostRequirements(mlir::OperationState &, MatrixExecutable);
 mlir::LogicalResult tileRegisterContraction(
     mlir::Block &panel, mlir::Value lhs, mlir::Value rhs, int64_t depthTile,
     llvm::function_ref<void(mlir::OpBuilder &, mlir::Value, mlir::Value)> publishRow);
+mlir::Value convertMatrixElement(mlir::OpBuilder &, mlir::Location, mlir::Value, mlir::Type);
 void materializeLanePanel(mlir::OpBuilder &, mlir::Operation &domain,
                           llvm::ArrayRef<PanelParameter>, mlir::Block &body);
 void bindMatrixBody(mlir::OpBuilder &, mlir::Region &, mlir::ValueRange args);
