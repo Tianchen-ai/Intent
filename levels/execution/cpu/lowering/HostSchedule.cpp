@@ -342,10 +342,15 @@ LogicalResult MatrixHostSchedule::build(bool independentPacking,
   bool usePlan = kernel == MatrixPanelKernel::PreparedBrgemm;
   Value routedTailBuffer;
   constexpr int64_t tailSlot = 3;
-  if (routed && matrixBF16)
+  if (routed && (matrixBF16 || matrixEngine(domain) == MatrixEngine::RegisterFma)) {
+    Type storage = matrixBF16 ? Type(b.getIntegerType(16, false))
+                              : views.front().element;
     routedTailBuffer = host.allocate(
-        host.mul(workersVal, host.index(mr * K)), b.getIntegerType(16, false),
-        tailSlot, "heap", 2, std::nullopt, workspace.heapBuffers, workspace.heapSlots);
+        host.mul(workersVal, host.index(mr * views.front().strides.front())),
+        storage, tailSlot, "heap",
+        storage.getIntOrFloatBitWidth() / 8, std::nullopt, workspace.heapBuffers,
+        workspace.heapSlots);
+  }
   if (usePlan)
     prepareBrgemm();
 
@@ -434,7 +439,6 @@ LogicalResult MatrixHostSchedule::build(bool independentPacking,
 
 void MatrixHostSchedule::emitOwnedTiles(const std::optional<StreamedTile> &streamed,
                                         Value routedTailBuffer, bool independentPacking) {
-  Type u16Ty = b.getIntegerType(16, false);
   auto guardStatus = [&] {
     if (independentPacking) {
       auto pending = b.create<HostErrorPending>(loc, b.getI1Type());
@@ -569,6 +573,9 @@ void MatrixHostSchedule::emitOwnedTiles(const std::optional<StreamedTile> &strea
                           b.getDenseI64ArrayAttr(flatStrides), b.getBoolAttr(bool(handle)));
   };
   if (routedTailBuffer) {
+    auto workspace = routedTailBuffer.getDefiningOp<PanelWorkspaceAcquire>();
+    Type storage = workspace.getElement();
+    int64_t bytes = workspace.getElementBytes();
     Block *dispatch = b.getInsertionBlock();
     Value full = host.cmp(arith::CmpIPredicate::eq, vRows, mr_v);
     host.enter(host.guard(full));
@@ -576,12 +583,14 @@ void MatrixHostSchedule::emitOwnedTiles(const std::optional<StreamedTile> &strea
     host.enter(dispatch);
     host.enter(host.guard(host.logicalNot(full)));
     Value worker = b.create<HostThreadId>(loc, b.getIndexType());
-    Value scratch = host.address(u16Ty, false, routedTailBuffer,
-                                 host.mul(worker, host.index(mr * K)));
-    Value live = host.mul(vRows, K_v);
-    host.span("memcpy", {scratch, slotPtrs[0], live}, 2);
-    Value padding = host.address(u16Ty, false, scratch, live);
-    host.span("memset", {padding, host.mul(host.sub(mr_v, vRows), K_v)}, 2);
+    int64_t pitch = views.front().strides.front();
+    Value rowStride = pitch == K ? K_v : host.index(pitch);
+    Value scratch = host.address(storage, false, routedTailBuffer,
+                                 host.mul(worker, host.index(mr * pitch)));
+    Value live = host.mul(vRows, rowStride);
+    host.span("memcpy", {scratch, slotPtrs[0], live}, bytes);
+    Value padding = host.address(storage, false, scratch, live);
+    host.span("memset", {padding, host.mul(host.sub(mr_v, vRows), rowStride)}, bytes);
     callPanel(scratch, mr_v);
     host.enter(dispatch);
   } else {

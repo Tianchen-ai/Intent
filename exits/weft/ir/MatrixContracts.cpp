@@ -545,6 +545,7 @@ void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
       m.addContract(r, c, d, v, "exits/weft", "weft-f32-panel-fma",
                     "native-panels", "f32");
       m.contracts.back().registerFma = true;
+      m.contracts.back().supportsRoutedRegisterFma = true;
     }
   }
 }

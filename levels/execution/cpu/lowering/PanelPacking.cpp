@@ -175,7 +175,10 @@ void PackingLoop::gatherRows() {
   Value row = host.div(safe, multiplicity);
   if (wide) {
     Value src = host.address(u16Ty, true, source, host.mul(row, host.index(st[1 - ak])));
-    Value dst = host.address(f32Ty, false, dstBuf, host.mul(ordinal, K_v));
+    Value stride = K_v;
+    if (auto attr = pop->getAttrOfType<IntegerAttr>("row_stride"); attr && attr.getInt() != K)
+      stride = host.index(attr.getInt());
+    Value dst = host.address(f32Ty, false, dstBuf, host.mul(ordinal, stride));
     auto *loop = host.loop(z0, K_v, c1);
     host.enter(loop);
     Value k = loop->getArgument(0);

@@ -159,6 +159,14 @@ void nativePanelCost(compilerinfra::Unit &u) {
                      effRows * t[1] * 5.0);
           if (registerFma)
             arrayCopyBytes = 0.0;
+          if (registerFma && g->routed) {
+            // An expert contributes at most one partial panel per contiguous
+            // interval. Its live FP32 rows are copied and the rest zero-filled.
+            double blocks = intentdsl::cpu::matrixRowBlocks(*g, t[0]);
+            double tailFraction = std::min(1.0, g->batches / blocks);
+            arrayCopyBytes = tailFraction * 2.0 * t[0] * g->k * sizeof(float);
+            e.terms["estimated_routed_tail_copy_bytes"] = {arrayCopyBytes, "B"};
+          }
 
           double inLoopWiden =
               !inF32 ? double(g->k) * (columns + effRows) *

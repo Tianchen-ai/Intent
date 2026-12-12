@@ -58,7 +58,9 @@ static bool validContractPacking(Operation &dot, StringRef kind,
                                  const MatrixImplementation &impl,
                                  int64_t packCode) {
   if (impl.registerFma)
-    return kind == "contract" && inType == "f16" && packCode == 3;
+    return kind == "contract" && packCode == 3 &&
+           (inType == "f16" || (inType == "bf16" && impl.supportsRoutedRegisterFma &&
+                                kir::contractRoutes(dot)));
   if (kind == "q4k_dot")
     return impl.dtype == "q4k" && packCode == 0;
   if (kind == "quant_contract") {
@@ -140,12 +142,15 @@ static llvm::Error checkContractPreconditions(Operation &region,
         "VNNI dot4 requires K>0, K%4==0, N%tile_n==0, unit LHS K stride, and "
         "direct i32 accumulation");
   bool isBrgemm = impl.brgemm;
-  if (impl.registerFma &&
-      (g->m <= 0 || g->n <= 0 || g->k <= 0 || g->m % impl.rows ||
-       g->n % impl.cols || g->grouped || g->routed ||
-       !cast<MemRefType>(dot.getOperand(1).getType()).getElementType().isF16()))
-    return llvm::createStringError(
-        "register FMA panel requires complete rectangular FP16 input tiles");
+  if (impl.registerFma) {
+    bool padded = g->routed && impl.supportsRoutedRegisterFma;
+    auto rhs = cast<MemRefType>(dot.getOperand(1).getType()).getElementType();
+    if (g->m <= 0 || g->n <= 0 || g->k <= 0 || g->n % impl.cols ||
+        (!padded && (g->m % impl.rows || g->grouped || g->routed)) ||
+        !(rhs.isF16() || (padded && rhs.isBF16())))
+      return llvm::createStringError(
+          "register FMA needs complete FP32-packed panels or padded routed rows");
+  }
   if (int64_t limit = impl.arrayElementThreshold) {
     int64_t rows = g->routed ? impl.rows : std::min(g->m, impl.rows);
     int64_t cols = std::min(g->n, impl.cols);
@@ -652,7 +657,8 @@ void matrixTasks(Unit &u) {
                   b.getI32IntegerAttr(static_cast<int32_t>(impl.panelKernel)));
       if (impl.registerFma)
         op->setAttr("cpu.register_fma", b.getUnitAttr());
-      staticRoutedRows = g->routed && impl.arrayElementThreshold > 0;
+      staticRoutedRows = g->routed &&
+                         (impl.arrayElementThreshold > 0 || impl.supportsRoutedRegisterFma);
       if (impl.rhsPanelColumns)
         op->setAttr("cpu.rhs_panel_columns", b.getI64IntegerAttr(impl.rhsPanelColumns));
       if (impl.brgemm) {

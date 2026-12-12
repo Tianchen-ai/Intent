@@ -49,6 +49,7 @@ struct MatrixImplementation {
   bool acceptsWidenedInput = true;
   int64_t arrayElementThreshold = 0;
   bool registerFma = false;
+  bool supportsRoutedRegisterFma = false;
   MatrixEngine engine = MatrixEngine::Software;
   MatrixPanelKernel panelKernel = MatrixPanelKernel::WholeTile;
   MatrixEngine selectedEngine() const {

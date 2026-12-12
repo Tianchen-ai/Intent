@@ -223,8 +223,8 @@ LogicalResult PanelViews::inputs(MatrixContract contract) {
   bool pack32 = pack == "vnni-pack32-panels";
   if (routed) {
     a.storage = PanelStorage::Members;
-    a.origin = {{PanelCoord::Row, k}};
-    a.strides = {k, 1};
+    a.origin = {{PanelCoord::Row, geometry.lhsRowStride}};
+    a.strides = {geometry.lhsRowStride, 1};
   } else if (widen) {
     a.storage = PanelStorage::Left;
     a.origin.clear();
@@ -729,7 +729,8 @@ PackedPanelGeometry planPackedPanelGeometry(Operation &domain, Operation &dot) {
   auto attr = domain.getAttrOfType<StringAttr>("cpu.packing");
   StringRef packing = attr ? attr.getValue() : StringRef{};
   PackedPanelGeometry geometry{depth, depth, 1};
-  if (packing == "f32-panels-per-call" && !domain.hasAttr("cpu.route_storage"))
+  if (packing == "f32-panels-per-call" &&
+      (!domain.hasAttr("cpu.route_storage") || matrixEngine(domain) == MatrixEngine::RegisterFma))
     geometry.lhsRowStride = paddedLhsPanelStride(depth);
   if (packing == "signed-dot4-panels") {
     // A packed RHS tile ends with one 32-bit correction per output column.

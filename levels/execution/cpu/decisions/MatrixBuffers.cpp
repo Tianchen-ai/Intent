@@ -301,12 +301,13 @@ void PanelPacking::gather() {
   int64_t bytes = wide ? 4 : (aTy.getIntOrFloatBitWidth() / 8);
   auto outSlot = cast<BlockArgument>(domain.getOperand(0)).getArgNumber();
   int64_t mult = fn.getArgAttrOfType<DenseI64ArrayAttr>(outSlot, "cpu.shape")[1];
-  Value members = allocBuf("heap", clampCount(M, K), bytes, "routed-lhs",
+  Value members = allocBuf("heap", clampCount(M, geometry.lhsRowStride), bytes, "routed-lhs",
                            wide ? Type(f32Ty) : aTy);
   emitPrep({a, kir::contractOffsets(dot), kir::contractRoutes(dot), members},
            wide ? "gather-widen-routed-lhs-f32" : "gather-routed-lhs",
            {rw.getNamedAttr("lhs_k", dot.getAttr("lhs_k")),
-            rw.getNamedAttr("multiplicity", rw.getI64IntegerAttr(mult))});
+            rw.getNamedAttr("multiplicity", rw.getI64IntegerAttr(mult)),
+            rw.getNamedAttr("row_stride", rw.getI64IntegerAttr(geometry.lhsRowStride))});
 }
 } // namespace
 
