@@ -124,16 +124,8 @@ def MojoCheckStatus : RowInst<"check_status"> {
 def MojoPanelReturn : RowInst<"panel_return"> {
   let arguments=(ins I32Attr:$code);
 }
-def MojoEpilogueAdd : RowInst<"epilogue_add"> {
-  let arguments=(ins AnyType:$lhs, AnyType:$rhs);
-  let results=(outs AnyType:$result);
-}
 def MojoEpilogueRoundBf16 : RowInst<"epilogue_round_bf16"> {
   let arguments=(ins AnyType:$input, I64Attr:$width);
-  let results=(outs AnyType:$result);
-}
-def MojoEpilogueCast : RowInst<"epilogue_cast"> {
-  let arguments=(ins AnyType:$input);
   let results=(outs AnyType:$result);
 }
 def MojoIf : RowInst<"if"> {

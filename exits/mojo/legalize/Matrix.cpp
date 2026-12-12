@@ -5,6 +5,7 @@
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "compilerinfra/Assembly.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "intentdsl/levels/algorithm/kir/ir/Matrix.h"
 #include "compilerinfra/Proofs.h"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
@@ -33,38 +34,33 @@ using namespace intentdsl::rowmojo;
 TerminalPrinter mojoTerminalPrinter();
 
 namespace {
-struct LowerPanelAdd : OpConversionPattern<intentdsl::cpu::PanelAdd> {
+bool roundsPanelBf16(Operation *op) {
+  auto type = dyn_cast<VectorType>(op->getResult(0).getType());
+  return type && type.getElementType().isBF16() && op->getParentOfType<MojoPanelFn>();
+}
+
+struct LowerPanelRoundBf16 : OpConversionPattern<arith::TruncFOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelAdd op, OpAdaptor args,
+  LogicalResult matchAndRewrite(arith::TruncFOp op, OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<MojoEpilogueAdd>(op, op.getType(),
-                                          args.getLhs(), args.getRhs());
+    if (!roundsPanelBf16(op))
+      return failure();
+    auto vector = cast<VectorType>(op.getType());
+    rw.replaceOpWithNewOp<MojoEpilogueRoundBf16>(op, vector, args.getIn(), vector.getDimSize(0));
     return success();
   }
 };
 
-struct LowerPanelRoundBf16 : OpConversionPattern<intentdsl::cpu::PanelConvert> {
+struct PanelStack : OpConversionPattern<memref::AllocaOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelConvert op, OpAdaptor args,
+  LogicalResult matchAndRewrite(memref::AllocaOp op, OpAdaptor,
                                 ConversionPatternRewriter &rw) const override {
-    if (!op.getRoundBf16())
+    auto type = op.getType();
+    if (!op->getParentOfType<MojoPanelFn>() || !type.hasStaticShape() ||
+        !type.getLayout().isIdentity() || !op.getAlignment())
       return failure();
-    auto vector = dyn_cast<VectorType>(op.getType());
-    if (!vector || vector.getRank() != 1 || !vector.getElementType().isBF16())
-      return rw.notifyMatchFailure(op, "BF16 rounding requires a lane vector");
-    rw.replaceOpWithNewOp<MojoEpilogueRoundBf16>(
-        op, op.getType(), args.getInput(), vector.getDimSize(0));
-    return success();
-  }
-};
-
-struct LowerPanelConvert : OpConversionPattern<intentdsl::cpu::PanelConvert> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelConvert op, OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    if (op.getRoundBf16())
-      return failure();
-    rw.replaceOpWithNewOp<MojoEpilogueCast>(op, op.getType(), args.getInput());
+    rw.replaceOpWithNewOp<MojoStackAlloc>(op, rw.getIndexType(), type.getElementType(),
+                                          type.getNumElements(), *op.getAlignment(), StringAttr{});
     return success();
   }
 };
@@ -235,21 +231,8 @@ struct LowerPanelAccess : OpConversionPattern<Access> {
   LogicalResult matchAndRewrite(Access op, typename Access::Adaptor args,
                                 ConversionPatternRewriter &rw) const override {
     using namespace intentdsl::cpu;
-    if constexpr (std::is_same_v<Access, PanelRead> ||
-                  std::is_same_v<Access, PanelWrite>) {
-      if (!op.getLanesAttr())
-        return rw.notifyMatchFailure(op, "expected a lane access");
-    }
     Value offset = lowerPanelOffset(op, args, rw);
-    if constexpr (std::is_same_v<Access, PanelWrite>) {
-      auto width = cast<VectorType>(op.getValue().getType()).getNumElements();
-      rw.replaceOpWithNewOp<MojoStoreVec>(op, args.getView(), offset,
-          args.getValue(), width, op.getLanesAttr().getLaneStride());
-    } else if constexpr (std::is_same_v<Access, PanelRead>) {
-      auto width = cast<VectorType>(op.getType()).getNumElements();
-      rw.replaceOpWithNewOp<MojoLoadVec>(op, op.getType(), args.getView(),
-          offset, width, op.getLanesAttr().getLaneStride());
-    } else if constexpr (std::is_same_v<Access, PanelLoadBitcast>) {
+    if constexpr (std::is_same_v<Access, PanelLoadBitcast>) {
       auto width = cast<VectorType>(op.getType()).getNumElements();
       rw.replaceOpWithNewOp<MojoLoadBitcastVec>(
           op, op.getType(), args.getView(), offset, op.getScalarType(), width);
@@ -264,11 +247,9 @@ struct LowerPanelAccess : OpConversionPattern<Access> {
 
 void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
   using namespace intentdsl::cpu;
-  for (StringRef op : {PanelAccumulatorBuffer::getOperationName(),
-                       PanelAccumulatorInit::getOperationName(),
+  for (StringRef op : {PanelAccumulatorInit::getOperationName(),
                        PanelAccumulatorRead::getOperationName(),
                        PanelAccumulatorUpdate::getOperationName(),
-                       PanelRead::getOperationName(), PanelWrite::getOperationName(),
                        PanelLoadDot4Lhs::getOperationName(), PanelLoadBitcast::getOperationName(),
                        PanelVectorCast::getOperationName(), PanelBroadcastLane::getOperationName(),
                        PanelFma::getOperationName(), PanelDot4::getOperationName(),
@@ -282,11 +263,9 @@ void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
                       const TargetProfile &) {
     using intentdsl::cpu::detail::LowerPackingPrimitive;
     patterns.add<
-        LowerPanelReduction, LowerPanelAccumulatorUpdate,
-        LowerPackingPrimitive<PanelAccumulatorBuffer, MojoStackAlloc>,
+        PanelStack, LowerPanelReduction, LowerPanelAccumulatorUpdate,
         LowerPackingPrimitive<PanelAccumulatorInit, MojoAccDecl>,
         LowerPackingPrimitive<PanelAccumulatorRead, MojoAccRead>,
-        LowerPanelAccess<PanelRead>, LowerPanelAccess<PanelWrite>,
         LowerPanelAccess<PanelLoadDot4Lhs>, LowerPanelAccess<PanelLoadBitcast>,
         LowerPackingPrimitive<PanelVectorCast, MojoSplatCast>,
         LowerPackingPrimitive<PanelBroadcastLane, MojoSplatLane>,
@@ -310,15 +289,14 @@ void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
                                                           patterns.getContext());
   };
   unit.patterns.push_back({std::move(matrixEngine), COMPILERINFRA_SOURCE});
-  gate.illegalOps.insert(intentdsl::cpu::PanelAdd::getOperationName().str());
-  gate.illegalOps.insert(intentdsl::cpu::PanelConvert::getOperationName().str());
   PatternContribution pattern;
   pattern.name = "matrix-epilogue";
+  pattern.dynamicOps.emplace(arith::TruncFOp::getOperationName().str(),
+      [](Operation *op, const TargetProfile &) { return !roundsPanelBf16(op); });
   pattern.at = "mojo@realized";
   pattern.kind = PatternKind::Conversion;
   pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                         const TargetProfile &) {
-    patterns.add<LowerPanelAdd, LowerPanelConvert>(*types, patterns.getContext());
     patterns.add<LowerPanelRoundBf16>(*types, patterns.getContext(), PatternBenefit(2));
   };
   pattern.dependentDialects = [](DialectRegistry &r) {
@@ -362,7 +340,6 @@ struct LowerMatrixExecutable
     auto tile = executable.getTileAttr();
     auto engine = static_cast<MatrixEngine>(executable.getEngine());
     bool usesBrgemm = engine == MatrixEngine::Brgemm;
-    auto views = executable.getSlots().front().getOps<intentdsl::cpu::PanelView>();
     Location loc = fn.getLoc();
     auto prog = b.create<MojoMatrixProgram>(
         loc, tile, extents, executable.getImplementationAttr(),
@@ -374,8 +351,8 @@ struct LowerMatrixExecutable
     Block &panelTop = prog.getPanel().emplaceBlock();
     b.setInsertionPointToEnd(&panelTop);
     SmallVector<Attribute> paramDtypes;
-    for (auto view : views)
-      paramDtypes.push_back(view.getElementTypeAttr());
+    for (auto arg : executable.getPanel().front().getArguments().take_front(executable.getAxes().size()))
+      paramDtypes.push_back(TypeAttr::get(cast<MemRefType>(arg.getType()).getElementType()));
     bool usesVnni = engine == MatrixEngine::VnniDot4;
     bool usesBf16Dot = engine == MatrixEngine::Bf16Dot;
 

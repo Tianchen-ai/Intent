@@ -14,6 +14,11 @@
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
@@ -46,6 +51,7 @@ using intentdsl::wefthost::WeftType;
 using intentdsl::wefthost::WeftTypeKind;
 
 TerminalPrinter weftTerminalPrinter();
+void populateMatrixMemory(RewritePatternSet &);
 
 namespace {
 struct WeftTypeSpec {
@@ -88,6 +94,8 @@ Value slicePanel(OpBuilder &b, Location loc, Value viewArgument,
                                TypeAttr::get(slice), b.getBoolAttr(admit));
 }
 
+} // namespace
+
 Type lowerPanelCarrier(Type type) {
   if (auto vector = dyn_cast<VectorType>(type))
     return WeftType::getValue(type.getContext(), vector.getElementType(),
@@ -102,100 +110,105 @@ Type lowerPanelCarrier(Type type) {
     if (ShapedType::isDynamic(dim))
       dim = axis == 2 ? -2 : -1;
   WeftTypeSpec spec{tensor.getElementType(), std::move(dims), SmallVector<int64_t>(axes)};
-  return encoding.getSlice() ? spec.sliceType(type.getContext())
-                              : spec.valueType(type.getContext());
+  return spec.valueType(type.getContext());
 }
 
-struct LowerPanelAdd : OpConversionPattern<intentdsl::cpu::PanelAdd> {
+namespace {
+struct AddColumns : OpConversionPattern<intentdsl::cpu::MatrixAddColumns> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelAdd op, OpAdaptor args,
+  LogicalResult matchAndRewrite(intentdsl::cpu::MatrixAddColumns op, OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<intentdsl::wefthost::TaskBinaryOp>(
-        op, op.getType(), args.getLhs(), args.getRhs(),
-        rw.getStringAttr("add"), arith::FastMathFlagsAttr{});
+    if (!isa<WeftType>(args.getBias().getType()))
+      return failure();
+    Value bias = slicePanel(rw, op.getLoc(), args.getBias(), {std::nullopt}, true);
+    rw.replaceOpWithNewOp<TaskBinaryOp>(op, lowerPanelCarrier(op.getType()), args.getInput(), bias,
+                                       rw.getStringAttr("add"), arith::FastMathFlagsAttr{});
     return success();
   }
 };
 
-struct LowerPanelConvert : OpConversionPattern<intentdsl::cpu::PanelConvert> {
+struct ReadTensor : OpConversionPattern<bufferization::ToTensorOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelConvert op, OpAdaptor args,
+  LogicalResult matchAndRewrite(bufferization::ToTensorOp op, OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
-    if (args.getInput().getType() == op.getType()) {
-      rw.replaceOp(op, args.getInput());
+    auto src = dyn_cast<WeftType>(args.getMemref().getType());
+    if (!src)
+      return failure();
+    if (src.getKind() == WeftTypeKind::Value) {
+      rw.replaceOp(op, args.getMemref());
       return success();
     }
-    rw.replaceOpWithNewOp<intentdsl::wefthost::TaskCastOp>(
-        op, op.getType(), args.getInput(), rw.getStringAttr("cast"));
+    if (src.getKind() != WeftTypeKind::View)
+      return failure();
+    rw.replaceOp(op, slicePanel(rw, op.getLoc(), args.getMemref(),
+                                SmallVector<std::optional<Value>>(src.getDims().size()), true));
     return success();
   }
 };
 
-struct LowerPanelRead : OpConversionPattern<intentdsl::cpu::PanelRead> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelRead op, OpAdaptor args,
+bool inMatrixKernel(Operation *op) {
+  auto kernel = op->getParentOfType<intentdsl::wefthost::TaskKernelOp>();
+  return kernel && kernel.getSourceKind() == static_cast<uint32_t>(TaskSource::MatrixPanel);
+}
+
+template <class Cast>
+struct MatrixCast : OpConversionPattern<Cast> {
+  using OpConversionPattern<Cast>::OpConversionPattern;
+  LogicalResult matchAndRewrite(Cast op, typename Cast::Adaptor args,
                                 ConversionPatternRewriter &rw) const override {
-    auto view = dyn_cast<WeftType>(args.getView().getType());
-    if (!view || view.getKind() != WeftTypeKind::View ||
-        args.getCoordinates().size() > view.getDims().size())
-      return rw.notifyMatchFailure(op, "expected a bound panel view and coordinates");
-    SmallVector<std::optional<Value>> coords(args.getCoordinates().begin(),
-                                            args.getCoordinates().end());
-    coords.resize(view.getDims().size());
-    rw.replaceOp(op, slicePanel(rw, op.getLoc(), args.getView(), coords, true));
+    if (!inMatrixKernel(op))
+      return failure();
+    rw.template replaceOpWithNewOp<TaskCastOp>(op, lowerPanelCarrier(op->getResult(0).getType()),
+                                              args.getOperands().front(), rw.getStringAttr("cast"));
     return success();
   }
 };
 
-struct LowerPanelSplat : OpConversionPattern<intentdsl::cpu::PanelSplat> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelSplat op, OpAdaptor args,
+template <class Splat>
+struct MatrixSplat : OpConversionPattern<Splat> {
+  using OpConversionPattern<Splat>::OpConversionPattern;
+  LogicalResult matchAndRewrite(Splat op, typename Splat::Adaptor args,
                                 ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<TaskNewOp>(op, op.getType(), args.getScalar());
-    return success();
-  }
-};
-
-struct LowerPanelScale : OpConversionPattern<intentdsl::cpu::PanelScale> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelScale op, OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<intentdsl::wefthost::TaskBinaryOp>(
-        op, op.getType(), args.getScalar(), args.getPanel(),
-        rw.getStringAttr("mul"), arith::FastMathFlagsAttr{});
-    return success();
-  }
-};
-
-struct LowerPanelMultiply : OpConversionPattern<intentdsl::cpu::PanelMultiply> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelMultiply op, OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<TaskBinaryOp>(op, op.getType(), args.getLhs(),
-                                         args.getRhs(), rw.getStringAttr("mul"),
-                                         arith::FastMathFlagsAttr{});
-    return success();
-  }
-};
-
-struct LowerPanelWrite : OpConversionPattern<intentdsl::cpu::PanelWrite> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelWrite op, OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    auto view = dyn_cast<WeftType>(args.getView().getType());
-    if (!view || args.getCoordinates().size() > view.getDims().size())
-      return rw.notifyMatchFailure(op, "expected a bound writable panel view");
-    if (view.getKind() == WeftTypeKind::Slice) {
-      if (!args.getCoordinates().empty())
-        return rw.notifyMatchFailure(op, "a bound slice takes no extra coordinates");
-      rw.replaceOpWithNewOp<TaskCommitOp>(op, args.getValue(), args.getView());
+    if (!inMatrixKernel(op))
+      return failure();
+    Value scalar = args.getOperands().front();
+    // Weft multiplies a scalar and a tile directly.
+    if (op->hasOneUse() && isa<arith::MulFOp, arith::MulIOp>(*op->user_begin())) {
+      rw.replaceOp(op, scalar);
       return success();
     }
-    SmallVector<std::optional<Value>> coords(args.getCoordinates().begin(),
-                                            args.getCoordinates().end());
-    coords.resize(view.getDims().size());
-    rw.replaceOpWithNewOp<TaskCommitOp>(
-        op, args.getValue(), slicePanel(rw, op.getLoc(), args.getView(), coords, false));
+    rw.template replaceOpWithNewOp<TaskNewOp>(op, lowerPanelCarrier(op->getResult(0).getType()), scalar);
+    return success();
+  }
+};
+
+template <class Binary>
+struct MatrixBinary : OpConversionPattern<Binary> {
+  using OpConversionPattern<Binary>::OpConversionPattern;
+  LogicalResult matchAndRewrite(Binary op, typename Binary::Adaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    if (!inMatrixKernel(op))
+      return failure();
+    constexpr bool mul = std::is_same_v<Binary, arith::MulFOp> || std::is_same_v<Binary, arith::MulIOp>;
+    rw.template replaceOpWithNewOp<TaskBinaryOp>(op, lowerPanelCarrier(op->getResult(0).getType()),
+        args.getLhs(), args.getRhs(), rw.getStringAttr(mul ? "mul" : "add"), arith::FastMathFlagsAttr{});
+    return success();
+  }
+};
+
+struct PublishTensor : OpConversionPattern<bufferization::MaterializeInDestinationOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(bufferization::MaterializeInDestinationOp op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    Value dest = args.getDest();
+    auto type = dyn_cast<WeftType>(dest.getType());
+    if (!type || op.getNumResults())
+      return failure();
+    if (type.getKind() == WeftTypeKind::View)
+      dest = slicePanel(rw, op.getLoc(), dest, SmallVector<std::optional<Value>>(type.getDims().size()), false);
+    else if (type.getKind() != WeftTypeKind::Slice)
+      return failure();
+    rw.replaceOpWithNewOp<TaskCommitOp>(op, args.getSource(), dest);
     return success();
   }
 };
@@ -203,29 +216,48 @@ struct LowerPanelConstant : OpConversionPattern<arith::ConstantOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(arith::ConstantOp op, OpAdaptor,
                                 ConversionPatternRewriter &rw) const override {
-    if (!op->hasAttr("cpu.register_tile"))
+    if (!inMatrixKernel(op))
       return failure();
-    rw.replaceOpWithNewOp<TaskConstOp>(op, op.getType(), op.getValue());
+    if (auto elements = dyn_cast<DenseElementsAttr>(op.getValue())) {
+      if (!elements.isSplat())
+        return failure();
+      auto attr = elements.getSplatValue<TypedAttr>();
+      Value scalar = rw.create<TaskConstOp>(op.getLoc(), attr.getType(), attr);
+      rw.replaceOpWithNewOp<TaskNewOp>(op, lowerPanelCarrier(op.getType()), scalar);
+    } else {
+      rw.replaceOpWithNewOp<TaskConstOp>(op, op.getType(), op.getValue());
+    }
     return success();
   }
 };
 
-struct LowerPanelSlice : OpConversionPattern<intentdsl::cpu::PanelSlice> {
+struct RowSubview : OpConversionPattern<memref::SubViewOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelSlice op, OpAdaptor args,
+  LogicalResult matchAndRewrite(memref::SubViewOp op, OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
-    auto view = dyn_cast<WeftType>(args.getView().getType());
-    if (!view || view.getKind() != WeftTypeKind::View ||
-        args.getCoordinates().size() > view.getDims().size())
-      return rw.notifyMatchFailure(op, "expected a bound panel subview");
-    SmallVector<std::optional<Value>> coords(args.getCoordinates().begin(),
-                                            args.getCoordinates().end());
-    coords.resize(view.getDims().size());
-    rw.replaceOp(op, slicePanel(rw, op.getLoc(), args.getView(), coords, false));
+    auto view = dyn_cast<WeftType>(args.getSource().getType());
+    if (!view || view.getDims().size() != 2 || op.getType().getRank() != 1 ||
+        !op.hasUnitStride() || op.getStaticOffsets()[1] != 0 ||
+        op.getStaticSizes()[0] != 1 || args.getOffsets().size() != 1 ||
+        op.getStaticSizes()[1] != op.getSourceType().getDimSize(1))
+      return failure();
+    if (op.getSourceType().isDynamicDim(1)) {
+      auto kernel = op->getParentOfType<intentdsl::wefthost::TaskKernelOp>();
+      if (!kernel || args.getSizes().size() != 1 ||
+          args.getSizes().front() != kernel.getBody().front().getArgument(kernel.getViewTypes().size() + 1))
+        return failure();
+    }
+    bool read = llvm::all_of(op->getUsers(), [](Operation *use) {
+      return isa<bufferization::ToTensorOp>(use);
+    });
+    if (!read && !llvm::all_of(op->getUsers(), [](Operation *use) {
+          return isa<bufferization::MaterializeInDestinationOp>(use);
+        }))
+      return failure();
+    rw.replaceOp(op, slicePanel(rw, op.getLoc(), args.getSource(), {args.getOffsets().front(), std::nullopt}, read));
     return success();
   }
 };
-
 struct LowerPanelAssume : OpConversionPattern<intentdsl::cpu::PanelAssume> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(intentdsl::cpu::PanelAssume op, OpAdaptor args,
@@ -255,7 +287,7 @@ struct LowerPanelContract : OpConversionPattern<intentdsl::cpu::PanelContract> {
       mode = "vector";
     }
     auto result = rw.create<intentdsl::wefthost::TaskContractOp>(
-        op.getLoc(), op.getType(), ValueRange{args.getLhs(), args.getRhs()},
+        op.getLoc(), lowerPanelCarrier(op.getType()), ValueRange{args.getLhs(), args.getRhs()},
         rw.getStringAttr("outer_contract"), op.getReductionAxesAttr(),
         op.getAccumulatorTypeAttr(), rw.getStringAttr(mode),
         op.getAllowSubnormalFtzAttr());
@@ -267,23 +299,6 @@ struct LowerPanelContract : OpConversionPattern<intentdsl::cpu::PanelContract> {
 
 } // namespace
 
-void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
-  gate.illegalOps.insert(intentdsl::cpu::PanelAdd::getOperationName().str());
-  gate.illegalOps.insert(intentdsl::cpu::PanelConvert::getOperationName().str());
-  PatternContribution pattern;
-  pattern.name = "matrix-epilogue";
-  pattern.at = "weft@realized";
-  pattern.kind = PatternKind::Conversion;
-  pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
-                        const TargetProfile &) {
-    patterns.add<LowerPanelAdd, LowerPanelConvert>(*types, patterns.getContext());
-  };
-  pattern.dependentDialects = [](DialectRegistry &r) {
-    r.insert<intentdsl::cpu::CpuDialect, intentdsl::wefthost::WeftHostDialect>();
-  };
-  unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
-}
-
 void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
   gate.illegalOps.insert(intentdsl::cpu::PanelContract::getOperationName().str());
   PatternContribution matrixEngine;
@@ -292,15 +307,13 @@ void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
   matrixEngine.kind = PatternKind::Conversion;
   matrixEngine.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                               const TargetProfile &) {
-    patterns.add<LowerPanelContract>(*types, patterns.getContext());
+    patterns.add<LowerPanelContract>(patterns.getContext());
   };
   unit.patterns.push_back({std::move(matrixEngine), COMPILERINFRA_SOURCE});
-  gate.illegalOps.insert(intentdsl::cpu::PanelRead::getOperationName().str());
-  gate.illegalOps.insert(intentdsl::cpu::PanelSplat::getOperationName().str());
-  gate.illegalOps.insert(intentdsl::cpu::PanelScale::getOperationName().str());
-  gate.illegalOps.insert(intentdsl::cpu::PanelMultiply::getOperationName().str());
-  gate.illegalOps.insert(intentdsl::cpu::PanelWrite::getOperationName().str());
-  gate.illegalOps.insert(intentdsl::cpu::PanelSlice::getOperationName().str());
+  gate.illegalOps.insert(intentdsl::cpu::MatrixAddColumns::getOperationName().str());
+  gate.illegalOps.insert(bufferization::ToTensorOp::getOperationName().str());
+  gate.illegalOps.insert(bufferization::MaterializeInDestinationOp::getOperationName().str());
+  gate.illegalOps.insert(memref::SubViewOp::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelAssume::getOperationName().str());
   PatternContribution pattern;
   pattern.name = "register-tile";
@@ -308,15 +321,24 @@ void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
   pattern.kind = PatternKind::Conversion;
   pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                         const TargetProfile &) {
-    patterns.add<LowerPanelRead, LowerPanelSplat, LowerPanelScale,
-                 LowerPanelMultiply, LowerPanelWrite, LowerPanelSlice,
-                 LowerPanelAssume, LowerPanelConstant>(
-        *types, patterns.getContext());
+    populateMatrixMemory(patterns);
+    patterns.add<AddColumns, MatrixCast<arith::ExtFOp>, MatrixCast<arith::TruncFOp>,
+                 MatrixCast<arith::ExtSIOp>, MatrixCast<arith::ExtUIOp>, MatrixCast<arith::SIToFPOp>,
+                 MatrixCast<arith::UIToFPOp>, MatrixCast<arith::FPToSIOp>, ReadTensor, MatrixSplat<vector::BroadcastOp>, MatrixSplat<tensor::SplatOp>,
+                 MatrixBinary<arith::AddFOp>, MatrixBinary<arith::MulFOp>,
+                 MatrixBinary<arith::AddIOp>, MatrixBinary<arith::MulIOp>, PublishTensor, RowSubview,
+                 LowerPanelAssume, LowerPanelConstant>(patterns.getContext());
   };
-  pattern.dynamicOps = {{arith::ConstantOp::getOperationName().str(),
-                         [](Operation *op, const TargetProfile &) {
-                           return !op->hasAttr("cpu.register_tile");
-                         }}};
+  for (StringRef name : {arith::ConstantOp::getOperationName(), arith::AddIOp::getOperationName(),
+                         arith::AddFOp::getOperationName(), arith::MulIOp::getOperationName(),
+                         arith::MulFOp::getOperationName(), tensor::SplatOp::getOperationName(),
+                         arith::ExtFOp::getOperationName(), arith::TruncFOp::getOperationName(),
+                         arith::ExtSIOp::getOperationName(), arith::ExtUIOp::getOperationName(),
+                         arith::SIToFPOp::getOperationName(), arith::UIToFPOp::getOperationName(),
+                         arith::FPToSIOp::getOperationName()})
+    pattern.dynamicOps.emplace(name.str(), [](Operation *op, const TargetProfile &) {
+      return !inMatrixKernel(op);
+    });
   pattern.dependentDialects = [](DialectRegistry &r) {
     r.insert<intentdsl::cpu::CpuDialect, intentdsl::wefthost::WeftHostDialect,
              arith::ArithDialect>();
@@ -381,17 +403,18 @@ struct LowerMatrixExecutable
 
     SmallVector<Attribute> viewTypes, argWrites;
     SmallVector<int64_t> taskRanks, contigSlots, stridedSlots;
-    auto views = executable.getSlots().front().getOps<intentdsl::cpu::PanelView>();
-    for (auto [i, view] : llvm::enumerate(views)) {
-      SmallVector<int64_t> dims(view.getExtents()), axes(view.getAxes());
+    auto params = executable.getPanel().front().getArguments().take_front(executable.getAxes().size());
+    for (auto [i, param] : llvm::enumerate(params)) {
+      auto type = cast<MemRefType>(param.getType());
+      auto axes = cast<DenseI64ArrayAttr>(executable.getAxes()[i]).asArrayRef();
+      SmallVector<int64_t> dims(type.getShape());
       for (auto [dim, axis] : llvm::zip(dims, axes))
-        if (axis == 2 && dim < 0)
-          dim = -2;
+        if (ShapedType::isDynamic(dim))
+          dim = axis == 2 ? -2 : -1;
       taskRanks.push_back(dims.size());
-      (view.getStrides().empty() ? contigSlots : stridedSlots).push_back(i);
-      viewTypes.push_back(TypeAttr::get(
-          WeftType::getView(ctx, view.getElementType(), dims, axes)));
-      argWrites.push_back(view.getWritesAttr());
+      (dims.empty() ? contigSlots : stridedSlots).push_back(i);
+      viewTypes.push_back(TypeAttr::get(WeftType::getView(ctx, type.getElementType(), dims, axes)));
+      argWrites.push_back(b.getBoolAttr(i + 1 == params.size()));
     }
 
     OperationState progState(
@@ -445,7 +468,9 @@ struct LowerMatrixExecutable
 
     b.setInsertionPointToEnd(&tkBb);
     viewArgs.append({symR, symC});
-    intentdsl::cpu::bindMatrixBody(b, executable.getPanel(), viewArgs, lowerPanelCarrier);
+    auto &source = executable.getPanel().front();
+    b.eraseOp(source.getTerminator());
+    b.inlineBlockBefore(&source, &tkBb, tkBb.end(), viewArgs);
     b.create<intentdsl::wefthost::EndOp>(loc);
 
     // ---------------- Region 1: Host ("host.c") ----------------

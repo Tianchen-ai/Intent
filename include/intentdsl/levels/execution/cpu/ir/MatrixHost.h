@@ -29,7 +29,18 @@ enum class PanelAddressMode {
   SourceBytes = 1, FloatElements, WordElements, WholeRows, ColumnPanels,
   Members, PrivateOutput, StreamLeft, StreamRight,
 };
-class PanelView;
+struct PanelParameter {
+  mlir::Value source;
+  mlir::Type element;
+  llvm::SmallVector<int64_t> extents, axes, strides;
+  llvm::SmallVector<OriginTerm> origin;
+  PanelStorage storage = PanelStorage::Argument;
+  bool writes = false;
+  int64_t privateBytes = 0;
+  PanelAddressMode addressMode = PanelAddressMode::SourceBytes;
+  int64_t addressScale = 1;
+  mlir::MemRefType type() const;
+};
 class MatrixExecutable;
 struct MatrixMachine;
 enum class MatrixPanelKernel;
@@ -42,11 +53,10 @@ mlir::LogicalResult tileRegisterContraction(
     mlir::Block &panel, mlir::Value lhs, mlir::Value rhs, int64_t depthTile,
     llvm::function_ref<void(mlir::OpBuilder &, mlir::Value, mlir::Value)> publishRow);
 void materializeLanePanel(mlir::OpBuilder &, mlir::Operation &domain,
-                          mlir::Block &taskBody, mlir::Block &body);
-void bindMatrixBody(mlir::OpBuilder &, mlir::Region &, mlir::ValueRange args,
-                    llvm::function_ref<mlir::Type(mlir::Type)> convertType = nullptr);
+                          llvm::ArrayRef<PanelParameter>, mlir::Block &body);
+void bindMatrixBody(mlir::OpBuilder &, mlir::Region &, mlir::ValueRange args);
 void materializeHostThreadPartition(mlir::func::FuncOp, bool testColumnCount);
-void materializeBrgemmPlan(mlir::func::FuncOp);
+void materializeBrgemmPlan(mlir::func::FuncOp, llvm::ArrayRef<PanelParameter>);
 void bindBrgemmPlan(mlir::OpBuilder &, mlir::Operation *task,
                     mlir::ValueRange arguments, mlir::Value offsets,
                     mlir::ValueRange cleanup);
@@ -56,7 +66,7 @@ void invokePanel(mlir::OpBuilder &, mlir::Location, mlir::ValueRange views,
                  mlir::Value brgemm = {}, mlir::Value scratch = {});
 mlir::LogicalResult materializeMatrixHostSchedule(mlir::func::FuncOp,
                                                    bool independentPacking,
-                                                   MatrixPanelKernel);
+                                                   MatrixPanelKernel, llvm::ArrayRef<PanelParameter>);
 struct MatrixJobCounts {
   int64_t rows, columns, jobs;
 };
@@ -125,7 +135,7 @@ struct PanelAddressBindings {
   PanelOrigin origin;
   mlir::Value rows, columnsPerTile, columnTiles;
   mlir::Value streamLeft, streamRight, streamColumn, streamBegin;
-  mlir::Value bind(mlir::OpBuilder &, PanelView, unsigned slot) const;
+  mlir::Value bind(mlir::OpBuilder &, const PanelParameter &, unsigned slot) const;
 };
 void bindWorkspaceLifetime(mlir::func::FuncOp, bool stream);
 

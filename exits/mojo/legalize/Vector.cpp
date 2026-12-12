@@ -2,6 +2,10 @@
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Analysis/FlatLinearValueConstraints.h"
+#include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -76,6 +80,46 @@ struct Transfer : OpConversionPattern<Op> {
       else
         rw.replaceOpWithNewOp<MojoStoreSlice>(op, view, offset, a.getVector(), IntegerAttr());
     }
+    return success();
+  }
+};
+
+// Address a complete physical lane span. Reinterpretation uses an absolute
+// offset relative to the allocated pointer, so the ABI base must itself have
+// zero offset. Keep the coordinates for the native address-range analysis.
+template<class Op>
+struct StridedTransfer : OpRewritePattern<Op> {
+  using OpRewritePattern<Op>::OpRewritePattern;
+  LogicalResult matchAndRewrite(Op op, PatternRewriter &rw) const override {
+    auto cast = op.getSource().template getDefiningOp<memref::ReinterpretCastOp>();
+    auto vector = op.getVectorType();
+    if (!cast || !op->template getParentOfType<intentdsl::cpu::MatrixExecutable>() ||
+        vector.getRank() != 1 || vector.isScalable() || op.getMask() ||
+        !op.isDimInBounds(0) || !op.getPermutationMap().isIdentity() ||
+        cast.getType().getRank() != 1 || cast.getOffsets().size() != 1 ||
+        !matchPattern(op.getIndices().front(), m_Zero()))
+      return failure();
+    auto addr = cast.getOffsets().front().template getDefiningOp<affine::AffineApplyOp>();
+    if (!addr || addr.getAffineMap().getNumSymbols())
+      return failure();
+    auto map = addr.getAffineMap();
+    SmallVector<int64_t> coeffs;
+    if (failed(getFlattenedAffineExpr(map.getResult(0), map.getNumDims(), 0, &coeffs)) ||
+        coeffs.size() != map.getNumDims() + 1 || coeffs.pop_back_val() != 0)
+      return failure();
+    auto elementStride = cast.getStaticStrides().front();
+    if (ShapedType::isDynamic(elementStride))
+      return failure();
+    auto geometry = [&](StringRef key) { return op->template getAttrOfType<DenseI64ArrayAttr>(key); };
+    Value offset = rw.create<MojoAddress>(op.getLoc(), cast.getSource(), addr.getMapOperands(),
+        rw.getDenseI64ArrayAttr(coeffs), rw.getI32IntegerAttr(64), geometry("cpu.extents"),
+        geometry("cpu.tile_axes"), geometry("cpu.tile_sizes"));
+    if constexpr (std::is_same_v<Op, vector::TransferReadOp>)
+      rw.template replaceOpWithNewOp<MojoLoadVec>(op, vector, cast.getSource(), offset,
+                                                  vector.getNumElements(), elementStride);
+    else
+      rw.template replaceOpWithNewOp<MojoStoreVec>(op, cast.getSource(), offset, op.getVector(),
+                                                    vector.getNumElements(), elementStride);
     return success();
   }
 };
@@ -459,7 +503,8 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
   packedRowReduction.populate =
       [](RewritePatternSet &patterns, TypeConverter *,
          const compilerinfra::TargetProfile &) {
-        patterns.add<ReduceRows16>(patterns.getContext());
+        patterns.add<ReduceRows16, StridedTransfer<vector::TransferReadOp>,
+                     StridedTransfer<vector::TransferWriteOp>>(patterns.getContext());
       };
   packedRowReduction.dependentDialects = [](DialectRegistry &r) {
     r.insert<RowMojoDialect, vector::VectorDialect>();

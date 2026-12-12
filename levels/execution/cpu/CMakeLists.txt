@@ -3,7 +3,7 @@ compilerinfra_unit(SOURCES decisions/MatrixBuffers.cpp lowering/PanelPacking.cpp
   decisions/OwnerTraversal.cpp decisions/RankedInsertion.cpp decisions/FoldProducts.cpp lowering/ColumnFold.cpp lowering/SparseRows.cpp
   lowering/OwnerCanonicalize.cpp lowering/TaskInvariantValues.cpp lowering/StaticIndex.cpp lowering/MemberVectors.cpp lowering/OwnerLoops.cpp lowering/OwnerPrefix.cpp lowering/InvariantRows.cpp lowering/FoldInterchange.cpp lowering/OrderedProjection.cpp lowering/NarrowAddress.cpp
   lowering/OnlineContractions.cpp lowering/OrderedTiles.cpp lowering/OrderedWindows.cpp lowering/OwnerGroups.cpp lowering/NativeVectors.cpp lowering/OwnerFormation.cpp lowering/ProjectedOwners.cpp
-  LINK_LIBRARIES ${kir} MLIRVectorTransforms MLIRLinalgTransforms MLIRSCFTransforms MLIRMemRefTransforms MLIRAffineToStandard
+  LINK_LIBRARIES ${kir} MLIRVectorTransforms MLIRLinalgTransforms MLIRBufferizationDialect MLIRSCFTransforms MLIRMemRefTransforms MLIRAffineToStandard
   TABLEGEN
     "ir/Ops.td Dialect.h.inc -gen-dialect-decls -dialect=cpu"
     "ir/Ops.td Dialect.cpp.inc -gen-dialect-defs -dialect=cpu"

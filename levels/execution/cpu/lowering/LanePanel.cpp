@@ -4,16 +4,14 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 
 namespace intentdsl::cpu {
 using namespace mlir;
 
 namespace {
-struct ViewDesc {
-  Type element;
-  SmallVector<int64_t> panelStrides;
-};
 
 Value constIdx(OpBuilder &b, Location loc, int64_t v) {
   return b.create<arith::ConstantIndexOp>(loc, v);
@@ -38,20 +36,42 @@ PanelLaneAccessAttr laneAccess(OpBuilder &b, ArrayRef<int64_t> strides,
                                   optional(tileAxes), optional(tileSizes));
 }
 
-Value readLanes(OpBuilder &b, Location loc, Type element, int64_t width,
-                Value view, ValueRange indices, PanelLaneAccessAttr access) {
-  return b.create<PanelRead>(loc, VectorType::get({width}, element),
-                             view, indices, access);
+// A packed engine may address a different rank than the source tensor. Expose
+// the physical lane span, starting at the element offset of its first lane.
+Value laneView(OpBuilder &b, Location loc, Value panel, ValueRange coordinates,
+               int64_t width, PanelLaneAccessAttr access) {
+  auto strides = access.getStrides().asArrayRef();
+  auto map = makeStridedLinearLayoutMap(strides, 0, b.getContext());
+  Value offset = b.create<affine::AffineApplyOp>(loc, map, coordinates);
+  return b.create<memref::ReinterpretCastOp>(loc, panel, OpFoldResult(offset),
+      ArrayRef<OpFoldResult>{b.getIndexAttr(width)},
+      ArrayRef<OpFoldResult>{b.getIndexAttr(access.getLaneStride())});
 }
 
-void writeLanes(OpBuilder &b, Location loc, Value view, Value rowCoord,
-                Value colCoord, Value val, const ViewDesc &layout) {
-  SmallVector<Value> coords;
-  coords.push_back(rowCoord);
-  if (layout.panelStrides.size() != 1)
-    coords.push_back(colCoord);
-  b.create<PanelWrite>(loc, view, val, coords,
-                       laneAccess(b, layout.panelStrides, layout.panelStrides.back()));
+Value readLanes(OpBuilder &b, Location loc, Type element, int64_t width,
+                Value panel, ValueRange indices, PanelLaneAccessAttr access) {
+  Value view = laneView(b, loc, panel, indices, width, access);
+  auto type = VectorType::get({width}, element);
+  Value zero = constIdx(b, loc, 0);
+  Value pad = b.create<arith::ConstantOp>(loc, b.getZeroAttr(element));
+  auto read = b.create<vector::TransferReadOp>(loc, type, view, zero, pad, ArrayRef<bool>{true});
+  if (access.getExtents()) {
+    read->setAttr("cpu.extents", access.getExtents());
+    read->setAttr("cpu.tile_axes", access.getTileAxes());
+    read->setAttr("cpu.tile_sizes", access.getTileSizes());
+  }
+  return read;
+}
+
+void writeLanes(OpBuilder &b, Location loc, Value panel, Value row, Value column,
+                Value value, const PanelParameter &layout) {
+  SmallVector<Value> coords{row};
+  if (layout.strides.size() != 1)
+    coords.push_back(column);
+  auto width = cast<VectorType>(value.getType()).getNumElements();
+  auto access = laneAccess(b, layout.strides, layout.strides.back());
+  Value view = laneView(b, loc, panel, coords, width, access);
+  b.create<vector::TransferWriteOp>(loc, value, view, constIdx(b, loc, 0), ArrayRef<bool>{true});
 }
 
 Block &appendFullTile(OpBuilder &b, Location loc, Value rows, Value columns,
@@ -129,11 +149,11 @@ struct LanePanel {
   Type brgemmType = brgemmElementType(domain);
   MatrixEpilogue epilogue{domain};
   NamedAttribute implNamedAttr = b.getNamedAttr("ci.implementation", implAttr);
-  SmallVector<ViewDesc> views;
+  ArrayRef<PanelParameter> views;
   SmallVector<Value> panelViews;
   Value argR, argC, argBrgH, argBrgS;
 
-  void bind(Block &taskBody);
+  void bind();
   scf::ForOp reductionLoop(Value lo, Value hi, Value step, ValueRange init);
   Value emitEpilogue(Value accumulator, Value column, int64_t width);
   void publish(Value result, Value row, Value column, int64_t width);
@@ -144,11 +164,9 @@ struct LanePanel {
   void simdFma();
 };
 
-void LanePanel::bind(Block &taskBody) {
-  for (auto view : taskBody.getOps<PanelView>()) {
-    views.push_back({view.getElementType(), SmallVector<int64_t>(view.getStrides())});
-    panelViews.push_back(pfnBb.addArgument(view.getView().getType(), loc));
-  }
+void LanePanel::bind() {
+  for (const auto &view : views)
+    panelViews.push_back(pfnBb.addArgument(view.type(), loc));
   argR = pfnBb.addArgument(b.getI64Type(), loc);
   argC = pfnBb.addArgument(b.getI64Type(), loc);
   if (usesBrgemm) {
@@ -174,7 +192,7 @@ Value LanePanel::emitEpilogue(Value accumulator, Value column, int64_t width) {
         unsigned slot = 2 + i;
         const auto &view = views[slot];
         return readLanes(b, loc, view.element, width, panelViews[slot], {column},
-                         laneAccess(b, view.panelStrides, view.panelStrides.back()));
+                         laneAccess(b, view.strides, view.strides.back()));
       },
       [&](Type element) { return VectorType::get({width}, element); });
 }
@@ -203,8 +221,8 @@ void LanePanel::brgemm() {
   // BRGeMM tile path (f32, f16, bf16, s8)
   bool isInt = brgemmType.isInteger(8);
   Type accType = isInt ? Type(b.getI32Type()) : Type(b.getF32Type());
-  Value cBuf = b.create<PanelAccumulatorBuffer>(
-      loc, b.getIndexType(), accType, mr * nr, 64).getBuffer();
+  Value cBuf = b.create<memref::AllocaOp>(
+      loc, MemRefType::get({mr * nr}, accType), b.getI64IntegerAttr(64)).getResult();
   Value status = b.create<PanelBrgemm>(
       loc, b.getI32Type(), argBrgH, panelViews[0], panelViews[1], cBuf, argBrgS,
       TypeAttr::get(brgemmType), FlatSymbolRefAttr::get(implAttr),
@@ -258,7 +276,7 @@ void LanePanel::packedDot() {
   auto u8Vec64Ty = VectorType::get({64}, b.getIntegerType(8, false));
   Type rhsElement = usesBf16Dot ? Type(b.getBF16Type()) : Type(b.getI8Type());
   // Packed dot groups are adjacent in the logical reduction dimension.
-  ArrayRef<int64_t> lhsStrides = views[0].panelStrides;
+  ArrayRef<int64_t> lhsStrides = views[0].strides;
   SmallVector<int64_t, 2> flatLhs{lhsStrides.front(), lhsStrides.back()};
   auto emitPackedBody = [&](int64_t rows, Value rBase, Block *targetBb) {
     b.setInsertionPoint(targetBb->getTerminator());
@@ -389,17 +407,17 @@ void LanePanel::simdFma() {
       Value cCoord = addOffset(b, loc, cBase, v * w);
       Value raw = readLanes(
           b, loc, views[1].element, w, panelViews[1], {kIv, cCoord},
-          laneAccess(b, views[1].panelStrides, views[1].panelStrides[1],
+          laneAccess(b, views[1].strides, views[1].strides[1],
                      {K, N}, {0}, {1}));
       bVecs[v] = b.create<PanelVectorCast>(loc, accVecTy, raw, w, false);
     }
     bool contigLhsRows = w > 1 && rows >= 2 && (rows & (rows - 1)) == 0 &&
-                         views[0].panelStrides[0] == 1 &&
+                         views[0].strides[0] == 1 &&
                          (rows * vectors + vectors + 2 <= 32);
     Value aColVec;
     if (contigLhsRows) {
       Value aRawCol = readLanes(b, loc, views[0].element, rows, panelViews[0],
-                                {rBase, kIv}, laneAccess(b, views[0].panelStrides));
+                                {rBase, kIv}, laneAccess(b, views[0].strides));
       aColVec = b.create<PanelVectorCast>(
           loc, VectorType::get({rows}, accType), aRawCol, rows, false);
     }
@@ -410,14 +428,14 @@ void LanePanel::simdFma() {
       } else {
         Value rCoord = addOffset(b, loc, rBase, r);
         Value aSca = readLanes(b, loc, views[0].element, 1, panelViews[0],
-                               {rCoord, kIv}, laneAccess(b, views[0].panelStrides));
+                               {rCoord, kIv}, laneAccess(b, views[0].strides));
         aVec = b.create<PanelVectorCast>(loc, accVecTy, aSca, w, true);
       }
       for (int64_t v = 0; v < vectors; ++v) {
         Value slot = kLoop.getRegionIterArgs()[r * vectors + v];
         Value cur = b.create<PanelAccumulatorRead>(loc, accVecTy, slot)->getResult(0);
         auto upd = b.create<PanelFma>(loc, accVecTy, cur, aVec, bVecs[v], isInt,
-                                      views[0].panelStrides, views[1].panelStrides);
+                                      views[0].strides, views[1].strides);
         upd->setAttr(implNamedAttr.getName(), implAttr);
         next[r * vectors + v] = b.create<PanelAccumulatorUpdate>(
             loc, accVecTy, slot, upd);
@@ -463,9 +481,10 @@ void LanePanel::simdFma() {
 } // namespace
 
 void materializeLanePanel(OpBuilder &b, Operation &domain,
-                          Block &taskBody, Block &body) {
+                          ArrayRef<PanelParameter> views, Block &body) {
   LanePanel panel{b, domain, body};
-  panel.bind(taskBody);
+  panel.views = views;
+  panel.bind();
   if (panel.usesBrgemm)
     panel.brgemm();
   else if (panel.usesVnni || panel.usesBf16Dot)

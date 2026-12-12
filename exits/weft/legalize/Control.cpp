@@ -10,6 +10,8 @@ namespace CI_UNIT_NAMESPACE {
 using namespace mlir;
 using namespace intentdsl::wefthost;
 
+Type lowerPanelCarrier(Type type);
+
 namespace {
 void lowerYield(Block &block, ConversionPatternRewriter &rw) {
   auto yield = cast<scf::YieldOp>(block.getTerminator());
@@ -23,12 +25,34 @@ struct For : OpConversionPattern<scf::ForOp> {
                                 ConversionPatternRewriter &rw) const override {
     if (op->hasAttr("cpu.host_packing") || op->hasAttr("cpu.host_worksharing"))
       return failure();
-    auto loop = rw.create<TaskForOp>(op.getLoc(), op.getResultTypes(),
-                                    a.getLowerBound(), a.getUpperBound(),
-                                    a.getStep(), a.getInitArgs());
-    rw.inlineRegionBefore(op.getRegion(), loop.getBody(), loop.getBody().end());
-    lowerYield(loop.getBody().front(), rw);
+    auto kernel = op->getParentOfType<TaskKernelOp>();
+    bool matrix = kernel && kernel.getSourceKind() == static_cast<uint32_t>(TaskSource::MatrixPanel);
+    auto types = llvm::map_to_vector(op.getResultTypes(), [&](Type type) {
+      return matrix ? lowerPanelCarrier(type) : type;
+    });
+    auto loop = rw.create<TaskForOp>(op.getLoc(), types, a.getLowerBound(), a.getUpperBound(),
+                                     a.getStep(), a.getInitArgs());
+    if (matrix) {
+      SmallVector<Type> params{rw.getIndexType()};
+      llvm::append_range(params, types);
+      auto *body = rw.createBlock(&loop.getBody(), {}, params, SmallVector<Location>(params.size(), op.getLoc()));
+      rw.inlineBlockBefore(op.getBody(), body, body->end(), body->getArguments());
+    } else {
+      rw.inlineRegionBefore(op.getRegion(), loop.getBody(), loop.getBody().end());
+      lowerYield(loop.getBody().front(), rw);
+    }
     rw.replaceOp(op, loop.getResults());
+    return success();
+  }
+};
+
+struct TaskYield : OpConversionPattern<scf::YieldOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(scf::YieldOp op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    if (!isa<TaskForOp>(op->getParentOp()))
+      return failure();
+    rw.replaceOpWithNewOp<TaskYieldOp>(op, args.getOperands());
     return success();
   }
 };
@@ -102,8 +126,11 @@ void registerControlPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGa
   controlPattern.populate =
       [](RewritePatternSet &patterns, TypeConverter *types,
          const compilerinfra::TargetProfile &) {
-        patterns.add<For, If, While>(*types, patterns.getContext());
+        patterns.add<For, TaskYield>(patterns.getContext());
+        patterns.add<If, While>(*types, patterns.getContext());
       };
+  controlPattern.dynamicOps.emplace(scf::YieldOp::getOperationName().str(),
+      [](Operation *op, const compilerinfra::TargetProfile &) { return !isa<TaskForOp>(op->getParentOp()); });
   controlPattern.dependentDialects =
       [](DialectRegistry &r) { r.insert<WeftHostDialect, scf::SCFDialect>(); };
   unit.patterns.push_back({std::move(controlPattern), COMPILERINFRA_SOURCE});

@@ -88,17 +88,6 @@ def Cpu_PreparePanels : Inst<"prepare_panels"> {
   let results=(outs Index:$completion);
   let regions=(region VariadicRegion<AnyRegion>:$map);
 }
-def Cpu_PanelView : Inst<"panel_view"> {
-  let summary = "Physical layout and origin of a bound matrix panel parameter";
-  let arguments = (ins AnyMemRef:$source, TypeAttr:$element_type,
-                       I32Attr:$storage, DenseI64ArrayAttr:$extents,
-                       DenseI64ArrayAttr:$axes, DenseI64ArrayAttr:$strides,
-                       DenseI64ArrayAttr:$origin, BoolAttr:$writes,
-                       I64Attr:$private_bytes, I32Attr:$address_mode,
-                       I64Attr:$address_scale);
-  let results = (outs AnyMemRef:$view);
-  let hasVerifier = 1;
-}
 // Typed pointer to an element inside a packed panel or a source view.
 def Cpu_PanelAddress : Inst<"panel_address", [Pure]> {
   let arguments = (ins AnyTypeOf<[AnyMemRef, Index]>:$base, Index:$offset,
@@ -245,14 +234,6 @@ def Cpu_PanelElement : Inst<"panel_element"> {
   let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op, I64Attr:$elem_bytes,
                         OptionalAttr<TypeAttr>:$dst_type, OptionalAttr<TypeAttr>:$src_type);
 }
-def Cpu_PanelAdd : Inst<"panel_add", [Pure, AllTypesMatch<["lhs", "result"]>]> {
-  let arguments = (ins AnyType:$lhs, AnyType:$rhs);
-  let results = (outs AnyType:$result);
-}
-def Cpu_PanelConvert : Inst<"panel_convert", [Pure]> {
-  let arguments = (ins AnyType:$input, BoolAttr:$round_bf16);
-  let results = (outs AnyType:$result);
-}
 def Cpu_PanelLaneAccess : AttrDef<Cpu_Dialect, "PanelLaneAccess"> {
   let mnemonic = "panel_lane_access";
   let parameters = (ins "::mlir::DenseI64ArrayAttr":$strides, "int64_t":$laneStride,
@@ -261,51 +242,13 @@ def Cpu_PanelLaneAccess : AttrDef<Cpu_Dialect, "PanelLaneAccess"> {
                          OptionalParameter<"::mlir::DenseI64ArrayAttr">:$tileSizes);
   let assemblyFormat = "`<` struct(params) `>`";
 }
-def Cpu_PanelRead : Inst<"panel_read"> {
-  let summary = "Read a slice or a group of lanes at panel coordinates";
-  let arguments = (ins Arg<AnyType, "source panel", [MemRead]>:$view, Variadic<Index>:$coordinates,
-                       OptionalAttr<Cpu_PanelLaneAccess>:$lanes);
-  let results = (outs AnyType:$value);
-  let builders = [OpBuilder<(ins "::mlir::Type":$value, "::mlir::Value":$view,
-                               "::mlir::ValueRange":$coordinates), [{
-    build($_builder, $_state, value, view, coordinates, PanelLaneAccessAttr{});
-  }]>];
-}
-def Cpu_PanelSplat : Inst<"panel_splat", [Pure]> {
-  let arguments = (ins AnyType:$scalar);
-  let results = (outs AnyType:$result);
-}
-def Cpu_PanelScale : Inst<"panel_scale", [Pure, AllTypesMatch<["panel", "result"]>]> {
-  let arguments = (ins AnyType:$scalar, AnyType:$panel);
-  let results = (outs AnyType:$result);
-}
-def Cpu_PanelMultiply : Inst<"panel_multiply", [Pure, AllTypesMatch<["lhs", "result"]>]> {
-  let arguments = (ins AnyType:$lhs, AnyType:$rhs);
-  let results = (outs AnyType:$result);
-}
-def Cpu_PanelWrite : Inst<"panel_write"> {
-  let arguments = (ins AnyType:$view, AnyType:$value, Variadic<Index>:$coordinates,
-                       OptionalAttr<Cpu_PanelLaneAccess>:$lanes);
-  let builders = [OpBuilder<(ins "::mlir::Value":$view, "::mlir::Value":$value,
-                               "::mlir::ValueRange":$coordinates), [{
-    build($_builder, $_state, view, value, coordinates, PanelLaneAccessAttr{});
-  }]>];
-}
 def Cpu_PanelEncoding : AttrDef<Cpu_Dialect, "PanelEncoding"> {
   let mnemonic = "panel_encoding";
-  let parameters = (ins "::mlir::DenseI64ArrayAttr":$axes, "bool":$slice);
+  let parameters = (ins "::mlir::DenseI64ArrayAttr":$axes);
   let assemblyFormat = "`<` struct(params) `>`";
-}
-def Cpu_PanelSlice : Inst<"panel_slice", [Pure]> {
-  let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates);
-  let results = (outs AnyType:$slice);
 }
 def Cpu_PanelAssume : Inst<"panel_assume"> {
   let arguments = (ins Index:$value, Index:$bound, BoolAttr:$upper);
-}
-def Cpu_PanelAccumulatorBuffer : Inst<"panel_accumulator_buffer"> {
-  let arguments = (ins TypeAttr:$dtype, I64Attr:$count, I64Attr:$alignment);
-  let results = (outs Index:$buffer);
 }
 def Cpu_PanelAccumulatorInit : Inst<"panel_accumulator_init"> {
   let arguments = (ins Optional<AnyFixedVectorOfNonZeroRank>:$init, I64Attr:$width);
@@ -375,6 +318,7 @@ def Cpu_CheckPanelStatus : Inst<"check_panel_status"> {
   let arguments = (ins I32:$status);
 }
 def Cpu_BoundPanel : Inst<"bound_panel", [SingleBlock, IsolatedFromAbove]> {
+  let arguments = (ins ArrayAttr:$axes);
   let regions = (region SizedRegion<1>:$body);
 }
 def Cpu_BoundPanelYield : Inst<"bound_panel_yield", [Pure, Terminator]> {
@@ -383,13 +327,13 @@ def Cpu_BoundPanelYield : Inst<"bound_panel_yield", [Pure, Terminator]> {
 def Cpu_MatrixExecutable : Inst<"matrix_executable", [SingleBlock]> {
   let arguments = (ins DenseI64ArrayAttr:$extents, DenseI64ArrayAttr:$tile,
                        FlatSymbolRefAttr:$implementation, I32Attr:$engine,
-                       StrAttr:$denormal_mode,
+                       ArrayAttr:$axes, StrAttr:$denormal_mode,
                        BoolAttr:$rounds_bf16, BoolAttr:$uses_bf16_math,
                        BoolAttr:$uses_f16_math, BoolAttr:$uses_mx8_math,
                        BoolAttr:$uses_u16_pack_transpose,
                        OptionalAttr<UnitAttr>:$uses_minimumf,
                        OptionalAttr<ArrayAttr>:$quant_formats);
-  let regions = (region SizedRegion<1>:$slots, SizedRegion<1>:$panel,
+  let regions = (region SizedRegion<1>:$panel,
                        SizedRegion<1>:$host);
   let hasVerifier = 1;
 }

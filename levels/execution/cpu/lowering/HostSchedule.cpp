@@ -142,16 +142,15 @@ unsigned slotOf(Value value) {
 }
 
 struct MatrixHostSchedule {
-  MatrixHostSchedule(func::FuncOp fn, Operation *task)
+  MatrixHostSchedule(func::FuncOp fn, Operation *task, ArrayRef<PanelParameter> views)
       : fn(fn), task(task), taskBody(task->getRegion(0).front()),
         domain(taskBody.front()), buffers(fn), b(taskBody.getTerminator()),
-        hBb(b.create<HostSchedule>(loc).getBody().emplaceBlock()) {
+        hBb(b.create<HostSchedule>(loc).getBody().emplaceBlock()), views(views) {
     for (unsigned i = 0; i < fn.getNumArguments(); ++i)
       hostArgs.push_back(hBb.addArgument(b.getIndexType(), loc));
     workersVal = hBb.addArgument(b.getIndexType(), loc);
     b.setInsertionPointToEnd(&hBb);
     b.create<end>(loc);
-    llvm::append_range(views, taskBody.getOps<PanelView>());
     if (windowed) {
       auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slotOf(dstArg), "cpu.shape");
       headExt = std::max<int64_t>(1, shape[2]);
@@ -197,7 +196,7 @@ struct MatrixHostSchedule {
   OpBuilder b;
   Block &hBb;
   HostBuilder host{b, loc};
-  SmallVector<PanelView> views;
+  ArrayRef<PanelParameter> views;
   SmallVector<Value> hostArgs;
   Value workersVal;
   MatrixWorkspace workspace;
@@ -425,8 +424,8 @@ void MatrixHostSchedule::emitOwnedTiles(const std::optional<StreamedTile> &strea
       tlsATileBuf, tlsBGrpBuf, vCiLocal, {}};
   SmallVector<Value> slotPtrs;
   SmallVector<int64_t> flatStrides;
-  for (auto [i, view] : llvm::enumerate(taskBody.getOps<PanelView>())) {
-    llvm::append_range(flatStrides, view.getStrides());
+  for (auto [i, view] : llvm::enumerate(views)) {
+    llvm::append_range(flatStrides, view.strides);
     slotPtrs.push_back(addresses.bind(b, view, i));
   }
 
@@ -479,7 +478,7 @@ Value MatrixHostSchedule::bindSlot(size_t i, HostTile &tile) {
   PanelAddressBindings addresses{hostArgs, workspace.slots, origin, M_v, nr_v,
                                  nc_v, tile.aTile, tile.bGrp, tile.ci, tile.cb};
   Value binding = addresses.bind(b, views[i], i);
-  if (views[i].getPrivateBytes())
+  if (views[i].privateBytes)
     tile.routedOutBuf = binding;
   return binding;
 }
@@ -573,7 +572,7 @@ void MatrixHostSchedule::emitLinearTiles() {
 } // namespace
 
 LogicalResult materializeMatrixHostSchedule(func::FuncOp fn, bool independentPacking,
-                                               MatrixPanelKernel kernel) {
+                                               MatrixPanelKernel kernel, ArrayRef<PanelParameter> views) {
   auto *task = findMatrixTask(fn);
   if (!task)
     return success();
@@ -582,8 +581,8 @@ LogicalResult materializeMatrixHostSchedule(func::FuncOp fn, bool independentPac
       !body.getOps<HostSchedule>().empty())
     return success();
   if (kernel == MatrixPanelKernel::PreparedBrgemm)
-    materializeBrgemmPlan(fn);
-  MatrixHostSchedule schedule(fn, task);
+    materializeBrgemmPlan(fn, views);
+  MatrixHostSchedule schedule(fn, task, views);
   return schedule.build(independentPacking, kernel);
 }
 

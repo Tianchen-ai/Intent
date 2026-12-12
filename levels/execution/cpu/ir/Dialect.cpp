@@ -26,22 +26,6 @@
 #define GET_OP_CLASSES
 #include "Ops.cpp.inc"
 
-mlir::LogicalResult intentdsl::cpu::PanelView::verify() {
-  auto rank = static_cast<size_t>(getView().getType().getRank());
-  if (getExtents().size() != rank || getAxes().size() != rank ||
-      getStrides().size() != rank || getElementType() != getView().getType().getElementType())
-    return emitOpError("expects one extent, axis and stride per panel dimension");
-  if (getStorage() > static_cast<unsigned>(PanelStorage::PrivateOutput))
-    return emitOpError("unknown panel storage kind");
-  auto origin = getOrigin();
-  if (origin.size() % 2)
-    return emitOpError("expects coordinate/stride pairs at the panel origin");
-  for (size_t i = 0; i < origin.size(); i += 2)
-    if (origin[i] < 0 || origin[i] > static_cast<int64_t>(PanelCoord::Head))
-      return emitOpError("unknown panel coordinate");
-  return mlir::success();
-}
-
 mlir::LogicalResult intentdsl::cpu::BindPanel::verify() {
   auto layout = static_cast<PanelAddressMode>(getLayout());
   size_t count = getCoordinates().size();
@@ -78,13 +62,15 @@ mlir::LogicalResult intentdsl::cpu::MatrixExecutable::verify() {
   if (!fn || getExtents().size() != 4 || getTile().size() != 4 ||
       getEngine() > static_cast<uint32_t>(MatrixEngine::Bf16Dot))
     return emitOpError("expects a function and a bound matrix engine and geometry");
-  if (!getSlots().hasOneBlock() || !getPanel().hasOneBlock() ||
-      !getHost().hasOneBlock() ||
-      !llvm::hasSingleElement(llvm::make_filter_range(
-          getSlots().front().getOps<PanelView>(), [](PanelView view) {
-            return view.getWrites();
-          })))
-    return emitOpError("expects slot, panel and host blocks with one writable slot");
+  if (!getPanel().hasOneBlock() || !getHost().hasOneBlock() || getAxes().empty() ||
+      getPanel().front().getNumArguments() < getAxes().size() + 2)
+    return emitOpError("expected matrix panel parameters, M/N bounds and a host region");
+  for (auto [arg, axes] : llvm::zip(getPanel().front().getArguments(), getAxes())) {
+    auto type = mlir::dyn_cast<mlir::MemRefType>(arg.getType());
+    auto labels = mlir::dyn_cast<mlir::DenseI64ArrayAttr>(axes);
+    if (!type || !labels || type.getRank() != labels.size())
+      return emitOpError("expected an axis label for every panel dimension");
+  }
   if (getHost().front().getNumArguments() != fn.getNumArguments() + 1)
     return emitOpError("expects one host binding per function argument and worker count");
   return mlir::success();

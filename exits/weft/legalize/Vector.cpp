@@ -1,6 +1,7 @@
 #include "../ir/WeftTypes.h"
 #include "Ordered.h"
 #include "compilerinfra/Assembly.h"
+#include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "intentdsl/levels/execution/cpu/ir/NativeVectors.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerCodegen.h"
@@ -58,7 +59,8 @@ struct InWeftProgram : Pattern {
   using Pattern::Pattern;
   LogicalResult matchAndRewrite(Op op, PatternRewriter &rw) const override {
     for (Operation *parent = op->getParentOp(); parent; parent = parent->getParentOp())
-      if (parent->getName().getStringRef() == "cpu.owner_task")
+      if (parent->getName().getStringRef() == "cpu.owner_task" ||
+          isa<intentdsl::cpu::MatrixExecutable>(parent))
         return rw.notifyMatchFailure(op, "owner lanes are not materialized yet");
     return Pattern::matchAndRewrite(op, rw);
   }
@@ -591,8 +593,8 @@ struct Transfer : OpRewritePattern<Op> {
   using OpRewritePattern<Op>::OpRewritePattern;
   LogicalResult matchAndRewrite(Op op, PatternRewriter &rw) const override {
     constexpr bool read = std::is_same_v<Op, vector::TransferReadOp>;
-    auto type = op.getVectorType();
     auto loc = op.getLoc();
+    auto type = op.getVectorType();
     auto binding = op.getSource().template getDefiningOp<UnrealizedConversionCastOp>();
     if (!binding || binding.getInputs().size() != 1 || type.isScalable() ||
         type.getRank() != 1 || !op.getPermutationMap().isMinorIdentity() ||
@@ -1324,6 +1326,43 @@ LogicalResult realizeOrderedContractions(Operation &kernel,
     op->emitError("cannot legalize expanded panel operation");
     return WalkResult::interrupt();
   }).wasInterrupted() ? failure() : success();
+}
+
+template<class Op>
+struct MatrixMemory : OpConversionPattern<Op> {
+  using OpConversionPattern<Op>::OpConversionPattern;
+  LogicalResult matchAndRewrite(Op op, typename Op::Adaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    constexpr bool scalar = std::is_same_v<Op, memref::LoadOp> || std::is_same_v<Op, memref::StoreOp>;
+    constexpr bool read = std::is_same_v<Op, memref::LoadOp> || std::is_same_v<Op, vector::TransferReadOp>;
+    Value source;
+    if constexpr (scalar) source = args.getMemref();
+    else source = args.getSource();
+    auto view = dyn_cast<WeftType>(source.getType());
+    if (!view || view.getKind() != WeftTypeKind::View)
+      return failure();
+    ValueRange indices = args.getIndices();
+    if constexpr (!scalar) {
+      if (op.getMask() || op.getVectorType().getRank() != 1 || !op.isDimInBounds(0) ||
+          !op.getPermutationMap().isMinorIdentity() || !matchPattern(op.getIndices().back(), m_Zero()) ||
+          op.getVectorType().getDimSize(0) != view.getDims().back())
+        return rw.notifyMatchFailure(op, "transfer does not span the bound panel row");
+      indices = indices.drop_back();
+    }
+    Type result = view.getElementType();
+    if constexpr (!scalar)
+      result = WeftType::getValue(rw.getContext(), result, view.getDims().take_back(), view.getAxes().take_back());
+    Value part = slice(rw, op.getLoc(), source, indices, !scalar, result, read);
+    if constexpr (read)
+      rw.replaceOp(op, part);
+    else
+      rw.template replaceOpWithNewOp<TaskCommitOp>(op, args.getOperands().front(), part);
+    return success();
+  }
+};
+void populateMatrixMemory(RewritePatternSet &patterns) {
+  patterns.add<MatrixMemory<memref::LoadOp>, MatrixMemory<memref::StoreOp>,
+               MatrixMemory<vector::TransferReadOp>, MatrixMemory<vector::TransferWriteOp>>(patterns.getContext());
 }
 
 void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate) {

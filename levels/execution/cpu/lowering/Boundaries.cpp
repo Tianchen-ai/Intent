@@ -10,6 +10,7 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
@@ -222,7 +223,7 @@ struct ScheduleVectorLoops
       : matrix(matrix) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<intentdsl::cpu::CpuDialect, scf::SCFDialect,
-                    vector::VectorDialect>();
+                    bufferization::BufferizationDialect, vector::VectorDialect>();
   }
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>()) {

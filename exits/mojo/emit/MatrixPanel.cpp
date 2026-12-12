@@ -13,16 +13,8 @@ void addPanelRules(TerminalPrinter &p) {
   rules[MojoBrgemmCall::getOperationName().str()] = PrintRule::format(
       "var $r0 = external_call[\"intent_brgemm_tile\", Int32]($0, $1, $2, $3, $4)");
   rules[MojoPanelReturn::getOperationName().str()] = PrintRule::format("return Int32({code})");
-  rules[MojoEpilogueAdd::getOperationName().str()] = PrintRule::format("var $r0 = $0 + $1");
   rules[MojoEpilogueRoundBf16::getOperationName().str()] =
       PrintRule::format("var $r0 = round_bf16[{width}]($0)");
-  addEnterRule(p, MojoEpilogueCast::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               c.line("var " + view.result(0).str() + " = " +
-                      view.operand(0).str() + ".cast[" +
-                      mojoDTypeName(view.resultType(0)) + "]()" );
-               return llvm::Error::success();
-             });
 
   rules[MojoPanelFn::getOperationName().str()] = PrintRule::local(
       [](const LocalOpView &view, PrintPoint at,

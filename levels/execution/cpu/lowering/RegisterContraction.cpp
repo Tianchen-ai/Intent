@@ -35,8 +35,9 @@ void lowerOuterProduct(IRRewriter &rw, linalg::MatmulOp op, VectorType rowType,
   Value rhs = read(op.getInputs()[1]);
   Value lhs = rw.create<memref::LoadOp>(loc, op.getInputs()[0], origin);
   Value prior = read(op.getOutputs()[0]);
-  Value product = rw.create<PanelScale>(loc, rowType, lhs, rhs);
-  Value sum = rw.create<PanelAdd>(loc, rowType, prior, product);
+  Value broadcast = rw.create<vector::BroadcastOp>(loc, rowType, lhs);
+  Value product = rw.create<arith::MulFOp>(loc, broadcast, rhs);
+  Value sum = rw.create<arith::AddFOp>(loc, prior, product);
   rw.create<vector::TransferWriteOp>(loc, sum, op.getOutputs()[0], origin, ArrayRef<bool>{true});
   rw.eraseOp(op);
 }
@@ -97,7 +98,7 @@ LogicalResult tileRegisterContraction(
   Value out = rw.create<memref::AllocaOp>(loc, MemRefType::get({m, n}, element));
   auto rowType = VectorType::get({n}, element);
   Value zero = rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(element));
-  Value initial = rw.create<PanelSplat>(loc, rowType, zero);
+  Value initial = rw.create<vector::BroadcastOp>(loc, rowType, zero);
   Value first = rw.create<arith::ConstantIndexOp>(loc, 0);
   SmallVector<Value> rows;
   for (int64_t i = 0; i < m; ++i) {
@@ -154,18 +155,6 @@ LogicalResult tileRegisterContraction(
   FrozenRewritePatternSet fold{std::move(aliases)};
   if (failed(applyPatternsGreedily(panel, fold)))
     return failure();
-  panel->walk([&](memref::LoadOp load) {
-    if (load.getMemRef() == lhs) {
-      rw.setInsertionPoint(load);
-      rw.replaceOpWithNewOp<PanelRead>(load, element, lhs, load.getIndices());
-    }
-  });
-  panel->walk([&](vector::TransferReadOp read) {
-    if (read.getSource() == rhs && matchPattern(read.getIndices().back(), m_Zero())) {
-      rw.setInsertionPoint(read);
-      rw.replaceOpWithNewOp<PanelRead>(read, rowType, rhs, read.getIndices().take_front());
-    }
-  });
   RewritePatternSet placement(rw.getContext());
   placement.add<CoalesceDepth>(rw.getContext());
   if (failed(applyPatternsGreedily(panel, std::move(placement))))
@@ -183,13 +172,6 @@ LogicalResult tileRegisterContraction(
     return failure();
   DominanceInfo dominance(panel);
   eliminateCommonSubExpressions(rw, dominance, panel);
-  panel->walk([&](arith::AddIOp add) {
-    rw.setInsertionPoint(add);
-    rw.replaceOpWithNewOp<PanelAdd>(add, add.getType(), add.getLhs(), add.getRhs());
-  });
-  panel->walk([&](arith::ConstantOp op) {
-    op->setAttr("cpu.register_tile", rw.getUnitAttr());
-  });
   return success();
 }
 } // namespace intentdsl::cpu
