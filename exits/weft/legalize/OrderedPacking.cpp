@@ -228,11 +228,8 @@ Value packHost(OpBuilder &b, Operation &team, Value hostSlotArg, const Panel &p,
   SmallVector<Value> allocOps{cIdx(elements)};
   allocOps.append(cleanup.begin(), cleanup.end());
   Value packedBuf =
-      makeHostOp(b, loc, "host_alloc", allocOps, {b.getIndexType()},
-                 {b.getNamedAttr("elem_type", TypeAttr::get(u16Ty)),
-                  b.getNamedAttr("ws_slot", b.getI64IntegerAttr(-1)),
-                  b.getNamedAttr("placement", b.getStringAttr("invocation")),
-                  b.getNamedAttr("elem_bytes", b.getI64IntegerAttr(2))})
+      makeHostOp(b, loc, "host_invocation_buffer", allocOps, {b.getIndexType()},
+                 {b.getNamedAttr("elem_type", TypeAttr::get(u16Ty))})
           ->getResult(0);
 
   b.setInsertionPointAfter(&team);

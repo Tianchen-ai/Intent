@@ -1,7 +1,6 @@
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/execution/cpu/ir/HostPackingPatterns.h"
 #include "mlir/Transforms/DialectConversion.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "Dialect.h.inc"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
@@ -78,19 +77,18 @@ struct MatrixPackingTarget {
                   DenseI64ArrayAttr{})
         .getBody();
   }
-  static void replaceAllocation(ConversionPatternRewriter &rw,
-                                intentdsl::cpu::AllocBuffer op, Value count,
-                                ValueRange cleanup) {
-    rw.replaceOpWithNewOp<HostAllocOp>(
-        op, rw.getIndexType(), count, cleanup, op.getStorageTypeAttr(),
-        op.getWorkspaceSlotAttr(), op.getPlacementAttr(), op.getElementBytesAttr(),
-        op.getElementsAttr(), op.getCleanupSlotsAttr());
-  }
-  static void scratch(ConversionPatternRewriter &rw, memref::AllocaOp op,
-                      Value count, IntegerAttr extent) {
+  using Workspace = HostWorkspaceBufferOp;
+  static void scratch(ConversionPatternRewriter &rw, Operation *op,
+                      Value count, TypeAttr elem, IntegerAttr alignment, IntegerAttr extent) {
     rw.replaceOpWithNewOp<HostStackBufferOp>(
-        op, rw.getIndexType(), count, TypeAttr::get(op.getType().getElementType()),
-        op.getAlignmentAttr(), extent);
+        op, rw.getIndexType(), count, elem, alignment, extent);
+  }
+  template <typename Op>
+  static void threadLocal(ConversionPatternRewriter &rw, Op op, Value count,
+                          ValueRange cleanup, TypeAttr elem, IntegerAttr slot, IntegerAttr extent) {
+    rw.replaceOpWithNewOp<HostAllocOp>(
+        op, rw.getIndexType(), count, cleanup, elem, slot, op.getPlacementAttr(),
+        op.getElementBytesAttr(), extent, op.getCleanupSlotsAttr());
   }
   static void replaceRelease(ConversionPatternRewriter &rw,
                              intentdsl::cpu::ReleaseBuffer op, Value ptr) {
@@ -122,52 +120,6 @@ struct LowerPanelInvoke : OpConversionPattern<intentdsl::cpu::PanelInvoke> {
   }
 };
 
-
-struct LowerPanelWorkspaceAcquire
-    : OpConversionPattern<intentdsl::cpu::PanelWorkspaceAcquire> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelWorkspaceAcquire op,
-                                OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<HostAllocOp>(
-        op, rw.getIndexType(), args.getCount(), args.getCleanup(), op.getElementAttr(),
-        op.getSlotAttr(), op.getPlacementAttr(), op.getElementBytesAttr(),
-        op.getStaticCountAttr(), op.getCleanupSlotsAttr());
-    return success();
-  }
-};
-
-struct LowerHostAllocation : OpConversionPattern<HostAllocOp> {
-  using OpConversionPattern::OpConversionPattern;
-
-  LogicalResult matchAndRewrite(HostAllocOp op, OpAdaptor operands,
-                                ConversionPatternRewriter &rw) const override {
-    auto place = op.getPlacement();
-    auto loc = op.getLoc();
-    auto type = op.getBuf().getType();
-    auto elem = op.getElemTypeAttr();
-    if (place == "stack") {
-      rw.replaceOpWithNewOp<HostStackBufferOp>(
-          op, type, operands.getCount(), elem, rw.getI64IntegerAttr(64),
-          op.getStaticCountAttr());
-      return success();
-    }
-    if (place == "invocation") {
-      rw.replaceOpWithNewOp<HostInvocationBufferOp>(
-          op, type, operands.getCount(), operands.getCleanup(), elem);
-      return success();
-    }
-    if (place != "heap")
-      return rw.notifyMatchFailure(op, "unknown host allocation placement");
-    auto cleanup = operands.getCleanup();
-    auto slots = op.getCleanupSlotsAttr();
-    if (!slots)
-      slots = rw.getDenseI64ArrayAttr(SmallVector<int64_t>(cleanup.size(), 3));
-    rw.replaceOpWithNewOp<HostWorkspaceBufferOp>(
-        op, type, operands.getCount(), cleanup, elem, op.getWsSlotAttr(), slots);
-    return success();
-  }
-};
 } // namespace
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
@@ -176,7 +128,6 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   gate.illegalOps.insert(HostThreadId::getOperationName().str());
   gate.illegalOps.insert(HostErrorPending::getOperationName().str());
   gate.illegalOps.insert(HostContinueIf::getOperationName().str());
-  gate.illegalOps.insert(PanelWorkspaceAcquire::getOperationName().str());
   compilerinfra::PatternContribution hostSchedule;
   hostSchedule.name = "host-schedule";
   hostSchedule.at = "weft@realized";
@@ -184,8 +135,7 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   hostSchedule.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                               const compilerinfra::TargetProfile &) {
     using intentdsl::cpu::detail::LowerPackingPrimitive;
-    patterns.add<LowerPanelWorkspaceAcquire,
-                 LowerPackingPrimitive<HostContinueIf, HostGuardContinueOp>,
+    patterns.add<LowerPackingPrimitive<HostContinueIf, HostGuardContinueOp>,
                  LowerPackingPrimitive<HostErrorPending, HostStatusNonzeroOp>,
                  LowerPackingPrimitive<HostThreadId, HostOmpTidOp>>(
         patterns.getContext());
@@ -209,23 +159,5 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   intentdsl::cpu::registerHostPacking<MatrixPackingTarget>(unit, gate, "weft@realized");
   intentdsl::cpu::registerHostWorkspace<MatrixPackingTarget>(unit, gate,
                                                              "weft@realized");
-  compilerinfra::PatternContribution pattern;
-  pattern.name = "host-transfers";
-  pattern.at = "weft@realized";
-  pattern.kind = compilerinfra::PatternKind::Conversion;
-  pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
-                        const compilerinfra::TargetProfile &) {
-    patterns.add<LowerHostAllocation>(
-        patterns.getContext());
-  };
-  pattern.dynamicOps = {
-      {HostAllocOp::getOperationName().str(),
-       [](Operation *operation, const compilerinfra::TargetProfile &) {
-         return cast<HostAllocOp>(operation).getPlacement() == "tls";
-       }}};
-  pattern.dependentDialects = [](DialectRegistry &r) {
-    r.insert<WeftHostDialect>();
-  };
-  unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

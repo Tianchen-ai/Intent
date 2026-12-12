@@ -2,7 +2,6 @@
 #include "intentdsl/levels/execution/cpu/ir/HostPackingPatterns.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "mlir/Transforms/DialectConversion.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "Dialect.h.inc"
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
@@ -19,15 +18,6 @@ struct LowerPanelInvoke : OpConversionPattern<intentdsl::cpu::PanelInvoke> {
                                 ConversionPatternRewriter &rw) const override {
     rw.replaceOpWithNewOp<MojoHostCallPanel>(
         op, args.getArguments(), op.getArityAttr(), op.getUsesBrgemmAttr());
-    return success();
-  }
-};
-
-struct LowerBrgemmPlanDecl : OpConversionPattern<intentdsl::cpu::BrgemmPlanDecl> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::BrgemmPlanDecl op, OpAdaptor,
-                                ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<MojoHostBrgemmPlanDecl>(op);
     return success();
   }
 };
@@ -59,31 +49,6 @@ struct LowerBrgemmSelect : OpConversionPattern<intentdsl::cpu::BrgemmSelect> {
   }
 };
 
-struct LowerPanelWorkspaceAcquire
-    : OpConversionPattern<intentdsl::cpu::PanelWorkspaceAcquire> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelWorkspaceAcquire op,
-                                OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<MojoHostAlloc>(
-        op, rw.getIndexType(), args.getCount(), args.getCleanup(), op.getElementAttr(),
-        op.getSlotAttr(), op.getPlacementAttr(), op.getElementBytesAttr(),
-        op.getCleanupSlotsAttr());
-    return success();
-  }
-};
-
-struct LowerDot4Quad : OpConversionPattern<intentdsl::cpu::PackDot4Quad> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PackDot4Quad op, OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<MojoHostPackDot4QuadOp>(
-        op, args.getDestination(), args.getSource(), args.getCorrection(),
-        args.getColumn(), op.getStridesAttr());
-    return success();
-  }
-};
-
 struct MatrixPackingTarget {
   using Host = MojoHostFn;
   static void linearOffset(ConversionPatternRewriter &rw, affine::AffineApplyOp op,
@@ -110,7 +75,7 @@ struct MatrixPackingTarget {
 
   static void addPackingPrimitives(RewritePatternSet &patterns, TypeConverter &types) {
     using intentdsl::cpu::detail::LowerPackingPrimitive;
-    patterns.add<LowerDot4Quad,
+    patterns.add<LowerPackingPrimitive<intentdsl::cpu::PackDot4Quad, MojoHostPackDot4QuadOp>,
                  LowerPackingPrimitive<intentdsl::cpu::Mx8DecodeElement, MojoHostDecodeMx8ElementOp>>(
         patterns.getContext());
   }
@@ -137,19 +102,18 @@ struct MatrixPackingTarget {
                   loop.getStep(rw).front(), attrs.getNowait(), attrs.getSimd(),
                   attrs.getSchedule(), attrs.getChunk()).getBody();
   }
-  static void replaceAllocation(ConversionPatternRewriter &rw,
-                                intentdsl::cpu::AllocBuffer op, Value count,
-                                ValueRange cleanup) {
-    rw.replaceOpWithNewOp<MojoHostAlloc>(
-        op, rw.getIndexType(), count, cleanup, op.getStorageTypeAttr(),
-        op.getWorkspaceSlotAttr(), op.getPlacementAttr(), op.getElementBytesAttr(),
-        op.getCleanupSlotsAttr());
-  }
-  static void scratch(ConversionPatternRewriter &rw, memref::AllocaOp op,
-                      Value count, IntegerAttr extent) {
+  using Workspace = MojoHostWorkspaceBufferOp;
+  static void scratch(ConversionPatternRewriter &rw, Operation *op,
+                      Value count, TypeAttr elem, IntegerAttr alignment, IntegerAttr extent) {
     rw.replaceOpWithNewOp<MojoHostStackBufferOp>(
-        op, rw.getIndexType(), count, TypeAttr::get(op.getType().getElementType()),
-        op.getAlignmentAttr());
+        op, rw.getIndexType(), count, elem, alignment);
+  }
+  template <typename Op>
+  static void threadLocal(ConversionPatternRewriter &rw, Op op, Value count,
+                          ValueRange cleanup, TypeAttr elem, IntegerAttr slot, IntegerAttr extent) {
+    rw.replaceOpWithNewOp<MojoHostAlloc>(
+        op, rw.getIndexType(), count, cleanup, elem, slot, op.getPlacementAttr(),
+        op.getElementBytesAttr(), op.getCleanupSlotsAttr());
   }
   static void replaceRelease(ConversionPatternRewriter &rw,
                              intentdsl::cpu::ReleaseBuffer op, Value ptr) {
@@ -169,31 +133,6 @@ struct MatrixPackingTarget {
 
 };
 
-struct LowerHostAllocation : OpConversionPattern<MojoHostAlloc> {
-  using OpConversionPattern::OpConversionPattern;
-
-  LogicalResult matchAndRewrite(MojoHostAlloc op, OpAdaptor operands,
-                                ConversionPatternRewriter &rw) const override {
-    auto place = op.getPlacement();
-    auto loc = op.getLoc();
-    auto type = op.getBuf().getType();
-    auto elem = op.getElemTypeAttr();
-    if (place == "stack") {
-      rw.replaceOpWithNewOp<MojoHostStackBufferOp>(
-          op, type, operands.getCount(), elem, rw.getI64IntegerAttr(64));
-      return success();
-    }
-    if (place != "heap")
-      return rw.notifyMatchFailure(op, "unknown host allocation placement");
-    auto cleanup = operands.getCleanupPtrs();
-    auto slots = op.getCleanupSlotsAttr();
-    if (!slots)
-      slots = rw.getDenseI64ArrayAttr({});
-    rw.replaceOpWithNewOp<MojoHostWorkspaceBufferOp>(
-        op, type, operands.getCount(), cleanup, elem, op.getWsSlotAttr(), slots);
-    return success();
-  }
-};
 } // namespace
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
@@ -205,8 +144,7 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
                        BrgemmScratchAcquire::getOperationName(),
                        BrgemmScratchRelease::getOperationName(),
                        BrgemmContextBegin::getOperationName(),
-                       BrgemmContextEnd::getOperationName(),
-                       PanelWorkspaceAcquire::getOperationName()})
+                       BrgemmContextEnd::getOperationName()})
     gate.illegalOps.insert(op.str());
   compilerinfra::PatternContribution hostSchedule;
   hostSchedule.name = "host-schedule";
@@ -215,8 +153,7 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   hostSchedule.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                               const compilerinfra::TargetProfile &) {
     using intentdsl::cpu::detail::LowerPackingPrimitive;
-    patterns.add<LowerPanelWorkspaceAcquire,
-                 LowerPackingPrimitive<HostWorkerOk, MojoHostThrOk>,
+    patterns.add<LowerPackingPrimitive<HostWorkerOk, MojoHostThrOk>,
                  LowerPackingPrimitive<HostPointerValid, MojoHostPtrValid>,
                  LowerPackingPrimitive<HostContinueIf, MojoHostGuardContinue>,
                  LowerPackingPrimitive<BrgemmScratchAcquire, MojoHostThreadScratchAlloc>,
@@ -237,7 +174,8 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   calls.kind = compilerinfra::PatternKind::Conversion;
   calls.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                       const compilerinfra::TargetProfile &) {
-    patterns.add<LowerPanelInvoke, LowerBrgemmPlanDecl, LowerBrgemmLookup,
+    patterns.add<LowerPanelInvoke, LowerBrgemmLookup,
+                 intentdsl::cpu::detail::LowerPackingPrimitive<BrgemmPlanDecl, MojoHostBrgemmPlanDecl>,
                  LowerBrgemmSelect,
                  intentdsl::cpu::detail::LowerPackingPrimitive<BrgemmMarkRows,
                                                                MojoHostBrgemmMarkRows>>(
@@ -251,23 +189,5 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   intentdsl::cpu::registerHostPacking<MatrixPackingTarget>(unit, gate, "mojo@realized");
   intentdsl::cpu::registerHostWorkspace<MatrixPackingTarget>(unit, gate,
                                                              "mojo@realized");
-  compilerinfra::PatternContribution pattern;
-  pattern.name = "host-transfers";
-  pattern.at = "mojo@realized";
-  pattern.kind = compilerinfra::PatternKind::Conversion;
-  pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
-                        const compilerinfra::TargetProfile &) {
-    patterns.add<LowerHostAllocation>(
-        patterns.getContext());
-  };
-  pattern.dynamicOps = {
-      {MojoHostAlloc::getOperationName().str(),
-       [](Operation *operation, const compilerinfra::TargetProfile &) {
-         return cast<MojoHostAlloc>(operation).getPlacement() == "tls";
-       }}};
-  pattern.dependentDialects = [](DialectRegistry &r) {
-    r.insert<RowMojoDialect>();
-  };
-  unit.patterns.push_back({std::move(pattern), COMPILERINFRA_SOURCE});
 }
 } // namespace CI_UNIT_NAMESPACE

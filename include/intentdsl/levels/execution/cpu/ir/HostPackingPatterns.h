@@ -154,7 +154,8 @@ struct HostStack : mlir::OpConversionPattern<mlir::memref::AllocaOp> {
     } else {
       return rw.notifyMatchFailure(op, "expected a static allocation or a flat variable-length array");
     }
-    Target::scratch(rw, op, count, extent);
+    Target::scratch(rw, op, count, mlir::TypeAttr::get(type.getElementType()),
+                    op.getAlignmentAttr(), extent);
     return mlir::success();
   }
 };
@@ -291,18 +292,46 @@ struct LowerDistributedLoop : mlir::OpConversionPattern<mlir::scf::ForallOp> {
   }
 };
 
-template <typename Target>
-struct WorkspaceAcquire : mlir::OpConversionPattern<AllocBuffer> {
-  using OpConversionPattern::OpConversionPattern;
-  mlir::LogicalResult matchAndRewrite(
-      AllocBuffer op, OpAdaptor args,
-      mlir::ConversionPatternRewriter &rw) const override {
-    if (!op.getWorkspaceSlotAttr() || !op.getStorageTypeAttr() ||
-        !op->template getParentOfType<typename Target::Host>() || op.getStreamLocal())
-      return rw.notifyMatchFailure(op, "workspace has no host binding");
-    auto count = rw.create<mlir::arith::ConstantIndexOp>(op.getLoc(),
-                                                        op.getElements());
-    Target::replaceAllocation(rw, op, count, args.getCleanup());
+// Both C entries use the same lease protocol. Select the final storage
+// primitive at the CPU boundary, while count and cleanup SSA are available.
+template <typename Target, typename Op>
+struct WorkspaceAcquire : mlir::OpConversionPattern<Op> {
+  using mlir::OpConversionPattern<Op>::OpConversionPattern;
+  mlir::LogicalResult matchAndRewrite(Op op, typename Op::Adaptor args,
+                                      mlir::ConversionPatternRewriter &rw) const override {
+    if (!op->template getParentOfType<typename Target::Host>())
+      return mlir::failure();
+    mlir::Value count;
+    mlir::IntegerAttr extent, slot;
+    mlir::TypeAttr element;
+    if constexpr (std::is_same_v<Op, AllocBuffer>) {
+      if (!op.getWorkspaceSlotAttr() || !op.getStorageTypeAttr() || op.getStreamLocal())
+        return rw.notifyMatchFailure(op, "workspace has no host binding");
+      count = rw.create<mlir::arith::ConstantIndexOp>(op.getLoc(), op.getElements());
+      extent = op.getElementsAttr();
+      slot = op.getWorkspaceSlotAttr();
+      element = op.getStorageTypeAttr();
+    } else {
+      count = args.getCount();
+      extent = op.getStaticCountAttr();
+      slot = op.getSlotAttr();
+      element = op.getElementAttr();
+    }
+    auto placement = op.getPlacement();
+    if (placement == "stack") {
+      Target::scratch(rw, op, count, element, rw.getI64IntegerAttr(64), extent);
+    } else if (placement == "tls") {
+      Target::threadLocal(rw, op, count, args.getCleanup(), element, slot, extent);
+    } else if (placement == "heap") {
+      auto slots = op.getCleanupSlotsAttr();
+      if (args.getCleanup().size() != (slots ? slots.size() : 0))
+        return rw.notifyMatchFailure(op, "expected one slot per cleanup pointer");
+      rw.template replaceOpWithNewOp<typename Target::Workspace>(
+          op, rw.getIndexType(), count, args.getCleanup(), element, slot,
+          slots ? slots : rw.getDenseI64ArrayAttr({}));
+    } else {
+      return rw.notifyMatchFailure(op, "unknown workspace placement");
+    }
     return mlir::success();
   }
 };
@@ -403,6 +432,7 @@ template <typename Target>
 void registerHostWorkspace(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate,
                            llvm::StringRef boundary) {
   gate.illegalOps.insert(AllocBuffer::getOperationName().str());
+  gate.illegalOps.insert(PanelWorkspaceAcquire::getOperationName().str());
   gate.illegalOps.insert(ReleaseBuffer::getOperationName().str());
   compilerinfra::PatternContribution pattern;
   pattern.name = "host-workspace";
@@ -410,7 +440,9 @@ void registerHostWorkspace(compilerinfra::Unit &unit, compilerinfra::DialectGate
   pattern.kind = compilerinfra::PatternKind::Conversion;
   pattern.populate = [](mlir::RewritePatternSet &patterns, mlir::TypeConverter *types,
                         const compilerinfra::TargetProfile &) {
-    patterns.add<detail::WorkspaceAcquire<Target>, detail::WorkspaceRelease<Target>>(
+    patterns.add<detail::WorkspaceAcquire<Target, AllocBuffer>,
+                 detail::WorkspaceAcquire<Target, PanelWorkspaceAcquire>,
+                 detail::WorkspaceRelease<Target>>(
         patterns.getContext());
   };
   pattern.dependentDialects = [](mlir::DialectRegistry &r) {

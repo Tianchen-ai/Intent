@@ -266,10 +266,9 @@ void MatrixHostSchedule::prepareBrgemm() {
   Block *rows = host.loop(c1, host.index(mr + 1), c1);
   host.enter(rows);
   // oneDNN measures ldb in logical columns. A packed B row advances
-  // c1 complete group of K elements for each of those columns.
-  const PanelParameter &rhs = views[1];
-  int64_t groupSize = rhs.extents.size() == 3 ? rhs.extents.back() : 1;
-  int64_t ldb = rhs.strides.front() / groupSize;
+  // one complete group of K elements for each of those columns.
+  int64_t groupSize = readPackedPanelGeometry(domain).rhsReductionGroup;
+  int64_t ldb = views[1].strides.front() / groupSize;
   b.create<BrgemmLookup>(
       loc, rows->getArgument(0), columnClass, width, K_v, workspace.heapBuffers,
       TypeAttr::get(brgemmElementType(domain)), b.getI64IntegerAttr(views[0].strides[0]),

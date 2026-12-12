@@ -79,16 +79,6 @@ struct LowerPanelBrgemm : OpConversionPattern<intentdsl::cpu::PanelBrgemm> {
   }
 };
 
-struct LowerCheckPanelStatus
-    : OpConversionPattern<intentdsl::cpu::CheckPanelStatus> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::CheckPanelStatus op,
-                                OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<MojoCheckStatus>(op, args.getStatus());
-    return success();
-  }
-};
 
 } // namespace
 
@@ -116,8 +106,8 @@ void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
   matrixEngine.kind = PatternKind::Conversion;
   matrixEngine.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                               const TargetProfile &) {
-    patterns.add<LowerPanelBrgemm, LowerCheckPanelStatus>(*types,
-                                                          patterns.getContext());
+    patterns.add<LowerPanelBrgemm, intentdsl::cpu::detail::LowerPackingPrimitive<CheckPanelStatus, MojoCheckStatus>>(
+        *types, patterns.getContext());
   };
   unit.patterns.push_back({std::move(matrixEngine), COMPILERINFRA_SOURCE});
   PatternContribution pattern;
