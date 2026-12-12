@@ -97,12 +97,27 @@ LogicalResult materializePointwiseOwnerSchedule(
     laneAlignment = std::lcm(laneAlignment, alignment / std::gcd(alignment, bytes));
   }
   int64_t width = shape.asArrayRef().back();
-  int64_t lanes = std::min<int64_t>(llvm::alignTo(width, laneAlignment),
-      llvm::alignDown(std::min(caps->budget, caps->capacity) / bytesPerLane, laneAlignment));
+  auto oldOwners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
+  int64_t capacity = llvm::alignDown(
+      std::min(caps->budget, caps->capacity) / bytesPerLane, laneAlignment);
+  // Amortize the two transfers and fences over consecutive whole rows.
+  // Bound the batch by both private storage and work per participant.
+  int64_t batch = 1;
+  if (shape.size() >= 2 && caps->consumers > 0 && width % laneAlignment == 0 &&
+      llvm::all_of(views, [&](View view) {
+        auto strides = view.strides.asArrayRef();
+        return strides.back() == 1 && strides[strides.size() - 2] == width;
+      })) {
+    int64_t rows = shape[shape.size() - 2];
+    int64_t limit = std::min(capacity, oldOwners / caps->consumers) / width;
+    while (batch <= limit / 2 && rows % (2 * batch) == 0)
+      batch *= 2;
+    width *= batch;
+  }
+  int64_t lanes = std::min<int64_t>(llvm::alignTo(width, laneAlignment), capacity);
   if (lanes <= 0 || width < laneAlignment)
     return success();
   int64_t tiles = llvm::divideCeil(width, lanes);
-  auto oldOwners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
   int64_t owners;
   if (llvm::MulOverflow(oldOwners / width, tiles, owners) ||
       llvm::MulOverflow(owners, lanes, owners))
@@ -135,6 +150,9 @@ LogicalResult materializePointwiseOwnerSchedule(
       [&](OpBuilder &at, Location loc, Value iv, ValueRange) {
         Value job = at.create<arith::IndexCastOp>(loc, i64, iv);
         Value row = at.create<arith::DivUIOp>(loc, job, tileCount);
+        if (batch > 1)
+          row = at.create<arith::MulIOp>(
+              loc, row, at.create<arith::ConstantIntOp>(loc, batch, 64));
         Value tile = at.create<arith::RemUIOp>(loc, job, tileCount);
         Value first = at.create<arith::MulIOp>(loc, tile, count);
         auto number = [&](int64_t n) {
