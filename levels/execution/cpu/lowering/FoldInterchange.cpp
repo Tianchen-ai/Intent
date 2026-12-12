@@ -1,3 +1,4 @@
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -110,8 +111,8 @@ void interchange(scf::ForOp bins, const CallFacts &facts, const RowMachine *mach
   DenseSet<Value> depends{bin, carry};
   bool expensiveProjection = false, contiguousRead = false;
   bool sharedFold = false;
-  auto disjointRead = [&](memref::LoadOp load) -> const llvm::json::Object * {
-    auto input = dyn_cast<BlockArgument>(load.getMemref());
+  auto disjointRead = [&](Value view) -> const llvm::json::Object * {
+    auto input = dyn_cast<BlockArgument>(view);
     if (!input || input.getOwner() != &fn.front() ||
         input.getArgNumber() >= facts.arguments.size())
       return nullptr;
@@ -121,13 +122,20 @@ void interchange(scf::ForOp bins, const CallFacts &facts, const RowMachine *mach
   };
   for (auto &op : body->without_terminator()) {
     if (auto load = dyn_cast<memref::LoadOp>(op)) {
-      auto *record = disjointRead(load);
+      auto *record = disjointRead(load.getMemref());
       if (!record)
         return;
       if (!load.getIndices().empty() && load.getIndices().back() == bin) {
         auto *s = record->getArray("strides");
         contiguousRead |= s && !s->empty() && s->back().getAsInteger() == 1;
       }
+    } else if (auto slice = dyn_cast<kir::OwnerSlice>(op)) {
+      // A projected dot may already contain a whole-row read. Share it
+      // under the same alias and column-independence rules as a scalar fold.
+      if (!rowBudget || key || slice.getStoredMember() ||
+          !disjointRead(slice.getOwnerView()) ||
+          llvm::any_of(slice.getOwnerIndices(), [&](Value v) { return depends.contains(v); }))
+        return;
     } else if (auto inner = dyn_cast<scf::ForOp>(op)) {
       // Reuse a reduction across all output columns only if the whole
       // region, including its indirect reads, is independent of the column.
@@ -139,7 +147,7 @@ void interchange(scf::ForOp bins, const CallFacts &facts, const RowMachine *mach
       if (llvm::any_of(captures, [&](Value v) { return depends.contains(v); }))
         return;
       for (Operation &point : inner.getBody()->without_terminator()) {
-        if (auto read = dyn_cast<memref::LoadOp>(point); read && disjointRead(read))
+        if (auto read = dyn_cast<memref::LoadOp>(point); read && disjointRead(read.getMemref()))
           continue;
         if (point.getNumRegions() || !isMemoryEffectFree(&point))
           return;
