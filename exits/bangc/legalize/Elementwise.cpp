@@ -7,6 +7,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Transforms/DialectConversion.h"
 
 #define GET_OP_CLASSES
@@ -111,6 +112,62 @@ struct LocalExactHalfCast : LocalMapConversion<arith::TruncFOp> {
 
 private:
   const TargetProfile &profile;
+};
+
+// The scalar legalization of maximum preserves NaNs in both operands.
+// Recover this operation before the generic lane loop consumes the map.
+struct LocalHalfPositive : LocalMapConversion<arith::TruncFOp, resultMap> {
+  using LocalMapConversion::LocalMapConversion;
+
+  static Value skipNanArm(Value value, Value operand) {
+    auto sel = value.getDefiningOp<arith::SelectOp>();
+    if (!sel || sel.getTrueValue() != operand)
+      return {};
+    auto cmp = sel.getCondition().getDefiningOp<arith::CmpFOp>();
+    if (!cmp || cmp.getPredicate() != arith::CmpFPredicate::UNE ||
+        cmp.getLhs() != operand || cmp.getRhs() != operand)
+      return {};
+    return sel.getFalseValue();
+  }
+
+  LogicalResult lowerMap(arith::TruncFOp root, LocalMapOp op,
+                         LocalMapOp::Adaptor args,
+                         ConversionPatternRewriter &b) const override {
+    auto lanes = getConstantIntValue(args.getLanes());
+    if (!op.getFull() || op.getIndexedInputsAttr() || op.getInputDivisorsAttr() ||
+        !lanes || *lanes <= 0 || *lanes % 64 || args.getInputs().size() != 1 ||
+        !root.getType().isF16() || !root.getIn().getType().isF32())
+      return failure();
+    // The comparison writes its mask into dst before multiplying by src.
+    Value src = op.getInputs().front();
+    if (!src.getDefiningOp<intentdsl::dsa::LocalAllocOp>() ||
+        !op.getOutput().getDefiningOp<intentdsl::dsa::LocalAllocOp>() ||
+        src == op.getOutput() || !elementType(src).isF16())
+      return failure();
+    auto first = root.getIn().getDefiningOp<arith::SelectOp>();
+    if (!first)
+      return failure();
+    Value x = first.getTrueValue();
+    auto extend = x.getDefiningOp<arith::ExtFOp>();
+    if (!extend || extend.getIn() != op.getBody().front().getArgument(0))
+      return failure();
+    Value rest = skipNanArm(root.getIn(), x);
+    auto second = rest ? rest.getDefiningOp<arith::SelectOp>() : arith::SelectOp();
+    if (!second)
+      return failure();
+    Value zero = second.getTrueValue();
+    auto promoted = zero.getDefiningOp<arith::ExtFOp>();
+    if (!promoted || !matchPattern(promoted.getIn(), m_PosZeroFloat()))
+      return failure();
+    Value value = skipNanArm(rest, zero);
+    auto max = value ? value.getDefiningOp<arith::MaxNumFOp>() : arith::MaxNumFOp();
+    if (!max || max.getLhs() != x || max.getRhs() != zero)
+      return failure();
+    b.create<PositiveHalfOrNanOp>(op.getLoc(), args.getOutput(),
+                                  args.getInputs().front(), args.getLanes());
+    b.eraseOp(op);
+    return success();
+  }
 };
 
 struct LocalI32Add : LocalMapConversion<arith::AddIOp> {
@@ -873,6 +930,7 @@ void localMapPatterns(Unit &u, DialectGate &gate) {
         patterns.add<LocalScalarIntrinsic<arith::ShRSIOp>,
                      LocalScalarIntrinsic<arith::AndIOp>,
                      LocalScalarIntrinsic<arith::SubIOp>,
+                     LocalHalfPositive,
                      LocalI32Add,
                      LocalFloatBinary<arith::AddFOp>,
                      LocalFloatBinary<arith::SubFOp>,

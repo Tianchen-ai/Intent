@@ -140,8 +140,11 @@ LogicalResult materializePointwiseOwnerSchedule(
         auto number = [&](int64_t n) {
           return at.create<arith::ConstantIntOp>(loc, n, 64).getResult();
         };
-        Value remaining = at.create<arith::SubIOp>(loc, number(width), first);
-        Value live = at.create<arith::MinUIOp>(loc, remaining, count);
+        Value live = count;
+        if (width % lanes) {
+          Value remaining = at.create<arith::SubIOp>(loc, number(width), first);
+          live = at.create<arith::MinUIOp>(loc, remaining, count);
+        }
         SmallVector<Value> coordinates(shape.size());
         coordinates.back() = first;
         for (unsigned axis = shape.size() - 1; axis > 0; --axis) {
