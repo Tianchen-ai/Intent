@@ -102,7 +102,8 @@ typedef struct IntentBrgemmKey {
 
 typedef struct IntentBrgemmEntry {
   IntentBrgemmKey key;
-  dnnl_brgemm_t brg;
+  dnnl_brgemm_t brg, accumulate;
+  int64_t block_rows;
   size_t scratch_bytes;
   struct IntentBrgemmEntry *next;
 } IntentBrgemmEntry;
@@ -156,6 +157,31 @@ static void transpose_f32(const float *restrict src, float *restrict dst,
       dst[j * ldd + i] = src[i * lds + j];
 }
 
+// Keep adjacent F32 microtiles in the private cache while the engine
+// advances through K. Both kernels write into the same row-major tile.
+enum { f32_columns = 32, f32_depth = 512 };
+
+static dnnl_brgemm_t build_brgemm(const IntentBrgemmKey *key, int accumulate,
+                                   size_t *scratch) {
+  dnnl_brgemm_t brg = NULL;
+  size_t bytes;
+  if (dnnl_brgemm_create(&brg, key->M, key->N, key->K, 1, key->lda, key->ldb,
+                         key->ldc, map_dtype(key->a_dt), map_dtype(key->b_dt),
+                         map_dtype(key->c_dt)) != dnnl_success ||
+      (accumulate && dnnl_brgemm_set_add_C(brg, 1) != dnnl_success) ||
+      dnnl_brgemm_finalize(brg) != dnnl_success ||
+      dnnl_brgemm_generate(brg) != dnnl_success ||
+      dnnl_brgemm_get_scratchpad_size(brg, &bytes) != dnnl_success ||
+      bytes > (size_t)INT64_MAX - 64u) {
+    if (brg)
+      dnnl_brgemm_destroy(brg);
+    return NULL;
+  }
+  if (bytes > *scratch)
+    *scratch = (bytes + 63u) & ~(size_t)63u;
+  return brg;
+}
+
 const void *intent_brgemm_get_ex(int64_t M, int64_t N, int64_t K, int64_t lda,
                                  int64_t ldb, int64_t ldc, int32_t a_dt,
                                  int32_t b_dt, int32_t c_dt, int32_t add_c) {
@@ -201,35 +227,32 @@ const void *intent_brgemm_get_ex(int64_t M, int64_t N, int64_t K, int64_t lda,
       return e;
     }
   }
-  dnnl_brgemm_t brg = NULL;
-  if (dnnl_brgemm_create(&brg, M, N, K, 1, lda, ldb, ldc, map_dtype(a_dt),
-                         map_dtype(b_dt), map_dtype(c_dt)) != dnnl_success ||
-      (add_c && dnnl_brgemm_set_add_C(brg, 1) != dnnl_success) ||
-      dnnl_brgemm_finalize(brg) != dnnl_success ||
-      dnnl_brgemm_generate(brg) != dnnl_success) {
-    if (brg)
-      dnnl_brgemm_destroy(brg);
-    pthread_rwlock_unlock(&g_lock);
-    return NULL;
-  }
-  size_t scratch = 0;
-  if (dnnl_brgemm_get_scratchpad_size(brg, &scratch) != dnnl_success ||
-      scratch > (size_t)INT64_MAX - 64u) {
-    dnnl_brgemm_destroy(brg);
-    pthread_rwlock_unlock(&g_lock);
-    return NULL;
-  }
-  scratch = scratch < 64u ? 64u : ((scratch + 63u) & ~(size_t)63u);
-  IntentBrgemmEntry *entry =
-      (IntentBrgemmEntry *)calloc(1, sizeof(IntentBrgemmEntry));
+  IntentBrgemmEntry *entry = calloc(1, sizeof(*entry));
   if (!entry) {
-    dnnl_brgemm_destroy(brg);
     pthread_rwlock_unlock(&g_lock);
     return NULL;
   }
   entry->key = key;
-  entry->brg = brg;
-  entry->scratch_bytes = scratch;
+  entry->scratch_bytes = 64;
+  int64_t rows = M % 14 == 0 ? 14 : 8;
+  int blocked = a_dt == 0 && b_dt == 0 && c_dt == 0 && !add_c &&
+                M > rows && M % rows == 0 && N > f32_columns &&
+                N % f32_columns == 0 && K > f32_depth && K % f32_depth == 0;
+  if (blocked) {
+    entry->block_rows = key.M = rows;
+    key.N = f32_columns;
+    key.K = f32_depth;
+  }
+  entry->brg = build_brgemm(&key, add_c, &entry->scratch_bytes);
+  if (blocked && entry->brg)
+    entry->accumulate = build_brgemm(&key, 1, &entry->scratch_bytes);
+  if (!entry->brg || (blocked && !entry->accumulate)) {
+    if (entry->brg)
+      dnnl_brgemm_destroy(entry->brg);
+    free(entry);
+    pthread_rwlock_unlock(&g_lock);
+    return NULL;
+  }
   entry->next = g_buckets[idx];
   g_buckets[idx] = entry;
   pthread_rwlock_unlock(&g_lock);
@@ -254,6 +277,8 @@ void intent_brgemm_cache_clear(void) {
       IntentBrgemmEntry *next = e->next;
       if (e->brg)
         dnnl_brgemm_destroy(e->brg);
+      if (e->accumulate)
+        dnnl_brgemm_destroy(e->accumulate);
       free(e);
       e = next;
     }
@@ -287,10 +312,20 @@ int32_t intent_brgemm_tile(const void *handle, const void *A, const void *B,
   if (!handle || !A || !B || !C || !scratch)
     return 4;
   const dnnl_dim_t offs[2] = {0, 0};
-  return dnnl_brgemm_execute(((const IntentBrgemmEntry *)handle)->brg, A, B,
-                             offs, C, scratch) == dnnl_success
-             ? 0
-             : 4;
+  const IntentBrgemmEntry *entry = handle;
+  if (!entry->accumulate)
+    return dnnl_brgemm_execute(entry->brg, A, B, offs, C, scratch) == dnnl_success
+               ? 0 : 4;
+  const IntentBrgemmKey *key = &entry->key;
+  for (int64_t k = 0; k < key->K; k += f32_depth)
+    for (int64_t j = 0; j < key->N; j += f32_columns)
+      for (int64_t i = 0; i < key->M; i += entry->block_rows)
+        if (dnnl_brgemm_execute(k ? entry->accumulate : entry->brg,
+                                (const float *)A + i * key->lda + k,
+                                (const float *)B + k * key->ldb + j, offs,
+                                (float *)C + i * key->ldc + j, scratch) != dnnl_success)
+          return 4;
+  return 0;
 }
 
 static float widen_f16(uint16_t h) {

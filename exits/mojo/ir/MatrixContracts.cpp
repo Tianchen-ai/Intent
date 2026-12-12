@@ -575,6 +575,14 @@ void populateMojoMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v) {
       m.contracts.back().panelKernel = MatrixPanelKernel::RegisterBlock;
     }
   }
+  if (v == 16) {
+    // Share four 32-column fragments across multiple register blocks.
+    for (int rows : {28, 32}) {
+      m.addContract(rows, 128, 512, v, "exits/mojo", "onednn-brgemm-f32",
+                    "brgemm-tile", "f32", 512, true, false, true);
+      m.contracts.back().panelKernel = MatrixPanelKernel::PreparedBrgemm;
+    }
+  }
   m.useStreamTailSpan = true;
   m.populateVendorBrgemmContracts("exits/mojo", "brgemm-tile", v,
                                    MatrixPanelKernel::PreparedBrgemm);
