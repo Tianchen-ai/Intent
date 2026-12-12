@@ -234,28 +234,10 @@ def Cpu_PanelElement : Inst<"panel_element"> {
   let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op, I64Attr:$elem_bytes,
                         OptionalAttr<TypeAttr>:$dst_type, OptionalAttr<TypeAttr>:$src_type);
 }
-def Cpu_PanelLaneAccess : AttrDef<Cpu_Dialect, "PanelLaneAccess"> {
-  let mnemonic = "panel_lane_access";
-  let parameters = (ins "::mlir::DenseI64ArrayAttr":$strides, "int64_t":$laneStride,
-                         OptionalParameter<"::mlir::DenseI64ArrayAttr">:$extents,
-                         OptionalParameter<"::mlir::DenseI64ArrayAttr">:$tileAxes,
-                         OptionalParameter<"::mlir::DenseI64ArrayAttr">:$tileSizes);
-  let assemblyFormat = "`<` struct(params) `>`";
-}
 def Cpu_PanelEncoding : AttrDef<Cpu_Dialect, "PanelEncoding"> {
   let mnemonic = "panel_encoding";
   let parameters = (ins "::mlir::DenseI64ArrayAttr":$axes);
   let assemblyFormat = "`<` struct(params) `>`";
-}
-def Cpu_PanelLoadDot4Lhs : Inst<"panel_load_dot4_lhs"> {
-  let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates,
-                       Cpu_PanelLaneAccess:$lanes);
-  let results = (outs AnyFixedVectorOfNonZeroRank:$value);
-}
-def Cpu_PanelLoadBitcast : Inst<"panel_load_bitcast"> {
-  let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates,
-                       Cpu_PanelLaneAccess:$lanes, TypeAttr:$scalar_type);
-  let results = (outs AnyFixedVectorOfNonZeroRank:$value);
 }
 def Cpu_PanelDot4 : Inst<"panel_dot4", [Pure]> {
   let description = [{The VNNI engine consumes unsigned shifted LHS bytes and signed

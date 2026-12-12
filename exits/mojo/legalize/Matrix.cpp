@@ -90,41 +90,11 @@ struct LowerCheckPanelStatus
   }
 };
 
-template <typename Access>
-Value lowerPanelOffset(Access op, typename Access::Adaptor args,
-                       ConversionPatternRewriter &rw) {
-  auto layout = op.getLanesAttr();
-  return rw.create<MojoAddress>(
-      op.getLoc(), rw.getIndexType(), args.getView(), args.getCoordinates(),
-      layout.getStrides(), rw.getI32IntegerAttr(64), layout.getExtents(),
-      layout.getTileAxes(), layout.getTileSizes());
-}
-
-template <typename Access>
-struct LowerPanelAccess : OpConversionPattern<Access> {
-  using OpConversionPattern<Access>::OpConversionPattern;
-  LogicalResult matchAndRewrite(Access op, typename Access::Adaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    using namespace intentdsl::cpu;
-    Value offset = lowerPanelOffset(op, args, rw);
-    if constexpr (std::is_same_v<Access, PanelLoadBitcast>) {
-      auto width = cast<VectorType>(op.getType()).getNumElements();
-      rw.replaceOpWithNewOp<MojoLoadBitcastVec>(
-          op, op.getType(), args.getView(), offset, op.getScalarType(), width);
-    } else {
-      rw.replaceOpWithNewOp<MojoLoadI32Xor>(op, op.getType(), args.getView(),
-                                           offset);
-    }
-    return success();
-  }
-};
 } // namespace
 
 void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
   using namespace intentdsl::cpu;
-  for (StringRef op : {
-                       PanelLoadDot4Lhs::getOperationName(), PanelLoadBitcast::getOperationName(), PanelDot4::getOperationName()})
-    gate.illegalOps.insert(op.str());
+  gate.illegalOps.insert(PanelDot4::getOperationName().str());
   PatternContribution panel;
   panel.name = "panel-computation";
   panel.at = "mojo@realized";
@@ -134,7 +104,6 @@ void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
     using intentdsl::cpu::detail::LowerPackingPrimitive;
     patterns.add<
         PanelStack,
-        LowerPanelAccess<PanelLoadDot4Lhs>, LowerPanelAccess<PanelLoadBitcast>,
         LowerPackingPrimitive<PanelDot4, MojoVnniDot4>>(
         *types, patterns.getContext());
   };

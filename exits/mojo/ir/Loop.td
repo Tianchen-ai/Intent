@@ -48,14 +48,6 @@ def MojoLoadVec : RowInst<"load_vec"> {
   let arguments=(ins AnyType:$ptr, Index:$offset, I64Attr:$width, I64Attr:$lane_stride);
   let results=(outs AnyType:$value);
 }
-def MojoLoadI32Xor : RowInst<"load_i32_xor"> {
-  let arguments=(ins AnyType:$ptr, Index:$offset);
-  let results=(outs AnyType:$value);
-}
-def MojoLoadBitcastVec : RowInst<"load_bitcast_vec"> {
-  let arguments=(ins AnyType:$ptr, Index:$offset, TypeAttr:$scalar_type, I64Attr:$width);
-  let results=(outs AnyType:$value);
-}
 def MojoSplatLane : RowInst<"splat_lane"> {
   let arguments=(ins AnyType:$input, I64Attr:$width, I64Attr:$lane);
   let results=(outs AnyType:$value);
@@ -399,7 +391,7 @@ def MojoReduceSum16x16 : RowInst<"reduce_sum_16x16", [Pure]> {
   let results=(outs AnyType:$result);
 }
 def MojoSimdBitcast : RowInst<"simd_bitcast", [Pure]> {
-  let arguments=(ins AnyType:$input);
+  let arguments=(ins AnyType:$input, OptionalAttr<I64Attr>:$width);
   let results=(outs AnyType:$result);
 }
 def MojoSimdCmpI : RowInst<"simd_cmpi"> {

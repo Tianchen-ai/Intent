@@ -99,6 +99,12 @@ struct StridedTransfer : OpRewritePattern<Op> {
         cast.getType().getRank() != 1 || cast.getOffsets().size() != 1 ||
         !matchPattern(op.getIndices().front(), m_Zero()))
       return failure();
+    int64_t baseOffset;
+    SmallVector<int64_t> baseStrides;
+    auto baseType = dyn_cast<MemRefType>(cast.getSource().getType());
+    if (!baseType || failed(baseType.getStridesAndOffset(baseStrides, baseOffset)) ||
+        baseOffset != 0)
+      return failure();
     auto addr = cast.getOffsets().front().template getDefiningOp<affine::AffineApplyOp>();
     if (!addr || addr.getAffineMap().getNumSymbols())
       return failure();
@@ -131,6 +137,19 @@ struct Broadcast : OpConversionPattern<vector::BroadcastOp> {
     if (!a.getSource().getType().isIntOrIndexOrFloat())
       return failure();
     rw.replaceOp(op, splat(rw, op.getLoc(), cast<VectorType>(op.getType()), a.getSource()));
+    return success();
+  }
+};
+
+struct BitCast : OpConversionPattern<vector::BitCastOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(vector::BitCastOp op, OpAdaptor a,
+                                ConversionPatternRewriter &rw) const override {
+    auto type = op.getResult().getType();
+    if (type.getRank() != 1 || type.isScalable())
+      return failure();
+    rw.replaceOpWithNewOp<MojoSimdBitcast>(op, type, a.getSource(),
+                                          rw.getI64IntegerAttr(type.getNumElements()));
     return success();
   }
 };
@@ -591,7 +610,7 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
       [](RewritePatternSet &patterns, TypeConverter *converter,
          const compilerinfra::TargetProfile &profile) {
         patterns.add<Transfer<vector::TransferReadOp>, Transfer<vector::TransferWriteOp>,
-                     Broadcast, FromElements, Step, Mask, Reduction, Shuffle, Extract,
+                     BitCast, Broadcast, FromElements, Step, Mask, Reduction, Shuffle, Extract,
                      ExtractCarriedSum, Fma>(
                          *converter, patterns.getContext());
         patterns.add<Gather>(*converter, patterns.getContext(),

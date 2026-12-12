@@ -23,44 +23,25 @@ Value addOffset(OpBuilder &b, Location loc, Value base, int64_t delta) {
   return b.create<arith::AddIOp>(loc, base, constIdx(b, loc, delta));
 }
 
-PanelLaneAccessAttr laneAccess(OpBuilder &b, ArrayRef<int64_t> strides,
-                               int64_t laneStride = 1,
-                               ArrayRef<int64_t> extents = {},
-                               ArrayRef<int64_t> tileAxes = {},
-                               ArrayRef<int64_t> tileSizes = {}) {
-  auto optional = [&](ArrayRef<int64_t> values) {
-    return values.empty() ? DenseI64ArrayAttr{} : b.getDenseI64ArrayAttr(values);
-  };
-  return PanelLaneAccessAttr::get(b.getContext(), b.getDenseI64ArrayAttr(strides),
-                                  laneStride, optional(extents),
-                                  optional(tileAxes), optional(tileSizes));
-}
-
 // A packed engine may address a different rank than the source tensor. Expose
 // the physical lane span, starting at the element offset of its first lane.
 Value laneView(OpBuilder &b, Location loc, Value panel, ValueRange coordinates,
-               int64_t width, PanelLaneAccessAttr access) {
-  auto strides = access.getStrides().asArrayRef();
+               int64_t width, ArrayRef<int64_t> strides, int64_t laneStride) {
   auto map = makeStridedLinearLayoutMap(strides, 0, b.getContext());
   Value offset = b.create<affine::AffineApplyOp>(loc, map, coordinates);
   return b.create<memref::ReinterpretCastOp>(loc, panel, OpFoldResult(offset),
       ArrayRef<OpFoldResult>{b.getIndexAttr(width)},
-      ArrayRef<OpFoldResult>{b.getIndexAttr(access.getLaneStride())});
+      ArrayRef<OpFoldResult>{b.getIndexAttr(laneStride)});
 }
 
 Value readLanes(OpBuilder &b, Location loc, Type element, int64_t width,
-                Value panel, ValueRange indices, PanelLaneAccessAttr access) {
-  Value view = laneView(b, loc, panel, indices, width, access);
+                Value panel, ValueRange indices, ArrayRef<int64_t> strides,
+                int64_t laneStride = 1) {
+  Value view = laneView(b, loc, panel, indices, width, strides, laneStride);
   auto type = VectorType::get({width}, element);
   Value zero = constIdx(b, loc, 0);
   Value pad = b.create<arith::ConstantOp>(loc, b.getZeroAttr(element));
-  auto read = b.create<vector::TransferReadOp>(loc, type, view, zero, pad, ArrayRef<bool>{true});
-  if (access.getExtents()) {
-    read->setAttr("cpu.extents", access.getExtents());
-    read->setAttr("cpu.tile_axes", access.getTileAxes());
-    read->setAttr("cpu.tile_sizes", access.getTileSizes());
-  }
-  return read;
+  return b.create<vector::TransferReadOp>(loc, type, view, zero, pad, ArrayRef<bool>{true});
 }
 
 void writeLanes(OpBuilder &b, Location loc, Value panel, Value row, Value column,
@@ -69,8 +50,7 @@ void writeLanes(OpBuilder &b, Location loc, Value panel, Value row, Value column
   if (layout.strides.size() != 1)
     coords.push_back(column);
   auto width = cast<VectorType>(value.getType()).getNumElements();
-  auto access = laneAccess(b, layout.strides, layout.strides.back());
-  Value view = laneView(b, loc, panel, coords, width, access);
+  Value view = laneView(b, loc, panel, coords, width, layout.strides, layout.strides.back());
   b.create<vector::TransferWriteOp>(loc, value, view, constIdx(b, loc, 0), ArrayRef<bool>{true});
 }
 
@@ -190,7 +170,7 @@ Value LanePanel::emitEpilogue(Value accumulator, Value column, int64_t width) {
         unsigned slot = 2 + i;
         const auto &view = views[slot];
         return readLanes(b, loc, view.element, width, panelViews[slot], {column},
-                         laneAccess(b, view.strides, view.strides.back()));
+                         view.strides, view.strides.back());
       },
       [&](Type element) { return VectorType::get({width}, element); });
 }
@@ -233,7 +213,7 @@ void LanePanel::brgemm() {
       for (int64_t v = 0; v < vecs; ++v) {
         Value cIdx = constIdx(b, loc, v * lanes);
         Value vec = readLanes(b, loc, accType, lanes, cBuf, {rIdx, cIdx},
-                              laneAccess(b, {nr, 1}));
+                              {nr, 1});
         publish(vec, rIdx, cIdx, lanes);
       }
     };
@@ -256,7 +236,7 @@ void LanePanel::brgemm() {
                 [&](Value row, Value column, int64_t width) {
     Value linear = b.create<arith::AddIOp>(loc, rowBase, column);
     Value value = readLanes(b, loc, accType, width, cBuf, {linear},
-                            laneAccess(b, {1}));
+                            {1});
     publish(value, row, column, width);
   }, [&](Value row, Value columnCount) {
     rowBase = b.create<arith::MulIOp>(loc, row, columnCount);
@@ -281,9 +261,8 @@ void LanePanel::packedDot() {
       Value corr;
       if (usesVnni) {
         Value corrIdx = constIdx(b, loc, K * nr + 64 * v);
-        corr = b.create<PanelLoadBitcast>(
-            loc, accumulator, panelViews[1], ValueRange{corrIdx},
-            laneAccess(b, {1}), b.getI32Type());
+        Value bytes = readLanes(b, loc, rhsElement, 64, panelViews[1], corrIdx, {1});
+        corr = b.create<vector::BitCastOp>(loc, accumulator, bytes);
       }
       for (int64_t m = 0; m < rows; ++m)
         accs[m * vectors + v] =
@@ -299,21 +278,25 @@ void LanePanel::packedDot() {
     for (int64_t v = 0; v < vectors; ++v) {
       Value vOff = constIdx(b, loc, 16 * kStep * v);
       bVecs[v] = readLanes(b, loc, rhsElement, 16 * kStep, panelViews[1],
-                           {kIv, vOff}, laneAccess(b, {nr, 1}));
+                           {kIv, vOff}, {nr, 1});
       if (usesBf16Dot)
         bVecs[v] = b.create<vector::ShapeCastOp>(
             loc, VectorType::get({16, 2}, b.getBF16Type()), bVecs[v]);
     }
     for (int64_t m = 0; m < rows; ++m) {
       Value rCoord = addOffset(b, loc, rBase, m);
-      auto access = laneAccess(b, flatLhs);
-      Value aVec =
-          usesBf16Dot
-              ? readLanes(b, loc, b.getBF16Type(), 2, panelViews[0],
-                          {rCoord, kIv}, access)
-              : b.create<PanelLoadDot4Lhs>(
-                    loc, u8Vec64Ty, panelViews[0], ValueRange{rCoord, kIv},
-                    access).getValue();
+      Value aVec = readLanes(b, loc, views[0].element, kStep, panelViews[0],
+                             {rCoord, kIv}, flatLhs);
+      if (usesVnni) {
+        // Shift signed bytes to the unsigned input domain of vpdpbusd.
+        auto oneWord = VectorType::get({1}, b.getI32Type());
+        Value word = b.create<vector::BitCastOp>(loc, oneWord, aVec);
+        word = b.create<vector::ExtractOp>(loc, word, 0);
+        Value mask = b.create<arith::ConstantIntOp>(loc, -2139062144LL, 32);
+        Value shifted = b.create<arith::XOrIOp>(loc, word, mask);
+        Value repeated = b.create<vector::BroadcastOp>(loc, accumulator, shifted);
+        aVec = b.create<vector::BitCastOp>(loc, u8Vec64Ty, repeated);
+      }
       for (int64_t v = 0; v < vectors; ++v) {
         Value cur = kLoop.getRegionIterArgs()[m * vectors + v];
         Value upd;
@@ -397,8 +380,10 @@ void LanePanel::simdFma() {
       Value cCoord = addOffset(b, loc, cBase, v * w);
       Value raw = readLanes(
           b, loc, views[1].element, w, panelViews[1], {kIv, cCoord},
-          laneAccess(b, views[1].strides, views[1].strides[1],
-                     {K, N}, {0}, {1}));
+          views[1].strides, views[1].strides[1]);
+      raw.getDefiningOp()->setAttr("cpu.extents", b.getDenseI64ArrayAttr({K, N}));
+      raw.getDefiningOp()->setAttr("cpu.tile_axes", b.getDenseI64ArrayAttr({0}));
+      raw.getDefiningOp()->setAttr("cpu.tile_sizes", b.getDenseI64ArrayAttr({1}));
       bVecs[v] = convertMatrixElement(b, loc, raw, accVecTy);
     }
     bool contigLhsRows = w > 1 && rows >= 2 && (rows & (rows - 1)) == 0 &&
@@ -407,7 +392,7 @@ void LanePanel::simdFma() {
     Value aColVec;
     if (contigLhsRows) {
       Value aRawCol = readLanes(b, loc, views[0].element, rows, panelViews[0],
-                                {rBase, kIv}, laneAccess(b, views[0].strides));
+                                {rBase, kIv}, views[0].strides);
       aColVec = convertMatrixElement(b, loc, aRawCol, VectorType::get({rows}, accType));
     }
     for (int64_t r = 0; r < rows; ++r) {
@@ -417,7 +402,7 @@ void LanePanel::simdFma() {
       } else {
         Value rCoord = addOffset(b, loc, rBase, r);
         Value aSca = readLanes(b, loc, views[0].element, 1, panelViews[0],
-                               {rCoord, kIv}, laneAccess(b, views[0].strides));
+                               {rCoord, kIv}, views[0].strides);
         aVec = b.create<vector::BroadcastOp>(loc, accVecTy,
             convertMatrixElement(b, loc, b.create<vector::ExtractOp>(loc, aSca, 0), accType));
       }

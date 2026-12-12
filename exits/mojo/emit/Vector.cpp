@@ -3,19 +3,6 @@
 namespace CI_UNIT_NAMESPACE {
 void addVectorRules(TerminalPrinter &p) {
   auto &rules = p.operations;
-  rules[MojoLoadI32Xor::getOperationName().str()] = PrintRule::format(
-      "var $r0 = bitcast[DType.uint8,64](SIMD[DType.int32,16]($0.unsafe_offset($1).bitcast[Int32]().unsafe_load() ^ Int32(-2139062144)))");
-  addEnterRule(p, MojoLoadBitcastVec::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               Type st = view.attrOfType<TypeAttr>("scalar_type").getValue();
-               int64_t w = view.attrOfType<IntegerAttr>("width").getInt();
-               c.line("var " + view.result(0).str() + " = " +
-                      view.operand(0).str() + ".unsafe_offset(" +
-                      view.operand(1).str() + ").bitcast[" +
-                      mojoScalarType(st) + "]().unsafe_load[width=" +
-                      std::to_string(w) + "]()");
-               return llvm::Error::success();
-             });
   addEnterRule(p, MojoSplatLane::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                int64_t w = view.attrOfType<IntegerAttr>("width").getInt();
@@ -126,7 +113,8 @@ void addVectorRules(TerminalPrinter &p) {
   addEnterRule(p, MojoSimdBitcast::getOperationName(),
              [](const LocalOpView &v, PrintContext &c) -> llvm::Error {
                c.line("var " + v.result(0).str() + " = bitcast[" +
-                      mojoDTypeName(v.resultType(0)) + "](" +
+                      mojoDTypeName(v.resultType(0)) +
+                      (v.attrOfType<IntegerAttr>("width") ? "," + std::to_string(v.attrOfType<IntegerAttr>("width").getInt()) : "") + "](" +
                       v.operand(0).str() + ")");
                return llvm::Error::success();
              });
