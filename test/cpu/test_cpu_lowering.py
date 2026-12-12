@@ -825,6 +825,22 @@ def test_global_numerical_options_merge_in_kir_canonical():
             assert ir_num == ir_fp
 
 
+def test_weft_in_bounds_row_transfers_keep_subview_operands():
+    import examples
+
+    library, Compiler = _require_compiler()
+    row = {"shape": [1, 128], "strides": [128, 1]}
+    opts = {"workers": 1, "vector_bits": 128, "arguments": [row, row]}
+    root = I.canonical_ir(examples.softmax, dimensions={"Element": "f32"})
+    with Compiler(library) as base, base.derive({"exits": {"weft": {"options": opts}}}) as cc:
+        ir = cc.compile(root, exit="weft", through="weft@realized", text=True).decode()
+    transfers = re.findall(
+        r'"weft_host\.task_subview"\(%\w+, %\w+\) <\{admit = (true|false), static_extent = 4 ',
+        ir,
+    )
+    assert set(transfers) == {"true", "false"}
+
+
 def test_weft_ordered_vectorizes_contiguous_inner_loops():
     """Weft Ordered vectorizes contiguous stride-1 reassociable reductions, independent writes, and pure scf.if."""
     library, Compiler = _require_compiler()

@@ -650,7 +650,7 @@ struct Transfer : OpRewritePattern<Op> {
       auto rowSlice = WeftType::getSlice(rw.getContext(), viewType.getElementType(),
                                          {width}, {axis});
       auto offset = op.getIndices().back();
-      auto args = ValueRange{row, offset};
+      SmallVector<Value, 2> args{row, offset};
       // Use the slice dimension for the memory op, then relabel the local lanes.
       if constexpr (read) {
         Value values = rw.create<TaskSubviewOp>(
