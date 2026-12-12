@@ -32,7 +32,7 @@ void addTaskInvariantValuesPass(OpPassManager &, const TargetProfile &);
 void addGrowingPrefixPattern(RewritePatternSet &, const TargetProfile &);
 void addGuardedReplayRanges(OpPassManager &, const TargetProfile &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
-void addFoldInterchangePass(OpPassManager &, const CallFacts *, int64_t vectorBits);
+void addFoldInterchangePass(OpPassManager &, const CallFacts *, const RowMachine *);
 void addOnlineContractions(OpPassManager &, const TargetProfile &);
 void addRegisterStripFolds(OpPassManager &, const TargetProfile &);
 void addIndexedCarryUnroll(RewritePatternSet &, const TargetProfile &);
@@ -585,7 +585,7 @@ void bind(Unit &u) {
         [](OpPassManager &pm, const TargetProfile &p) {
           if (auto *facts = p.services.get<intentdsl::CallFacts>()) {
             auto *machine = p.services.get<intentdsl::cpu::RowMachine>();
-            intentdsl::cpu::addFoldInterchangePass(pm, facts, machine ? machine->vectorBits : 0);
+            intentdsl::cpu::addFoldInterchangePass(pm, facts, machine);
           }
           return llvm::Error::success();
         }},

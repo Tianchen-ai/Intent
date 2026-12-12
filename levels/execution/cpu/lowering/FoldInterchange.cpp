@@ -1,4 +1,5 @@
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
+#include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -8,6 +9,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
+#include "mlir/Transforms/RegionUtils.h"
 
 namespace intentdsl::cpu {
 using namespace mlir;
@@ -16,7 +18,7 @@ namespace {
 // update visits only its matching bucket. A dense update can hoist a
 // shared sample projection outside the vectorizable member loop. Each
 // destination still observes the original sequence of updates.
-void interchange(scf::ForOp bins, const CallFacts &facts, int64_t vectorBits) {
+void interchange(scf::ForOp bins, const CallFacts &facts, const RowMachine *machine) {
   if (bins->getParentOp()->getName().getStringRef() != "cpu.owner_space" ||
       bins.getNumResults() || !matchPattern(bins.getLowerBound(), m_Zero()) ||
       !matchPattern(bins.getStep(), m_One()))
@@ -25,7 +27,19 @@ void interchange(scf::ForOp bins, const CallFacts &facts, int64_t vectorBits) {
   if (!llvm::hasSingleElement(stores))
     return;
   auto store = *stores.begin();
+  int64_t vectorBits = machine ? machine->vectorBits : 0;
+  int64_t rowBudget = machine ? machine->sharedFoldRowBytes : 0;
   auto fold = store.getValue().getDefiningOp<scf::ForOp>();
+  Operation *epilogue = nullptr;
+  if (!fold && rowBudget && !bins.getBody()->empty()) {
+    fold = dyn_cast<scf::ForOp>(bins.getBody()->front());
+    epilogue = store.getValue().getDefiningOp();
+    if (!fold || !epilogue || epilogue->getBlock() != bins.getBody() ||
+        epilogue->getNumRegions() || !isMemoryEffectFree(epilogue) ||
+        fold.getNumResults() != 1 || store.getValue().getType() != fold.getResult(0).getType() ||
+        !llvm::is_contained(epilogue->getOperands(), fold.getResult(0)))
+      return;
+  }
   auto indices = store.getIndices();
   if (!fold || fold->getBlock() != bins.getBody() ||
       fold.getNumResults() != 1 || !fold->hasOneUse() || indices.empty() ||
@@ -35,7 +49,7 @@ void interchange(scf::ForOp bins, const CallFacts &facts, int64_t vectorBits) {
   // The bucket loop contains only the fold and its publication. In
   // particular its bounds and seed do not depend on the active bucket.
   for (auto &op : bins.getBody()->without_terminator())
-    if (&op != fold.getOperation() && &op != store.getOperation())
+    if (&op != fold.getOperation() && &op != store.getOperation() && &op != epilogue)
       return;
   if (llvm::any_of(fold->getOperands(),
                    [&](Value v) { return !bins.isDefinedOutsideOfLoop(v); }))
@@ -95,20 +109,42 @@ void interchange(scf::ForOp bins, const CallFacts &facts, int64_t vectorBits) {
   }
   DenseSet<Value> depends{bin, carry};
   bool expensiveProjection = false, contiguousRead = false;
+  bool sharedFold = false;
+  auto disjointRead = [&](memref::LoadOp load) -> const llvm::json::Object * {
+    auto input = dyn_cast<BlockArgument>(load.getMemref());
+    if (!input || input.getOwner() != &fn.front() ||
+        input.getArgNumber() >= facts.arguments.size())
+      return nullptr;
+    auto *record = facts.arguments[input.getArgNumber()].getAsObject();
+    auto g = record ? record->getInteger("alias_group") : std::nullopt;
+    return g && *g >= 0 && g != group ? record : nullptr;
+  };
   for (auto &op : body->without_terminator()) {
     if (auto load = dyn_cast<memref::LoadOp>(op)) {
-      auto input = dyn_cast<BlockArgument>(load.getMemref());
-      if (!input || input.getOwner() != &fn.front() ||
-          input.getArgNumber() >= facts.arguments.size())
-        return;
-      auto *record = facts.arguments[input.getArgNumber()].getAsObject();
-      auto g = record ? record->getInteger("alias_group") : std::nullopt;
-      if (!g || *g < 0 || g == group)
+      auto *record = disjointRead(load);
+      if (!record)
         return;
       if (!load.getIndices().empty() && load.getIndices().back() == bin) {
         auto *s = record->getArray("strides");
         contiguousRead |= s && !s->empty() && s->back().getAsInteger() == 1;
       }
+    } else if (auto inner = dyn_cast<scf::ForOp>(op)) {
+      // Reuse a reduction across all output columns only if the whole
+      // region, including its indirect reads, is independent of the column.
+      if (!rowBudget || key || !inner.getNumResults())
+        return;
+      SetVector<Value> captures;
+      getUsedValuesDefinedAbove(inner.getRegion(), captures);
+      captures.insert(inner->operand_begin(), inner->operand_end());
+      if (llvm::any_of(captures, [&](Value v) { return depends.contains(v); }))
+        return;
+      for (Operation &point : inner.getBody()->without_terminator()) {
+        if (auto read = dyn_cast<memref::LoadOp>(point); read && disjointRead(read))
+          continue;
+        if (point.getNumRegions() || !isMemoryEffectFree(&point))
+          return;
+      }
+      sharedFold = true;
     } else if (op.getNumRegions() || !isMemoryEffectFree(&op))
       return;
     if (llvm::any_of(op.getOperands(),
@@ -118,12 +154,14 @@ void interchange(scf::ForOp bins, const CallFacts &facts, int64_t vectorBits) {
       expensiveProjection = true;
     }
   }
-  if (key && depends.contains(key))
+  if ((epilogue && !sharedFold) || (key && depends.contains(key)))
     return;
   if (!key) {
     Type element = store.getValue().getType();
-    if (!expensiveProjection || !contiguousRead || !vectorBits ||
+    if ((!expensiveProjection && !sharedFold) || !contiguousRead || !vectorBits ||
         !element.isIntOrFloat() || strides->back().getAsInteger() != 1 ||
+        (sharedFold && upper.getZExtValue() >
+                           uint64_t(rowBudget) / llvm::divideCeil(element.getIntOrFloatBitWidth(), 8)) ||
         upper.getZExtValue() <
             llvm::divideCeil(vectorBits, element.getIntOrFloatBitWidth()))
       return;
@@ -161,7 +199,15 @@ void interchange(scf::ForOp bins, const CallFacts &facts, int64_t vectorBits) {
         b.clone(op, map);
     Value update = map.lookupOrDefault(body->getTerminator()->getOperand(0));
     b.create<memref::StoreOp>(loc, update, arg, address);
-    bins.erase();
+    if (epilogue) {
+      // Reuse the original publication loop after the last sample. This
+      // also applies the epilogue to the seed for an empty fold.
+      b.setInsertionPoint(fold);
+      fold.getResult(0).replaceAllUsesWith(b.create<memref::LoadOp>(loc, arg, indices));
+      fold.erase();
+    } else {
+      bins.erase();
+    }
     return;
   }
   auto materialize = [&](auto &&self, Value v) -> Value {
@@ -191,17 +237,17 @@ struct FoldInterchangePass
     : PassWrapper<FoldInterchangePass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldInterchangePass)
   const CallFacts *facts;
-  int64_t vectorBits;
-  FoldInterchangePass(const CallFacts *facts, int64_t vectorBits)
-      : facts(facts), vectorBits(vectorBits) {}
+  const RowMachine *machine;
+  FoldInterchangePass(const CallFacts *facts, const RowMachine *machine)
+      : facts(facts), machine(machine) {}
   void runOnOperation() final {
     getOperation().walk(
-        [&](scf::ForOp loop) { interchange(loop, *facts, vectorBits); });
+        [&](scf::ForOp loop) { interchange(loop, *facts, machine); });
   }
 };
 } // namespace
 void addFoldInterchangePass(OpPassManager &pm, const CallFacts *facts,
-                            int64_t vectorBits) {
-  pm.addPass(std::make_unique<FoldInterchangePass>(facts, vectorBits));
+                            const RowMachine *machine) {
+  pm.addPass(std::make_unique<FoldInterchangePass>(facts, machine));
 }
 } // namespace intentdsl::cpu

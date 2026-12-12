@@ -229,6 +229,9 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   caps->boundWidening = isRvv;
   // Partial transfers and masked gathers reconstruct a vector lane by lane.
   caps->scalarizesMaskedReads = isRvv;
+  // Reserve half the private cache for the input streams of a shared fold.
+  if (isRvv)
+    caps->sharedFoldRowBytes = caps->l1CacheBytes / 2;
   caps->ownerVectorLanes = caps->narrowOwnerVectorLanes = isRvv ? 8 : 16;
   caps->ownerStreamGrainLimit = 65536;
   caps->rankOneOwnerSlices = true;

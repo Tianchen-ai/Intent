@@ -73,6 +73,7 @@ struct RowMachine {
   bool vectorPrivateTransfers = false;
   bool maskedContiguousLoads = false;
   bool scalarizesMaskedReads = false;
+  int64_t sharedFoldRowBytes = 0;
   bool boundWidening = false;
   bool integerNarrowCarry = false;
   int64_t wideningPanel =
