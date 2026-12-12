@@ -294,6 +294,9 @@ LogicalResult PackingLoop::interleaveColumns() {
   Value columns = host.min(host.sub(N_v, first), nr_v);
   Value srcOffset = host.add(host.mul(bank, host.index(batchAxis < 0 ? 0 : st[batchAxis])),
                              host.mul(first, host.index(st[freeAxis])));
+  // Capture the input base once. A store through the packed view may
+  // otherwise alias the pointer to the shared OpenMP argument.
+  Value srcBase = host.address(storage, true, source, srcOffset);
   Value dst = host.address(storage, false, dstBuf, host.mul(ordinal, host.index(pitch)));
   Value pad = K % word ? host.boolean(true) : host.cmp(arith::CmpIPredicate::slt, columns, nr_v);
   host.enter(host.guard(pad));
@@ -322,10 +325,10 @@ LogicalResult PackingLoop::interleaveColumns() {
     auto out = slice.getDest().getDefiningOp<tensor::ExtractSliceOp>();
     auto index = [&](OpFoldResult v) { return getValueOrCreateConstantIndexOp(b, loc, v); };
     auto x = in.getMixedOffsets(), y = out.getMixedOffsets();
-    Value srcIndex = host.add(srcOffset, host.add(host.mul(index(x[0]), host.index(st[kAxis])),
-                                                   host.mul(index(x[1]), host.index(st[freeAxis]))));
+    Value srcIndex = host.add(host.mul(index(x[0]), host.index(st[kAxis])),
+                              host.mul(index(x[1]), host.index(st[freeAxis])));
     Value dstIndex = host.mul(host.add(host.mul(index(y[0]), nr_v), index(y[1])), host.index(word));
-    Value src = host.address(storage, true, source, srcIndex);
+    Value src = host.address(storage, true, srcBase, srcIndex);
     Value target = host.address(storage, false, dst, dstIndex);
     if (contiguous) {
       host.span("memcpy", {target, src, host.index(word)}, bytes);
