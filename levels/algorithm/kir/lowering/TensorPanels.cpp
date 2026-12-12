@@ -606,7 +606,7 @@ FailureOr<bool> formPanelProgram(func::FuncOp fn,
       fn->getAttrOfType<StringAttr>("kir.normalization") != "source") {
     // Summing partial matrix products over their common K axis is a single
     // contraction. Leave arbitrary summaries, nonzero initial states and
-    // explicit arithmetic modes to the ordinary region-fold lowering.
+    // incompatible arithmetic modes to the ordinary region-fold lowering.
     fn.walk([&](Operation *fold) {
       if (fold->getName().getStringRef() != "kir.region_fold" || fold->getNumOperands() != 3 ||
           fold->getAttrOfType<IntegerAttr>("sources").getInt() != 2 ||
@@ -614,8 +614,7 @@ FailureOr<bool> formPanelProgram(func::FuncOp fn,
       auto &summary = fold->getRegion(0).front(), &combine = fold->getRegion(1).front();
       auto *plus = binaryCombine(combine, "add");
       auto *init = def(fold->getOperand(2), "kir.full");
-      if (!plus || plus->hasAttr("fastmath") || plus->hasAttr("denormal-fp-math") ||
-          !init) return;
+      if (!permitsReassociatedCombine(plus) || !init) return;
       auto *zero = def(init->getOperand(0), "kir.constant");
       auto literal = zero ? zero->getAttrOfType<FloatAttr>("value") : FloatAttr{};
       if (!literal || !literal.getValue().isPosZero()) return;
