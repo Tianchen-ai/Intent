@@ -40,7 +40,7 @@ bool axisIs(Operation *op, unsigned axis) {
 StringRef combine(Region &region) {
   auto &b = region.front();
   auto *op = binaryCombine(b);
-  if (!op || op->hasAttr("fastmath") || op->hasAttr("denormal-fp-math"))
+  if (!permitsReassociatedCombine(op))
     return {};
   return op->getAttrOfType<StringAttr>("opcode").getValue();
 }
