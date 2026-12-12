@@ -15,6 +15,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
@@ -258,14 +259,27 @@ struct RowSubview : OpConversionPattern<memref::SubViewOp> {
     return success();
   }
 };
-struct LowerPanelAssume : OpConversionPattern<intentdsl::cpu::PanelAssume> {
+struct Compare : OpConversionPattern<arith::CmpIOp> {
   using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelAssume op, OpAdaptor args,
+  LogicalResult matchAndRewrite(arith::CmpIOp op, OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
-    Value condition = rw.create<TaskCompareOp>(
-        op.getLoc(), rw.getI1Type(), args.getValue(), args.getBound(),
-        rw.getStringAttr(op.getUpper() ? "le" : "gt"));
-    rw.replaceOpWithNewOp<TaskAssumeOp>(op, condition);
+    if (!inMatrixKernel(op))
+      return failure();
+    StringRef predicate;
+    switch (op.getPredicate()) {
+    case arith::CmpIPredicate::sgt: predicate = "gt"; break;
+    case arith::CmpIPredicate::sle: predicate = "le"; break;
+    default: return rw.notifyMatchFailure(op, "unsupported matrix comparison");
+    }
+    rw.replaceOpWithNewOp<TaskCompareOp>(op, op.getType(), args.getLhs(), args.getRhs(), predicate);
+    return success();
+  }
+};
+struct Assume : OpConversionPattern<LLVM::AssumeOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(LLVM::AssumeOp op, OpAdaptor args,
+                                ConversionPatternRewriter &rw) const override {
+    rw.replaceOpWithNewOp<TaskAssumeOp>(op, args.getCond());
     return success();
   }
 };
@@ -314,7 +328,7 @@ void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
   gate.illegalOps.insert(bufferization::ToTensorOp::getOperationName().str());
   gate.illegalOps.insert(bufferization::MaterializeInDestinationOp::getOperationName().str());
   gate.illegalOps.insert(memref::SubViewOp::getOperationName().str());
-  gate.illegalOps.insert(intentdsl::cpu::PanelAssume::getOperationName().str());
+  gate.illegalOps.insert(LLVM::AssumeOp::getOperationName().str());
   PatternContribution pattern;
   pattern.name = "register-tile";
   pattern.at = "weft@realized";
@@ -327,9 +341,9 @@ void registerRegisterTilePatterns(Unit &unit, DialectGate &gate) {
                  MatrixCast<arith::UIToFPOp>, MatrixCast<arith::FPToSIOp>, ReadTensor, MatrixSplat<vector::BroadcastOp>, MatrixSplat<tensor::SplatOp>,
                  MatrixBinary<arith::AddFOp>, MatrixBinary<arith::MulFOp>,
                  MatrixBinary<arith::AddIOp>, MatrixBinary<arith::MulIOp>, PublishTensor, RowSubview,
-                 LowerPanelAssume, LowerPanelConstant>(patterns.getContext());
+                 Compare, Assume, LowerPanelConstant>(patterns.getContext());
   };
-  for (StringRef name : {arith::ConstantOp::getOperationName(), arith::AddIOp::getOperationName(),
+  for (StringRef name : {arith::CmpIOp::getOperationName(), arith::ConstantOp::getOperationName(), arith::AddIOp::getOperationName(),
                          arith::AddFOp::getOperationName(), arith::MulIOp::getOperationName(),
                          arith::MulFOp::getOperationName(), tensor::SplatOp::getOperationName(),
                          arith::ExtFOp::getOperationName(), arith::TruncFOp::getOperationName(),

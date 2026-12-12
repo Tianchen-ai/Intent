@@ -11,6 +11,7 @@
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/OrderedValue.h"
@@ -224,7 +225,7 @@ struct ScheduleVectorLoops
       : matrix(matrix) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<intentdsl::cpu::CpuDialect, scf::SCFDialect,
-                    bufferization::BufferizationDialect, vector::VectorDialect>();
+                    bufferization::BufferizationDialect, LLVM::LLVMDialect, vector::VectorDialect>();
   }
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
@@ -471,7 +472,7 @@ void bind(Unit &u) {
   }
   u.dialects = [](DialectRegistry &r) {
     r.insert<intentdsl::cpu::CpuDialect, affine::AffineDialect, bufferization::BufferizationDialect,
-             mlir::tensor::TensorDialect,
+             LLVM::LLVMDialect, mlir::tensor::TensorDialect,
              mlir::vector::VectorDialect>();
   };
   DecisionFamily f;

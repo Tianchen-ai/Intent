@@ -35,7 +35,7 @@ def MojoAddress : RowInst<"address"> {
 }
 def MojoStackAlloc : RowInst<"stack_alloc"> {
   let arguments=(ins TypeAttr:$dtype, I64Attr:$count, I64Attr:$alignment, OptionalAttr<StrAttr>:$role);
-  let results=(outs Index:$buffer);
+  let results=(outs AnyTypeOf<[AnyMemRef, Index]>:$buffer);
 }
 def MojoAccRead : RowInst<"acc_read"> {
   let arguments=(ins AnyType:$slot);

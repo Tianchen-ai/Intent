@@ -59,7 +59,7 @@ struct PanelStack : OpConversionPattern<memref::AllocaOp> {
     if (!op->getParentOfType<MojoPanelFn>() || !type.hasStaticShape() ||
         !type.getLayout().isIdentity() || !op.getAlignment())
       return failure();
-    rw.replaceOpWithNewOp<MojoStackAlloc>(op, rw.getIndexType(), type.getElementType(),
+    rw.replaceOpWithNewOp<MojoStackAlloc>(op, type, type.getElementType(),
                                           type.getNumElements(), *op.getAlignment(), StringAttr{});
     return success();
   }
@@ -123,8 +123,7 @@ struct LowerPanelAccess : OpConversionPattern<Access> {
 void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
   using namespace intentdsl::cpu;
   for (StringRef op : {
-                       PanelLoadDot4Lhs::getOperationName(), PanelLoadBitcast::getOperationName(), PanelDot4::getOperationName(),
-                       PanelReturn::getOperationName()})
+                       PanelLoadDot4Lhs::getOperationName(), PanelLoadBitcast::getOperationName(), PanelDot4::getOperationName()})
     gate.illegalOps.insert(op.str());
   PatternContribution panel;
   panel.name = "panel-computation";
@@ -136,8 +135,7 @@ void registerMatrixEpiloguePatterns(Unit &unit, DialectGate &gate) {
     patterns.add<
         PanelStack,
         LowerPanelAccess<PanelLoadDot4Lhs>, LowerPanelAccess<PanelLoadBitcast>,
-        LowerPackingPrimitive<PanelDot4, MojoVnniDot4>,
-        LowerPackingPrimitive<PanelReturn, MojoPanelReturn>>(
+        LowerPackingPrimitive<PanelDot4, MojoVnniDot4>>(
         *types, patterns.getContext());
   };
   unit.patterns.push_back({std::move(panel), COMPILERINFRA_SOURCE});
@@ -236,6 +234,7 @@ struct LowerMatrixExecutable
     }
     b.setInsertionPointToEnd(&pfnBb);
     intentdsl::cpu::bindMatrixBody(b, executable.getPanel(), parameters);
+    b.create<MojoPanelReturn>(loc, b.getI32IntegerAttr(0));
     b.create<MojoEnd>(loc);
 
     // ---------------- Region 1: Host ("entry.c") ----------------

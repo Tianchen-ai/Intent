@@ -247,9 +247,6 @@ def Cpu_PanelEncoding : AttrDef<Cpu_Dialect, "PanelEncoding"> {
   let parameters = (ins "::mlir::DenseI64ArrayAttr":$axes);
   let assemblyFormat = "`<` struct(params) `>`";
 }
-def Cpu_PanelAssume : Inst<"panel_assume"> {
-  let arguments = (ins Index:$value, Index:$bound, BoolAttr:$upper);
-}
 def Cpu_PanelLoadDot4Lhs : Inst<"panel_load_dot4_lhs"> {
   let arguments = (ins AnyType:$view, Variadic<Index>:$coordinates,
                        Cpu_PanelLaneAccess:$lanes);
@@ -267,9 +264,6 @@ def Cpu_PanelDot4 : Inst<"panel_dot4", [Pure]> {
                        DenseI64ArrayAttr:$lhs_strides, StrAttr:$rhs_packing,
                        I64Attr:$rhs_panel_width, I64Attr:$k_extent);
   let results = (outs AnyFixedVectorOfNonZeroRank:$result);
-}
-def Cpu_PanelReturn : Inst<"panel_return"> {
-  let arguments = (ins I32Attr:$code);
 }
 def Cpu_PanelContract : Inst<"panel_contract", [Pure]> {
   let description = [{The selected engine consumes the full reduction axes

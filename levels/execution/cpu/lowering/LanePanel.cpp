@@ -83,16 +83,16 @@ Block &appendFullTile(OpBuilder &b, Location loc, Value rows, Value columns,
   Value full = equal(rows, mr);
   if (checkColumns)
     full = b.create<arith::AndIOp>(loc, full, equal(columns, nr));
-  auto branch = b.create<scf::IfOp>(loc, full, false);
+  auto branch = b.create<scf::IfOp>(loc, full, true);
   branch->setAttr("cpu.panel_full_tile", b.getDenseI64ArrayAttr({mr, nr}));
   Block &body = branch.getThenRegion().front();
   b.setInsertionPoint(body.getTerminator());
   return body;
 }
 
-void finishFullTile(OpBuilder &b, Location loc, Block &panel) {
-  b.create<PanelReturn>(loc, b.getI32IntegerAttr(0));
-  b.setInsertionPointToEnd(&panel);
+void enterRemainder(OpBuilder &b, Block &full) {
+  auto branch = cast<scf::IfOp>(full.getParentOp());
+  b.setInsertionPoint(branch.getElseRegion().front().getTerminator());
 }
 
 void tileLiveLanes(OpBuilder &b, Location loc, Value rows, Value columns,
@@ -247,7 +247,7 @@ void LanePanel::brgemm() {
       emitFullRow(loop.getInductionVar());
       b.setInsertionPoint(fBb.getTerminator());
     }
-    finishFullTile(b, loc, pfnBb);
+    enterRemainder(b, fBb);
   }
 
   // The BRGeMM scratch panel has a tightly packed tail (ldc == C).
@@ -351,7 +351,7 @@ void LanePanel::packedDot() {
   {
     Block &fBb = appendFullTile(b, loc, argR, argC, mr, nr, false);
     emitPackedBody(mr, constIdx(b, loc, 0), &fBb);
-    finishFullTile(b, loc, pfnBb);
+    enterRemainder(b, fBb);
   }
   Value c0 = constIdx(b, loc, 0), c1 = constIdx(b, loc, 1);
   Value rBound =
@@ -462,7 +462,7 @@ void LanePanel::simdFma() {
         done += width * vectors;
       }
     }
-    finishFullTile(b, loc, pfnBb);
+    enterRemainder(b, fBb);
   };
   emitPanel(nr);
   if (int64_t remainder = N % nr)
@@ -487,7 +487,6 @@ void materializeLanePanel(OpBuilder &b, Operation &domain,
   else
     panel.simdFma();
   b.setInsertionPointToEnd(&body);
-  b.create<PanelReturn>(panel.loc, b.getI32IntegerAttr(0));
   b.create<BoundPanelYield>(panel.loc, ValueRange{});
 }
 

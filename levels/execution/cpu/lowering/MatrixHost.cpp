@@ -10,6 +10,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/IRMapping.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -380,7 +381,9 @@ void assumePanelShape(OpBuilder &b, Location loc, Operation &domain,
       continue;
     for (int64_t limit : {int64_t(0), bound}) {
       auto constant = b.create<arith::ConstantIndexOp>(loc, limit);
-      b.create<PanelAssume>(loc, value, constant, limit != 0);
+      Value condition = b.create<arith::CmpIOp>(loc, limit ? arith::CmpIPredicate::sle
+                                                         : arith::CmpIPredicate::sgt, value, constant);
+      b.create<LLVM::AssumeOp>(loc, condition);
     }
   }
 }
