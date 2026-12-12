@@ -56,14 +56,16 @@ LogicalResult verifyMaterializedAddresses(Operation *scope,
           .wasInterrupted());
 }
 
-void narrowMaterializedAddresses(ModuleOp module) {
+void narrowMaterializedAddresses(ModuleOp module, bool final) {
   auto funcs = module.getOps<func::FuncOp>();
   if (!llvm::hasSingleElement(funcs))
     return;
   func::FuncOp fn = *funcs.begin();
   if (!fn->hasAttr("cpu.narrow_address"))
     return;
-  fn->removeAttr("cpu.narrow_address");
+  // Weft can prove more bounds after lowering worksharing loops to OpenMP.
+  if (final)
+    fn->removeAttr("cpu.narrow_address");
 
   llvm::DenseMap<Operation *, std::unique_ptr<compilerinfra::IntegerRangeContext>>
       scopeRanges;

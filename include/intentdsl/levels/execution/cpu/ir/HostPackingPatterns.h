@@ -74,13 +74,19 @@ struct HostOrigin : mlir::OpConversionPattern<mlir::affine::AffineApplyOp> {
   using OpConversionPattern::OpConversionPattern;
   mlir::LogicalResult matchAndRewrite(mlir::affine::AffineApplyOp op, OpAdaptor args,
                                       mlir::ConversionPatternRewriter &rw) const override {
+    if (!op->template getParentOfType<typename Target::Host>())
+      return mlir::failure();
+    return lower(rw, op, args.getMapOperands());
+  }
+  static mlir::LogicalResult lower(mlir::RewriterBase &rw, mlir::affine::AffineApplyOp op,
+                                   mlir::ValueRange coords) {
     auto map = op.getAffineMap();
     llvm::SmallVector<int64_t> strides;
-    if (!op->template getParentOfType<typename Target::Host>() || map.getNumSymbols() ||
+    if (map.getNumSymbols() ||
         failed(mlir::getFlattenedAffineExpr(map.getResult(0), map.getNumDims(), 0, &strides)) ||
         strides.size() != map.getNumDims() + 1 || strides.pop_back_val() != 0)
       return mlir::failure();
-    Target::linearOffset(rw, op, args.getMapOperands(), strides);
+    Target::linearOffset(rw, op, coords, strides);
     return mlir::success();
   }
 };

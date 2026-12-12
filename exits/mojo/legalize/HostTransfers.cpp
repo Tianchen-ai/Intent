@@ -51,7 +51,7 @@ struct LowerBrgemmSelect : OpConversionPattern<intentdsl::cpu::BrgemmSelect> {
 
 struct MatrixPackingTarget {
   using Host = MojoHostFn;
-  static void linearOffset(ConversionPatternRewriter &rw, affine::AffineApplyOp op,
+  static void linearOffset(RewriterBase &rw, affine::AffineApplyOp op,
                            ValueRange coords, ArrayRef<int64_t> strides) {
     intentdsl::cpu::HostBuilder index(rw, op.getLoc());
     Value sum = index.index(0);

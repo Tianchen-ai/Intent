@@ -8,7 +8,6 @@
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
-#include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
@@ -347,6 +346,7 @@ LogicalResult verifyWeftMatrix(intentdsl::wefthost::MatrixProgramOp,
                                const compilerinfra::TargetProfile &,
                                bool);
 void publishWeftMatrixABI(OpPassManager &);
+LogicalResult lowerHostOrigins(func::FuncOp);
 
 void dialect(DialectRegistry &r) {
   r.insert<intentdsl::wefthost::WeftHostDialect, arith::ArithDialect,
@@ -387,10 +387,8 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
 
     if (intentdsl::cpu::matrixTask(f)) {
       auto *machine = profile.services.get<intentdsl::cpu::MatrixMachine>();
-      if (failed(intentdsl::cpu::bindMatrixExecutable(f, machine))) {
+      if (failed(intentdsl::cpu::bindMatrixExecutable(f, machine)) || failed(lowerHostOrigins(f)))
         signalPassFailure();
-        return;
-      }
     } else if (intentdsl::cpu::ownerTask(f)) {
       return;
     } else {

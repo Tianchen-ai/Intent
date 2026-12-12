@@ -1,5 +1,7 @@
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/execution/cpu/ir/HostPackingPatterns.h"
+#include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "Dialect.h.inc"
 #define GET_OP_CLASSES
@@ -12,10 +14,10 @@ using namespace intentdsl::wefthost;
 namespace {
 struct MatrixPackingTarget {
   using Host = HostFnOp;
-  static void linearOffset(ConversionPatternRewriter &rw, affine::AffineApplyOp op,
+  static void linearOffset(RewriterBase &rw, affine::AffineApplyOp op,
                            ValueRange coords, ArrayRef<int64_t> strides) {
-    rw.replaceOpWithNewOp<AddressOp>(op, rw.getIndexType(), coords, rw.getDenseI64ArrayAttr(strides),
-                                    rw.getI32IntegerAttr(64));
+    rw.replaceOpWithNewOp<AddressOp>(
+        op, rw.getIndexType(), coords, rw.getDenseI64ArrayAttr(strides), rw.getI32IntegerAttr(64));
   }
   static void view(ConversionPatternRewriter &rw, memref::ReinterpretCastOp op, Value base,
                    Value offset, TypeAttr type) {
@@ -121,6 +123,27 @@ struct LowerPanelInvoke : OpConversionPattern<intentdsl::cpu::PanelInvoke> {
 };
 
 } // namespace
+
+// Run range analysis while the complete SCF schedule is still available.
+LogicalResult lowerHostOrigins(func::FuncOp fn) {
+  if (!fn->hasAttr("cpu.narrow_address"))
+    return success();
+  auto executable = cast<intentdsl::cpu::MatrixExecutable>(fn.front().front());
+  IRRewriter rw(fn.getContext());
+  using Origin = intentdsl::cpu::detail::HostOrigin<MatrixPackingTarget>;
+  auto walk = executable.getHost().walk([&](affine::AffineApplyOp op) {
+    rw.setInsertionPoint(op);
+    if (failed(Origin::lower(rw, op, op.getMapOperands()))) {
+      op.emitOpError("expected a linear host panel origin");
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  if (walk.wasInterrupted())
+    return failure();
+  intentdsl::cpu::narrowMaterializedAddresses(fn->getParentOfType<ModuleOp>(), false);
+  return success();
+}
 
 void registerHostTransferPatterns(compilerinfra::Unit &unit,
                                   compilerinfra::DialectGate &gate) {
