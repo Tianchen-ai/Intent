@@ -1431,6 +1431,7 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
             InWeftProgram<vector::TransferReadOp, Transfer<vector::TransferReadOp>>,
             InWeftProgram<vector::TransferWriteOp, Transfer<vector::TransferWriteOp>>,
             InWeftProgram<vector::BroadcastOp, Broadcast>,
+            InWeftProgram<arith::ConstantOp, PanelConstant>,
             InWeftProgram<vector::StepOp, Step>,
             InWeftProgram<vector::CreateMaskOp, Mask>,
             InWeftProgram<vector::ReductionOp, Reduction>,

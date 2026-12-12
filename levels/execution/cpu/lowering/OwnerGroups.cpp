@@ -383,7 +383,12 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
       ownerRadices(space).front() != pos)
     return;
   bool unsupported = space.walk([&](Operation *op) {
-    if (!bufferedGroup && (op->hasAttr("cpu.group_once") || isa<OwnerLane>(op)))
+    // A common replay envelope is computed once from the first owner. Its
+    // scalar bounds need no interleaved storage or per-lane addressing.
+    bool commonBounds = isa<scf::ExecuteRegionOp>(op) && op->hasAttr("cpu.owner_common") &&
+                        llvm::all_of(op->getResultTypes(), [](Type t) { return t.isIndex(); });
+    if (!bufferedGroup &&
+        ((op->hasAttr("cpu.group_once") && !commonBounds) || isa<OwnerLane>(op)))
       return WalkResult::interrupt();
     for (Value value : op->getResults()) {
       if (auto type = dyn_cast<VectorType>(value.getType()); type && type.getRank() > 1 &&
