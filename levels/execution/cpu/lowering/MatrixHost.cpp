@@ -577,7 +577,7 @@ static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
       b.create<PanelWrite>(loc, slice, converted, ValueRange{});
     };
     return tileRegisterContraction(body, parameters[0], parameters[1],
-        domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile")[2], publishRow);
+        callerTileSizes(domain)[2], publishRow);
   }
 
   Value a = b.create<PanelRead>(loc, panelCarrier(left, left.getElementType()),
@@ -665,7 +665,6 @@ LogicalResult bindMatrixExecutable(func::FuncOp fn, const MatrixMachine *matrix)
   state.addAttribute("implementation", FlatSymbolRefAttr::get(implementation));
   state.addAttribute("engine", b.getI32IntegerAttr(static_cast<int32_t>(matrixEngine(*domain))));
   state.addAttribute("denormal_mode", b.getStringAttr(kir::getDenormalFpMath(&dot)));
-  state.addAttribute("split_reduction", b.getBoolAttr(domain->hasAttr("cpu.k_block")));
   state.addAttribute("rounds_bf16", b.getBoolAttr(MatrixEpilogue(*domain).roundsBf16()));
   MatrixBuffers(fn).addHostRequirements(state, dot,
                                          packing ? packing.getValue() : StringRef{});
@@ -703,8 +702,7 @@ void materializeHostThreadPartition(func::FuncOp fn, bool testColumnCount) {
     return;
   Operation &domain = taskBody.front();
   bool stream = domain.hasAttr("cpu.stream_panel_group");
-  bool grid = domain.hasAttr("cpu.grid_2d") &&
-              (testColumnCount || domain.hasAttr("cpu.k_block"));
+  bool grid = domain.hasAttr("cpu.grid_2d") && testColumnCount;
   if (!stream && !grid)
     return;
 
@@ -790,8 +788,6 @@ void materializeBrgemmPlan(func::FuncOp fn) {
       !taskBody.getOps<BrgemmPlan>().empty())
     return;
   auto rowsAndColumns = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
-  auto extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
-  auto split = domain.getAttrOfType<IntegerAttr>("cpu.k_block");
   auto routing = matrixRouting(domain);
   Type inputType = brgemmElementType(domain);
   SmallVector<PanelView> views;
@@ -815,7 +811,7 @@ void materializeBrgemmPlan(func::FuncOp fn) {
       cleanup.push_back(arg());
       slots.push_back(*buffer.getWorkspaceSlot());
     }
-  b.create<BrgemmPlanDecl>(loc, bool(split));
+  b.create<BrgemmPlanDecl>(loc);
   auto endOp = b.create<end>(loc);
   b.setInsertionPoint(endOp);
   HostBuilder host(b, loc);
@@ -852,22 +848,10 @@ void materializeBrgemmPlan(func::FuncOp fn) {
   PanelView rhs = views[1];
   int64_t groupSize = rhs.getExtents().size() == 3 ? rhs.getExtents().back() : 1;
   int64_t ldb = rhs.getStrides()[0] / groupSize;
-  auto lookup = [&](BrgemmSegment segment, Value depth, bool accumulate) {
-    b.create<BrgemmLookup>(
-        loc, rows->getArgument(0), columnClass, width, depth, cleanup,
-        TypeAttr::get(inputType), b.getI64IntegerAttr(views[0].getStrides()[0]),
-        b.getI64IntegerAttr(ldb), b.getDenseI64ArrayAttr(slots),
-        b.getI32IntegerAttr(static_cast<int32_t>(segment)), b.getBoolAttr(accumulate));
-  };
-  if (split) {
-    int64_t depth = split.getInt();
-    int64_t tail = extents[2] - ((extents[2] - 1) / depth) * depth;
-    lookup(BrgemmSegment::First, host.index(depth), false);
-    lookup(BrgemmSegment::Middle, host.index(depth), true);
-    lookup(BrgemmSegment::WholeOrTail, host.index(tail), true);
-  } else {
-    lookup(BrgemmSegment::WholeOrTail, k, false);
-  }
+  b.create<BrgemmLookup>(
+      loc, rows->getArgument(0), columnClass, width, k, cleanup,
+      TypeAttr::get(inputType), b.getI64IntegerAttr(views[0].getStrides()[0]),
+      b.getI64IntegerAttr(ldb), b.getDenseI64ArrayAttr(slots));
 }
 
 void bindBrgemmPlan(OpBuilder &b, Operation *task, ValueRange arguments,
@@ -886,20 +870,16 @@ void bindBrgemmPlan(OpBuilder &b, Operation *task, ValueRange arguments,
 
 void invokePanel(OpBuilder &b, Location loc, ValueRange views, Value rows,
                  Value columns, ArrayRef<int64_t> strides, Value brgemm,
-                 Value scratch, Value externalAccumulator) {
+                 Value scratch) {
   SmallVector<Value> args(views);
   args.append({rows, columns});
   if (brgemm)
     args.append({brgemm, scratch});
-  if (externalAccumulator)
-    args.push_back(externalAccumulator);
   b.create<PanelInvoke>(loc, args, b.getI64IntegerAttr(views.size()),
-                         b.getDenseI64ArrayAttr(strides), b.getBoolAttr(bool(brgemm)),
-                         b.getBoolAttr(bool(externalAccumulator)));
+                         b.getDenseI64ArrayAttr(strides), b.getBoolAttr(bool(brgemm)));
 }
 
-Value PanelAddressBindings::bind(OpBuilder &b, PanelView view, unsigned slot,
-                                 Value reductionOffset) const {
+Value PanelAddressBindings::bind(OpBuilder &b, PanelView view, unsigned slot) const {
   Location loc = view.getLoc();
   HostBuilder arithmetic(b, loc);
   auto source = cast<BlockArgument>(view.getSource());
@@ -957,16 +937,13 @@ Value PanelAddressBindings::bind(OpBuilder &b, PanelView view, unsigned slot,
       addressScale = view.getStrides().front() *
                      view.getElementType().getIntOrFloatBitWidth() / 8;
   }
-  Value binding = b.create<BindPanel>(
+  return b.create<BindPanel>(
       loc, b.getIndexType(), base ? base : origin.zero, origin.zero, groupExtent,
       panelWidth, coordinates, view.getElementTypeAttr(),
       b.getBoolAttr(!view.getWrites()), view.getPrivateBytesAttr(),
       b.getDenseI64ArrayAttr(strides), b.getI32IntegerAttr(64),
       b.getI32IntegerAttr(static_cast<int32_t>(mode)),
       b.getI64IntegerAttr(sourceBytes), b.getI64IntegerAttr(addressScale));
-  if (reductionOffset)
-    return arithmetic.address(b.getF32Type(), true, binding, reductionOffset);
-  return binding;
 }
 
 namespace {

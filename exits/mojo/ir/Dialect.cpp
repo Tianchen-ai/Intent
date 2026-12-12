@@ -678,12 +678,6 @@ void MojoCheckValueTable::getEffects(EffectList &effects) {
   effects.emplace_back(MemoryEffects::Write::get());
 }
 
-LogicalResult MojoHostBrgemmCtxSwitch::verify() {
-  if (bool(getK0Val()) != bool(getNextPlanTableAttr()))
-    return emitOpError("requires both a K offset and a second plan table for a split reduction");
-  return success();
-}
-
 void MojoTransposeWeights::getEffects(EffectList &effects) {
   effects.emplace_back(MemoryEffects::Read::get());
   effects.emplace_back(MemoryEffects::Write::get());

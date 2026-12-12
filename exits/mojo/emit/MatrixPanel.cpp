@@ -54,12 +54,6 @@ void addPanelRules(TerminalPrinter &p) {
                              ": Pointer[UInt8,MutUntrackedOrigin]");
             params.push_back(bArgs[base + 3] +
                              ": Pointer[UInt8,MutUntrackedOrigin]");
-            if (auto extC = view.attrOfType<BoolAttr>("external_c_buf");
-                extC && extC.getValue()) {
-              params.push_back(
-                  bArgs[base + 4] +
-                  ": Pointer[Scalar[DType.float32],MutUntrackedOrigin]");
-            }
           }
           c.line("@export(\"intent_panel\")");
           c.line("def intent_panel(" + llvm::join(params, ", ") +

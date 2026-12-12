@@ -2,6 +2,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/ContractionShape.h"
 #include "intentdsl/levels/algorithm/kir/ir/Matrix.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
+#include <array>
 #include <cmath>
 namespace intentdsl::cpu {
 inline double matrixRowBlocks(const kir::ContractionShape &shape, int64_t rows) {
@@ -26,6 +27,13 @@ enum class MatrixEngine : int32_t {
 // Controls how the selected engine consumes a tile independently of storage.
 enum class MatrixPanelKernel { WholeTile, RegisterBlock, PreparedBrgemm };
 MatrixEngine matrixEngine(mlir::Operation &domain);
+// TilingInterface convention: zero leaves the dimension with the engine.
+inline std::array<int64_t, 3> callerTileSizes(mlir::Operation &domain) {
+  auto tile = domain.getAttrOfType<mlir::DenseI64ArrayAttr>("cpu.output_tile");
+  auto engine = matrixEngine(domain);
+  bool ownsK = engine == MatrixEngine::Brgemm || engine == MatrixEngine::MatrixBFloat;
+  return {tile[0], tile[1], ownsK ? 0 : tile[2]};
+}
 mlir::Type brgemmElementType(mlir::Operation &domain);
 
 struct MatrixImplementation {
@@ -53,7 +61,6 @@ struct MatrixImplementation {
 struct MatrixMachine {
   std::vector<MatrixImplementation> choices, records;
   std::string integerPacking, estimate;
-  int64_t brgemmKBlock = 0;
   bool useStreamTailSpan = false;
   // A preparation can launch a team with its own worker count and predicate.
   bool independentPackingTeams = false;

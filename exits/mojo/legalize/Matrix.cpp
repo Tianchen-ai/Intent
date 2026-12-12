@@ -378,14 +378,12 @@ struct LowerMatrixExecutable
       paramDtypes.push_back(view.getElementTypeAttr());
     bool usesVnni = engine == MatrixEngine::VnniDot4;
     bool usesBf16Dot = engine == MatrixEngine::Bf16Dot;
-    bool useKcMacro = executable.getSplitReduction();
-    bool usesStack = usesBrgemm && !useKcMacro;
 
     auto pfnOp = b.create<MojoPanelFn>(
         loc, b.getArrayAttr(paramDtypes), b.getBoolAttr(usesBrgemm),
         b.getBoolAttr(executable.getRoundsBf16()),
-        b.getBoolAttr(usesVnni || usesBf16Dot), b.getBoolAttr(usesStack),
-        b.getDenseI64ArrayAttr(tile.asArrayRef().take_front(2)), b.getBoolAttr(useKcMacro));
+        b.getBoolAttr(usesVnni || usesBf16Dot), b.getBoolAttr(usesBrgemm),
+        b.getDenseI64ArrayAttr(tile.asArrayRef().take_front(2)));
     b.create<MojoEnd>(loc);
 
     Block &pfnBb = pfnOp.getBody().emplaceBlock();
@@ -409,7 +407,6 @@ struct LowerMatrixExecutable
     hfnState.addAttribute("uses_brgemm", b.getBoolAttr(usesBrgemm));
     intentdsl::cpu::addMatrixHostRequirements(hfnState, executable);
     hfnState.addAttribute("panel_arity", b.getI64IntegerAttr(paramDtypes.size()));
-    hfnState.addAttribute("external_c_buf", b.getBoolAttr(useKcMacro));
     hfnState.addRegion();
     Operation *hfnOp = b.create(hfnState);
     b.create<MojoEnd>(loc);

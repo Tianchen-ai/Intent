@@ -647,12 +647,6 @@ void matrixTasks(Unit &u) {
         op->setAttr("cpu.brgemm", b.getStringAttr(impl.dtype));
         if (auto elem = cpu::brgemmElementType(impl.dtype, b))
           op->setAttr("cpu.brgemm_element_type", TypeAttr::get(elem));
-        if (impl.dtype == "f32" && caps->brgemmKBlock > 0 && !pack.empty() &&
-            kind != "window_contract" &&
-            !intentdsl::kir::contractOffsets(dot) &&
-            !intentdsl::kir::contractRoutes(dot) &&
-            g->k >= 2 * caps->brgemmKBlock)
-          op->setAttr("cpu.k_block", b.getI64IntegerAttr(caps->brgemmKBlock));
       }
     }
     op->setAttr("cpu.extents",

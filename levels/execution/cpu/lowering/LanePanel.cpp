@@ -118,7 +118,7 @@ struct LanePanel {
   ArrayRef<int64_t> extents = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.extents");
   ArrayRef<int64_t> tile = domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile");
   int64_t N = extents[1], K = extents[2];
-  int64_t mr = tile[0], nr = tile[1], depth = tile[2], lanes = tile[3];
+  int64_t mr = tile[0], nr = tile[1], depth = callerTileSizes(domain)[2], lanes = tile[3];
   StringAttr packingAttr = domain.getAttrOfType<StringAttr>("cpu.packing");
   StringRef packing = packingAttr ? packingAttr.getValue() : StringRef{};
   PackedPanelGeometry geometry = readPackedPanelGeometry(domain);
@@ -126,13 +126,12 @@ struct LanePanel {
   bool usesBrgemm = engine == MatrixEngine::Brgemm;
   bool usesVnni = engine == MatrixEngine::VnniDot4;
   bool usesBf16Dot = engine == MatrixEngine::Bf16Dot;
-  bool useKcMacro = domain.hasAttr("cpu.k_block");
   Type brgemmType = brgemmElementType(domain);
   MatrixEpilogue epilogue{domain};
   NamedAttribute implNamedAttr = b.getNamedAttr("ci.implementation", implAttr);
   SmallVector<ViewDesc> views;
   SmallVector<Value> panelViews;
-  Value argR, argC, argBrgH, argBrgS, argExtCBuf;
+  Value argR, argC, argBrgH, argBrgS;
 
   void bind(Block &taskBody);
   scf::ForOp reductionLoop(Value lo, Value hi, Value step, ValueRange init);
@@ -155,8 +154,6 @@ void LanePanel::bind(Block &taskBody) {
   if (usesBrgemm) {
     argBrgH = pfnBb.addArgument(b.getIndexType(), loc);
     argBrgS = pfnBb.addArgument(b.getIndexType(), loc);
-    if (useKcMacro)
-      argExtCBuf = pfnBb.addArgument(b.getIndexType(), loc);
   }
 }
 
@@ -206,11 +203,8 @@ void LanePanel::brgemm() {
   // BRGeMM tile path (f32, f16, bf16, s8)
   bool isInt = brgemmType.isInteger(8);
   Type accType = isInt ? Type(b.getI32Type()) : Type(b.getF32Type());
-  Value cBuf =
-      useKcMacro
-          ? argExtCBuf
-          : b.create<PanelAccumulatorBuffer>(
-                 loc, b.getIndexType(), accType, mr * nr, 64).getBuffer();
+  Value cBuf = b.create<PanelAccumulatorBuffer>(
+      loc, b.getIndexType(), accType, mr * nr, 64).getBuffer();
   Value status = b.create<PanelBrgemm>(
       loc, b.getI32Type(), argBrgH, panelViews[0], panelViews[1], cBuf, argBrgS,
       TypeAttr::get(brgemmType), FlatSymbolRefAttr::get(implAttr),

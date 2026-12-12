@@ -15,7 +15,7 @@ def MojoMatrixProgram : RowInst<"matrix_program",[SingleBlock]> {
   let regions=(region AnyRegion:$panel, AnyRegion:$host);
 }
 def MojoPanelFn : RowInst<"panel_fn",[SingleBlock, IsolatedFromAbove]> {
-  let arguments=(ins ArrayAttr:$param_dtypes, BoolAttr:$uses_brgemm, BoolAttr:$uses_round_bf16, BoolAttr:$uses_vnni, BoolAttr:$uses_stack, OptionalAttr<DenseI64ArrayAttr>:$tile_bounds, OptionalAttr<BoolAttr>:$external_c_buf);
+  let arguments=(ins ArrayAttr:$param_dtypes, BoolAttr:$uses_brgemm, BoolAttr:$uses_round_bf16, BoolAttr:$uses_vnni, BoolAttr:$uses_stack, OptionalAttr<DenseI64ArrayAttr>:$tile_bounds);
   let regions=(region AnyRegion:$body);
 }
 def MojoIfFullTile : RowInst<"if_full_tile",[SingleBlock]> {
@@ -156,8 +156,7 @@ def MojoHostFn : RowInst<"host_fn",[SingleBlock]> {
                      BoolAttr:$uses_f16_math, BoolAttr:$uses_mx8_math,
                      BoolAttr:$uses_u16_pack_transpose,
                      OptionalAttr<ArrayAttr>:$quant_formats,
-                     I64Attr:$panel_arity,
-                     OptionalAttr<BoolAttr>:$external_c_buf);
+                     I64Attr:$panel_arity);
   let regions=(region AnyRegion:$body);
 }
 def MojoHostAlloc : RowInst<"host_alloc"> {
@@ -284,7 +283,6 @@ def MojoHostPanelYield : RowInst<"host_panel_yield"> {
                      TypeAttr:$dst_type, BoolAttr:$widen_bf16);
 }
 def MojoHostBrgemmPlanDecl : RowInst<"host_brgemm_plan_decl"> {
-  let arguments=(ins OptionalAttr<BoolAttr>:$kc_split);
 }
 def MojoHostBrgemmMarkRows : RowInst<"host_brgemm_mark_rows"> {
   let arguments=(ins Index:$len);
@@ -294,8 +292,7 @@ def MojoHostBrgemmLookup : RowInst<"host_brgemm_lookup"> {
                      Variadic<Index>:$cleanup_ptrs,
                      I64Attr:$a_dt, I64Attr:$b_dt, I64Attr:$c_dt,
                      I64Attr:$lda, I64Attr:$ldb,
-                     DenseI64ArrayAttr:$cleanup_slots,
-                     StrAttr:$plan_table, I64Attr:$add_c);
+                     DenseI64ArrayAttr:$cleanup_slots);
 }
 def MojoHostThreadScratchAlloc : RowInst<"host_thread_scratch_alloc"> {
   let arguments=(ins I64Attr:$stack_bytes, I64Attr:$alignment);
@@ -306,14 +303,9 @@ def MojoHostThreadScratchFree : RowInst<"host_thread_scratch_free"> {
 }
 def MojoHostBrgemmCtxDecl : RowInst<"host_brgemm_ctx_decl"> {}
 def MojoHostBrgemmCtxSwitch : RowInst<"host_brgemm_ctx_switch"> {
-  let arguments=(ins Index:$r_val, Index:$c_val, Optional<Index>:$k0_val,
-                     StrAttr:$plan_table, OptionalAttr<StrAttr>:$next_plan_table,
+  let arguments=(ins Index:$r_val, Index:$c_val,
                      OptionalAttr<BoolAttr>:$enter_once);
   let results=(outs Index:$bh);
-  let hasVerifier = 1;
-}
-def MojoHostBrgemmAccCall : RowInst<"host_brgemm_acc_call"> {
-  let arguments=(ins Index:$bh, Index:$a_ptr, Index:$b_ptr, Index:$c_ptr, Index:$scratch);
 }
 def MojoHostBrgemmCtxRelease : RowInst<"host_brgemm_ctx_release"> {}
 def MojoHostTileCoords : RowInst<"host_tile_coords"> {
@@ -333,7 +325,7 @@ def MojoHostRouteCoords : RowInst<"host_route_coords"> {
 }
 def MojoHostCallPanel : RowInst<"host_call_panel"> {
   let arguments=(ins Variadic<AnyType>:$args, I64Attr:$arity,
-                     BoolAttr:$uses_brgemm, BoolAttr:$has_ext_c);
+                     BoolAttr:$uses_brgemm);
 }
 def MojoHostFree : RowInst<"host_free"> {
   let arguments=(ins Index:$buf, I64Attr:$ws_slot);

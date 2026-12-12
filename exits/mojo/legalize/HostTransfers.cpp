@@ -101,8 +101,7 @@ struct LowerPanelInvoke : OpConversionPattern<intentdsl::cpu::PanelInvoke> {
   LogicalResult matchAndRewrite(intentdsl::cpu::PanelInvoke op, OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
     rw.replaceOpWithNewOp<MojoHostCallPanel>(
-        op, args.getArguments(), op.getArityAttr(), op.getUsesBrgemmAttr(),
-        op.getHasExternalAccumulatorAttr());
+        op, args.getArguments(), op.getArityAttr(), op.getUsesBrgemmAttr());
     return success();
   }
 };
@@ -111,7 +110,7 @@ struct LowerBrgemmPlanDecl : OpConversionPattern<intentdsl::cpu::BrgemmPlanDecl>
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(intentdsl::cpu::BrgemmPlanDecl op, OpAdaptor,
                                 ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<MojoHostBrgemmPlanDecl>(op, op.getSplitReductionAttr());
+    rw.replaceOpWithNewOp<MojoHostBrgemmPlanDecl>(op);
     return success();
   }
 };
@@ -120,10 +119,6 @@ struct LowerBrgemmLookup : OpConversionPattern<intentdsl::cpu::BrgemmLookup> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(intentdsl::cpu::BrgemmLookup op, OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
-    using intentdsl::cpu::BrgemmSegment;
-    auto segment = static_cast<BrgemmSegment>(op.getSegment());
-    StringRef name = segment == BrgemmSegment::First ? "brg_kc0" :
-                     segment == BrgemmSegment::Middle ? "brg_kc1" : "brg_plan";
     Type type = op.getInputType();
     int64_t encoded = type.isF32() ? 0 : type.isBF16() ? 1 : type.isF16() ? 2
                                         : type.isInteger(8) ? 3 : 4;
@@ -131,8 +126,7 @@ struct LowerBrgemmLookup : OpConversionPattern<intentdsl::cpu::BrgemmLookup> {
         op, args.getRows(), args.getColumnClass(), args.getColumns(),
         args.getDepth(), args.getCleanup(), rw.getI64IntegerAttr(encoded),
         rw.getI64IntegerAttr(encoded), rw.getI64IntegerAttr(encoded == 3 ? 5 : 0),
-        op.getLhsStrideAttr(), op.getRhsStrideAttr(), op.getCleanupSlotsAttr(),
-        rw.getStringAttr(name), rw.getI64IntegerAttr(op.getAccumulate()));
+        op.getLhsStrideAttr(), op.getRhsStrideAttr(), op.getCleanupSlotsAttr());
     return success();
   }
 };
@@ -141,11 +135,8 @@ struct LowerBrgemmSelect : OpConversionPattern<intentdsl::cpu::BrgemmSelect> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(intentdsl::cpu::BrgemmSelect op, OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
-    bool split = bool(args.getReductionOffset());
     rw.replaceOpWithNewOp<MojoHostBrgemmCtxSwitch>(
-        op, op.getType(), args.getRows(), args.getColumns(), args.getReductionOffset(),
-        rw.getStringAttr(split ? "brg_kc0" : "brg_plan"),
-        split ? rw.getStringAttr("brg_kc1") : StringAttr{},
+        op, op.getType(), args.getRows(), args.getColumns(),
         op.getEnterOnce() ? op.getEnterOnceAttr() : BoolAttr{});
     return success();
   }
@@ -377,7 +368,6 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
                        BrgemmScratchRelease::getOperationName(),
                        BrgemmContextBegin::getOperationName(),
                        BrgemmContextEnd::getOperationName(),
-                       BrgemmAccumulate::getOperationName(),
                        PanelWorkspaceAcquire::getOperationName(),
                        PanelWorkspaceRelease::getOperationName()})
     gate.illegalOps.insert(op.str());
@@ -398,8 +388,7 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
                  LowerPackingPrimitive<BrgemmScratchAcquire, MojoHostThreadScratchAlloc>,
                  LowerPackingPrimitive<BrgemmScratchRelease, MojoHostThreadScratchFree>,
                  LowerPackingPrimitive<BrgemmContextBegin, MojoHostBrgemmCtxDecl>,
-                 LowerPackingPrimitive<BrgemmContextEnd, MojoHostBrgemmCtxRelease>,
-                 LowerPackingPrimitive<BrgemmAccumulate, MojoHostBrgemmAccCall>>(
+                 LowerPackingPrimitive<BrgemmContextEnd, MojoHostBrgemmCtxRelease>>(
         *types, patterns.getContext());
   };
   unit.patterns.push_back({std::move(hostSchedule), COMPILERINFRA_SOURCE});

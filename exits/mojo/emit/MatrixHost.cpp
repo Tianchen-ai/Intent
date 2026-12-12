@@ -29,9 +29,6 @@ void addHostRules(TerminalPrinter &p) {
           if (usesBrg) {
             ptypes.push_back("const void*");
             ptypes.push_back("void*");
-            if (auto extC = view.attrOfType<BoolAttr>("external_c_buf");
-                extC && extC.getValue())
-              ptypes.push_back("float*");
             c.line("extern const void *intent_brgemm_get(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int32_t,int32_t,int32_t);");
             c.line("extern const void *intent_brgemm_get_ex(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int32_t,int32_t,int32_t,int32_t);");
             c.line("extern int64_t intent_brgemm_scratch_bytes(const void*);");
@@ -507,11 +504,6 @@ void addHostRules(TerminalPrinter &p) {
   addEnterRule(p, MojoHostBrgemmPlanDecl::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                c.line("const void *brg_plan[2*(mr+1)]; memset(brg_plan, 0, sizeof(brg_plan));");
-               if (auto kc = view.attrOfType<BoolAttr>("kc_split");
-                   kc && kc.getValue()) {
-                 c.line("const void *brg_kc0[2*(mr+1)]; memset(brg_kc0, 0, sizeof(brg_kc0));");
-                 c.line("const void *brg_kc1[2*(mr+1)]; memset(brg_kc1, 0, sizeof(brg_kc1));");
-               }
                c.line("int64_t brg_scratch_bytes = 64;");
                c.line("uint8_t r_seen[mr+1]; memset(r_seen, 0, sizeof(r_seen));");
                return llvm::Error::success();
@@ -527,8 +519,6 @@ void addHostRules(TerminalPrinter &p) {
                int64_t cDt = view.attrOfType<IntegerAttr>("c_dt").getInt();
                int64_t lda = view.attrOfType<IntegerAttr>("lda").getInt();
                int64_t ldb = view.attrOfType<IntegerAttr>("ldb").getInt();
-               int64_t addC = view.attrOfType<IntegerAttr>("add_c").getInt();
-               auto pVar = view.attrOfType<StringAttr>("plan_table").str();
                std::string frees;
                auto cSlots =
                    view.attrOfType<DenseI64ArrayAttr>("cleanup_slots");
@@ -544,10 +534,10 @@ void addHostRules(TerminalPrinter &p) {
                       nE + ", " + kE + ", " + std::to_string(lda) + "LL, " +
                       std::to_string(ldb) + "LL, " + nE + ", " +
                       std::to_string(aDt) + ", " + std::to_string(bDt) + ", " +
-                      std::to_string(cDt) + ", " + std::to_string(addC) + ");");
+                      std::to_string(cDt) + ", 0);");
                c.line("  int64_t sb = intent_brgemm_scratch_bytes(h);");
                c.line("  if (!h || sb < 0) { " + frees + "return 3; }");
-               c.line("  " + pVar + "[(" + ci + ")*(mr+1) + (" + rt + ")] = h;");
+               c.line("  brg_plan[(" + ci + ")*(mr+1) + (" + rt + ")] = h;");
                c.line("  if (sb > brg_scratch_bytes) brg_scratch_bytes = sb; }");
                return llvm::Error::success();
              });
@@ -578,14 +568,10 @@ void addHostRules(TerminalPrinter &p) {
 
   addEnterRule(p, MojoHostBrgemmCtxSwitch::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               auto pVar = view.attrOfType<StringAttr>("plan_table").str();
-               if (auto next = view.attrOfType<StringAttr>("next_plan_table"))
-                 pVar = "(" + view.operand(2).str() + " == 0 ? " + pVar +
-                        " : " + next.str() + ")";
                auto onceAttr = view.attrOfType<BoolAttr>("enter_once");
                bool enterOnce = onceAttr && onceAttr.getValue();
                std::string bh = view.result(0).str();
-               c.line("const void *" + bh + " = " + pVar + "[((" +
+               c.line("const void *" + bh + " = brg_plan[((" +
                       view.operand(1).str() + ") == nr ? 0 : 1)*(mr+1) + (" +
                       view.operand(0).str() + ")];");
                if (enterOnce) {
@@ -600,9 +586,6 @@ void addHostRules(TerminalPrinter &p) {
                }
                return llvm::Error::success();
              });
-
-  rules[MojoHostBrgemmAccCall::getOperationName().str()] = PrintRule::format(
-      "if (intent_brgemm_tile($0, $1, $2, $3, $4) != 0) {{ rc |= 4; thr_ok = 0; continue; }}");
 
   addEnterRule(p, MojoHostTileCoords::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {

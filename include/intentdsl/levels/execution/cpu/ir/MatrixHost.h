@@ -46,7 +46,6 @@ void materializeLanePanel(mlir::OpBuilder &, mlir::Operation &domain,
 void bindMatrixBody(mlir::OpBuilder &, mlir::Region &, mlir::ValueRange args,
                     llvm::function_ref<mlir::Type(mlir::Type)> convertType = nullptr);
 void materializeHostThreadPartition(mlir::func::FuncOp, bool testColumnCount);
-enum class BrgemmSegment { WholeOrTail, First, Middle };
 void materializeBrgemmPlan(mlir::func::FuncOp);
 void bindBrgemmPlan(mlir::OpBuilder &, mlir::Operation *task,
                     mlir::ValueRange arguments, mlir::Value offsets,
@@ -54,8 +53,7 @@ void bindBrgemmPlan(mlir::OpBuilder &, mlir::Operation *task,
 void invokePanel(mlir::OpBuilder &, mlir::Location, mlir::ValueRange views,
                  mlir::Value rows, mlir::Value columns,
                  llvm::ArrayRef<int64_t> strides = {},
-                 mlir::Value brgemm = {}, mlir::Value scratch = {},
-                 mlir::Value externalAccumulator = {});
+                 mlir::Value brgemm = {}, mlir::Value scratch = {});
 mlir::LogicalResult materializeMatrixHostSchedule(mlir::func::FuncOp,
                                                    bool independentPacking,
                                                    MatrixPanelKernel);
@@ -127,8 +125,7 @@ struct PanelAddressBindings {
   PanelOrigin origin;
   mlir::Value rows, columnsPerTile, columnTiles;
   mlir::Value streamLeft, streamRight, streamColumn, streamBegin;
-  mlir::Value bind(mlir::OpBuilder &, PanelView, unsigned slot,
-                   mlir::Value reductionOffset = {}) const;
+  mlir::Value bind(mlir::OpBuilder &, PanelView, unsigned slot) const;
 };
 void bindWorkspaceLifetime(mlir::func::FuncOp, bool stream);
 

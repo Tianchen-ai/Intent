@@ -353,7 +353,8 @@ def Cpu_PanelReturn : Inst<"panel_return"> {
   let arguments = (ins I32Attr:$code);
 }
 def Cpu_PanelContract : Inst<"panel_contract", [Pure]> {
-  let summary = "Contract two resident panels under the selected engine contract";
+  let description = [{The selected engine consumes the full reduction axes
+    of both resident panels, including packed axes and its FTZ contract.}];
   let arguments = (ins AnyType:$lhs, AnyType:$rhs,
                        DenseI64ArrayAttr:$reduction_axes,
                        TypeAttr:$accumulator_type, I32Attr:$engine,
@@ -362,6 +363,8 @@ def Cpu_PanelContract : Inst<"panel_contract", [Pure]> {
   let results = (outs AnyType:$accumulator);
 }
 def Cpu_PanelBrgemm : Inst<"panel_brgemm"> {
+  let description = [{The prepared oneDNN handle owns the entire reduction.
+    The caller supplies one M/N tile, scratch storage, and receives the runtime status.}];
   let arguments = (ins Index:$context, AnyType:$lhs, AnyType:$rhs,
                        AnyType:$output, Index:$scratch,
                        TypeAttr:$input_type, FlatSymbolRefAttr:$implementation,
@@ -380,7 +383,7 @@ def Cpu_BoundPanelYield : Inst<"bound_panel_yield", [Pure, Terminator]> {
 def Cpu_MatrixExecutable : Inst<"matrix_executable", [SingleBlock]> {
   let arguments = (ins DenseI64ArrayAttr:$extents, DenseI64ArrayAttr:$tile,
                        FlatSymbolRefAttr:$implementation, I32Attr:$engine,
-                       StrAttr:$denormal_mode, BoolAttr:$split_reduction,
+                       StrAttr:$denormal_mode,
                        BoolAttr:$rounds_bf16, BoolAttr:$uses_bf16_math,
                        BoolAttr:$uses_f16_math, BoolAttr:$uses_mx8_math,
                        BoolAttr:$uses_u16_pack_transpose,
@@ -392,15 +395,12 @@ def Cpu_MatrixExecutable : Inst<"matrix_executable", [SingleBlock]> {
 }
 def Cpu_PanelInvoke : Inst<"panel_invoke"> {
   let arguments = (ins Variadic<AnyType>:$arguments, I64Attr:$arity,
-                       DenseI64ArrayAttr:$strides, BoolAttr:$uses_brgemm,
-                       BoolAttr:$has_external_accumulator);
+                       DenseI64ArrayAttr:$strides, BoolAttr:$uses_brgemm);
 }
 def Cpu_BrgemmPlan : Inst<"brgemm_plan", [SingleBlock, IsolatedFromAbove]> {
   let regions = (region SizedRegion<1>:$body);
 }
-def Cpu_BrgemmPlanDecl : Inst<"brgemm_plan_decl"> {
-  let arguments = (ins BoolAttr:$split_reduction);
-}
+def Cpu_BrgemmPlanDecl : Inst<"brgemm_plan_decl">;
 def Cpu_BrgemmMarkRows : Inst<"brgemm_mark_rows"> {
   let arguments = (ins Index:$rows);
 }
@@ -408,11 +408,10 @@ def Cpu_BrgemmLookup : Inst<"brgemm_lookup"> {
   let arguments = (ins Index:$rows, Index:$column_class, Index:$columns,
                        Index:$depth, Variadic<Index>:$cleanup,
                        TypeAttr:$input_type, I64Attr:$lhs_stride,
-                       I64Attr:$rhs_stride, DenseI64ArrayAttr:$cleanup_slots,
-                       I32Attr:$segment, BoolAttr:$accumulate);
+                       I64Attr:$rhs_stride, DenseI64ArrayAttr:$cleanup_slots);
 }
 def Cpu_BrgemmSelect : Inst<"brgemm_select"> {
-  let arguments = (ins Index:$rows, Index:$columns, Optional<Index>:$reduction_offset,
+  let arguments = (ins Index:$rows, Index:$columns,
                        BoolAttr:$enter_once);
   let results = (outs Index:$context_slot);
 }
@@ -425,10 +424,6 @@ def Cpu_BrgemmScratchRelease : Inst<"brgemm_scratch_release"> {
 }
 def Cpu_BrgemmContextBegin : Inst<"brgemm_context_begin">;
 def Cpu_BrgemmContextEnd : Inst<"brgemm_context_end">;
-def Cpu_BrgemmAccumulate : Inst<"brgemm_accumulate"> {
-  let arguments = (ins Index:$handle, Index:$lhs, Index:$rhs, Index:$output,
-                       Index:$scratch);
-}
 def Cpu_ReleaseBuffer : Inst<"release_buffer"> {
   let arguments = (ins AnyTypeOf<[AnyMemRef, Index]>:$buffer, StrAttr:$placement,
                        OptionalAttr<I64Attr>:$workspace_slot);
