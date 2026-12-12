@@ -1,4 +1,5 @@
 #include "../ir/WeftTypes.h"
+#include "Matrix.h"
 #include "Ordered.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
@@ -939,7 +940,8 @@ struct MemberShift : OpRewritePattern<vector::ShuffleOp> {
 };
 
 struct ExchangeLaneBit : OpRewritePattern<vector::ShuffleOp> {
-  ExchangeLaneBit(MLIRContext *ctx) : OpRewritePattern(ctx, 2) {}
+  ExchangeLaneBit(MLIRContext *ctx, int64_t registerBits)
+      : OpRewritePattern(ctx, 2), registerBits(registerBits) {}
   LogicalResult matchAndRewrite(vector::ShuffleOp op,
                                 PatternRewriter &rw) const override {
     auto type = op.getV1().getType();
@@ -974,8 +976,14 @@ struct ExchangeLaneBit : OpRewritePattern<vector::ShuffleOp> {
     auto splatIndex = [&](int64_t n) -> Value {
       return splat(rw, loc, laneType, constant(rw, loc, n));
     };
-    auto ui32 = IntegerType::get(rw.getContext(), 32, IntegerType::Unsigned);
-    auto indexType = WeftType::getValue(rw.getContext(), ui32,
+    // PropagateRISCVLayouts requires equal SEW for register-table lookup.
+    // Exchanging a bit in a power-of-two domain keeps all indices in range.
+    unsigned bits = type.getElementType().isIntOrFloat() ? type.getElementTypeBitWidth() : 32;
+    bool registerTable = bits >= 8 && width <= registerBits / bits &&
+                         llvm::isUIntN(bits, width - 1);
+    auto indexElement = IntegerType::get(rw.getContext(), registerTable ? bits : 32,
+                                         IntegerType::Unsigned);
+    auto indexType = WeftType::getValue(rw.getContext(), indexElement,
                                       resultType.getDims(), resultType.getAxes());
     Value index = withinOne
                       ? binary(rw, loc, "xor", lanes, splatIndex(bit))
@@ -998,6 +1006,7 @@ struct ExchangeLaneBit : OpRewritePattern<vector::ShuffleOp> {
     rw.replaceOp(op, castBetween(rw, loc, type, result));
     return success();
   }
+  int64_t registerBits;
 };
 
 // The native narrow outer product can do the widening transpose and consume
@@ -1436,11 +1445,17 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
             InWeftProgram<vector::CreateMaskOp, Mask>,
             InWeftProgram<vector::ReductionOp, Reduction>,
             InWeftProgram<vector::ShuffleOp, MemberShift>,
-            InWeftProgram<vector::ShuffleOp, ExchangeLaneBit>,
             InWeftProgram<vector::ShuffleOp, PanelShuffle>,
             InWeftProgram<vector::ExtractOp, MemberExtract>,
             InWeftProgram<UnrealizedConversionCastOp, Reconcile>>(
                 patterns.getContext());
+        auto *record = profile.services.get<RecordFields>();
+        auto *machine = profile.services.get<intentdsl::cpu::RowMachine>();
+        int64_t registerBits = record && record->grouped && machine
+                                   ? machine->vectorBits * std::min<int64_t>(64, record->maxLmulEighths) / 8
+                                   : 0;
+        patterns.add<InWeftProgram<vector::ShuffleOp, ExchangeLaneBit>>(
+            patterns.getContext(), registerBits);
         patterns.add<InWeftProgram<vector::GatherOp, Gather>>(
             patterns.getContext(), profile.features.count("avx2") ||
                                        profile.features.count("avx512f"));
