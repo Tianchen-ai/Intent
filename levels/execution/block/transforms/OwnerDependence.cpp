@@ -219,9 +219,26 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
       if (!lg)
         return false;
       if (*sg == *lg) {
-        if (stores[i].getMemRef() != ld.getMemRef() ||
-            stores[i].getIndices() != ld.getIndices())
+        if (stores[i].getMemRef() != ld.getMemRef())
           return false;
+        auto write = stores[i].getIndices(), read = ld.getIndices();
+        if (write != read) {
+          // A map may read several disjoint slices before publishing each
+          // one in place. Normalize iv+0, but keep the read-before-write
+          // check for the same physical lane.
+          if (write.drop_back() != read.drop_back())
+            return false;
+          auto input = memberOffset(read.back(), loop);
+          auto output = memberOffset(write.back(), loop);
+          auto size = getConstantIntValue(loop.getUpperBound());
+          if (!input || !output || !size ||
+              !injectiveSliceLayout(fn, cast<BlockArgument>(ld.getMemRef()), nullptr))
+            return false;
+          if (std::abs(*input - *output) >= *size)
+            continue;
+          if (*input != *output)
+            return false;
+        }
         Operation *readSite = loop.getBody()->findAncestorOpInBlock(*ld);
         Operation *writeSite =
             loop.getBody()->findAncestorOpInBlock(*stores[i]);
