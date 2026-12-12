@@ -218,30 +218,42 @@ def Cpu_PanelInvoke : Inst<"panel_invoke"> {
   let arguments = (ins Variadic<AnyType>:$arguments, I64Attr:$arity,
                        DenseI64ArrayAttr:$strides, BoolAttr:$uses_brgemm);
 }
-def Cpu_BrgemmPlanDecl : Inst<"brgemm_plan_decl">;
+def Cpu_BrgemmPlanDecl : Inst<"brgemm_plan_decl"> {
+  let description = [{Owns the per-call oneDNN handle table for live tile shapes.}];
+}
 def Cpu_BrgemmMarkRows : Inst<"brgemm_mark_rows"> {
+  let description = [{Records which row tails occur in this invocation before preparing kernels.}];
   let arguments = (ins Index:$rows);
 }
 def Cpu_BrgemmLookup : Inst<"brgemm_lookup"> {
+  let description = [{Binds a oneDNN kernel and scratch requirement for a live shape.
+    The RHS stride counts logical columns in one independently packed panel.}];
   let arguments = (ins Index:$rows, Index:$column_class, Index:$columns,
                        Index:$depth, Variadic<AnyTypeOf<[AnyMemRef, Index]>>:$cleanup,
                        TypeAttr:$input_type, I64Attr:$lhs_stride,
                        I64Attr:$rhs_stride, DenseI64ArrayAttr:$cleanup_slots);
 }
 def Cpu_BrgemmSelect : Inst<"brgemm_select"> {
+  let description = [{Selects the prepared handle and activates its worker-local hardware context.}];
   let arguments = (ins Index:$rows, Index:$columns,
                        BoolAttr:$enter_once);
   let results = (outs Index:$context_slot);
 }
 def Cpu_BrgemmScratchAcquire : Inst<"brgemm_scratch_acquire"> {
+  let description = [{Leases one aligned scratchpad per worker sized by the prepared kernels.}];
   let arguments = (ins I64Attr:$stack_bytes, I64Attr:$alignment);
   let results = (outs Index:$scratch);
 }
 def Cpu_BrgemmScratchRelease : Inst<"brgemm_scratch_release"> {
+  let description = [{Returns scratch storage owned by the worker's oneDNN plan.}];
   let arguments = (ins Index:$scratch, I64Attr:$stack_bytes);
 }
-def Cpu_BrgemmContextBegin : Inst<"brgemm_context_begin">;
-def Cpu_BrgemmContextEnd : Inst<"brgemm_context_end">;
+def Cpu_BrgemmContextBegin : Inst<"brgemm_context_begin"> {
+  let description = [{Begins tracking the worker's active oneDNN hardware configuration.}];
+}
+def Cpu_BrgemmContextEnd : Inst<"brgemm_context_end"> {
+  let description = [{Releases the worker's active oneDNN hardware configuration.}];
+}
 def Cpu_ReleaseBuffer : Inst<"release_buffer"> {
   let arguments = (ins AnyTypeOf<[AnyMemRef, Index]>:$buffer, StrAttr:$placement,
                        OptionalAttr<I64Attr>:$workspace_slot);

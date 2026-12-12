@@ -177,10 +177,11 @@ void PanelPacking::dense() {
   int64_t batch = dot.getAttrOfType<IntegerAttr>("rhs_batch").getInt();
   auto panel = allocBuf("heap", clampCount(batch < 0 ? 1 : G, tiles, depth, nr),
                         bytes, "rhs-panels", element);
+  auto width = domain.getAttrOfType<IntegerAttr>("cpu.rhs_panel_columns");
   SmallVector<NamedAttribute> attrs{
       rw.getNamedAttr("rhs_k", dot.getAttr("rhs_k")),
       rw.getNamedAttr("rhs_batch", dot.getAttr("rhs_batch")),
-      rw.getNamedAttr("panel_cols", rw.getI64IntegerAttr(nr))};
+      rw.getNamedAttr("panel_cols", width ? width : rw.getI64IntegerAttr(nr))};
   if (vnni) {
     auto arg = cast<BlockArgument>(rhs);
     auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), "cpu.strides");

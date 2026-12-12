@@ -43,7 +43,7 @@ struct MatrixImplementation {
   std::string packing = {};
   std::string dtype = {};
   int64_t kAlign = 1;
-  int64_t densePanelBudget = 0;
+  int64_t rhsPanelColumns = 0;
   bool requiresContiguousLhsK = false;
   bool flushesSubnormals = false, brgemm = false;
   bool acceptsWidenedInput = true;

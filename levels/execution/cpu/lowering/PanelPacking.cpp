@@ -70,6 +70,14 @@ struct PackingLoop {
 };
 
 LogicalResult PackingLoop::build() {
+  auto width = pop->getAttrOfType<IntegerAttr>("panel_cols");
+  bool subpanels = width && width.getInt() != nr;
+  if (subpanels) {
+    if (width.getInt() <= 0 || nr % width.getInt() || stream)
+      return pop->emitOpError("expected whole, resident RHS panels per output tile");
+    ncStatic *= nr / width.getInt();
+    nr = width.getInt();
+  }
   if (!stream) {
     auto banks = pop->getAttrOfType<IntegerAttr>("cpu.banks");
     int64_t iterations = indexed ? (decodeRight ? ncStatic : M)
@@ -97,8 +105,8 @@ LogicalResult PackingLoop::build() {
   M_v = body.getArgument(3);
   N_v = body.getArgument(4);
   K_v = body.getArgument(5);
-  nr_v = body.getArgument(6);
-  nc_v = body.getArgument(7);
+  nr_v = subpanels ? host.index(nr) : body.getArgument(6);
+  nc_v = subpanels ? host.index(ncStatic) : body.getArgument(7);
   if (gather) {
     gatherRows();
     return success();
@@ -334,13 +342,15 @@ LogicalResult PackingLoop::interleaveColumns() {
       selected && selected.getInt() > 0) {
     if (st[kAxis] != 1 || selected.getInt() % word)
       return pop->emitOpError("a source tile must contain whole contiguous reduction groups");
-    int64_t block = selected.getInt() / word;
-    host.enter(host.loop(z0, groupCount, host.index(block)));
+    Value block = host.index(selected.getInt()), step = host.index(word);
+    Value end = host.index(K - K % word);
+    host.enter(host.loop(z0, end, block));
     Value start = b.getInsertionBlock()->getArgument(0);
     host.enter(host.loop(z0, columns, c1));
     Value col = b.getInsertionBlock()->getArgument(0);
-    host.enter(host.loop(start, host.min(groupCount, host.add(start, host.index(block))), c1));
-    if (failed(point(b.getInsertionBlock()->getArgument(0), col, true, false)))
+    host.enter(host.loop(start, host.min(end, host.add(start, block)), step));
+    Value group = host.div(b.getInsertionBlock()->getArgument(0), step);
+    if (failed(point(group, col, true, false)))
       return failure();
   } else {
     host.enter(host.loop(z0, groupCount, c1));

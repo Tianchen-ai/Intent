@@ -234,12 +234,14 @@ const void *intent_brgemm_get_ex(int64_t M, int64_t N, int64_t K, int64_t lda,
   }
   entry->key = key;
   entry->scratch_bytes = 64;
-  int64_t rows = M % 14 == 0 ? 14 : 12;
+  // Consecutive B panels have layout [N / ldb, K, ldb]. Each
+  // oneDNN kernel sees exactly one panel with its native row pitch.
   int blocked = a_dt == 0 && b_dt == 0 && c_dt == 0 && !add_c &&
-                M > rows && M % rows == 0 && N > f32_columns &&
-                N % f32_columns == 0 && K > f32_depth && K % f32_depth == 0;
+                ldb == f32_columns && N % f32_columns == 0 &&
+                K > f32_depth && K % f32_depth == 0;
   if (blocked) {
-    entry->block_rows = key.M = rows;
+    entry->block_rows = M % 14 == 0 ? 14 : M;
+    key.M = entry->block_rows;
     key.N = f32_columns;
     key.K = f32_depth;
   }
@@ -322,7 +324,7 @@ int32_t intent_brgemm_tile(const void *handle, const void *A, const void *B,
       for (int64_t i = 0; i < key->M; i += entry->block_rows)
         if (dnnl_brgemm_execute(k ? entry->accumulate : entry->brg,
                                 (const float *)A + i * key->lda + k,
-                                (const float *)B + k * key->ldb + j, offs,
+                                (const float *)B + k * key->ldb + j * key->K, offs,
                                 (float *)C + i * key->ldc + j, scratch) != dnnl_success)
           return 4;
   return 0;

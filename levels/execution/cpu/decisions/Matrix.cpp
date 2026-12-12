@@ -166,10 +166,11 @@ static llvm::Error checkContractPreconditions(Operation &region,
   if (isBrgemm && g->k <= 0)
     return llvm::createStringError(
         "oneDNN BRGeMM microkernel requires positive reduction extent K > 0");
-  if (impl.densePanelBudget &&
-      (g->grouped || g->routed || g->k <= impl.densePanelBudget / (impl.cols * 4)))
-    return llvm::createStringError(
-        "cache blocking requires a dense F32 panel larger than the private cache budget");
+  if (impl.rhsPanelColumns &&
+      (kind != "contract" || !packCode || g->grouped || g->routed ||
+       g->batches <= 1 || g->k <= impl.depth || g->n % impl.cols ||
+       impl.cols % impl.rhsPanelColumns))
+    return llvm::createStringError("requires complete groups of prepacked dense batch panels");
   if (impl.kAlign > 1 && g->k % impl.kAlign != 0)
     return llvm::createStringError(
         "reduction extent K is not a multiple of microkernel K alignment");
@@ -205,6 +206,9 @@ static llvm::Error checkContractPreconditions(Operation &region,
       ++bn;
     auto sn = (*strides)[bn].getAsInteger().value_or(0);
     auto sk = (*strides)[bk].getAsInteger().value_or(0);
+    if (impl.panelKernel == MatrixPanelKernel::PreparedBrgemm &&
+        impl.dtype == "f32" && sk < std::min(g->n, impl.cols))
+      return llvm::createStringError("unpacked F32 BRGeMM requires a full RHS row pitch");
     if (sn != 1 || sk <= 0)
       return llvm::createStringError(
           "unpacked BRGeMM requires unit RHS column stride and positive K "
@@ -382,7 +386,9 @@ LogicalResult verifyMatrixPartition(func::FuncOp fn, Operation &region,
     auto engine = region.getAttrOfType<StringAttr>("cpu.brgemm");
     Builder b(region.getContext());
     auto kernel = region.getAttrOfType<IntegerAttr>("cpu.matrix_panel_kernel");
-    if (matched->brgemm != bool(engine) || (engine && engine != matched->dtype) ||
+    auto columns = region.getAttrOfType<IntegerAttr>("cpu.rhs_panel_columns");
+    if ((columns ? columns.getInt() : 0) != matched->rhsPanelColumns ||
+        matched->brgemm != bool(engine) || (engine && engine != matched->dtype) ||
         (region.hasAttr("cpu.matrix_engine") &&
          matrixEngine(region) != matched->selectedEngine()) ||
         (kernel && kernel.getInt() != static_cast<int64_t>(matched->panelKernel)) ||
@@ -647,6 +653,8 @@ void matrixTasks(Unit &u) {
       if (impl.registerFma)
         op->setAttr("cpu.register_fma", b.getUnitAttr());
       staticRoutedRows = g->routed && impl.arrayElementThreshold > 0;
+      if (impl.rhsPanelColumns)
+        op->setAttr("cpu.rhs_panel_columns", b.getI64IntegerAttr(impl.rhsPanelColumns));
       if (impl.brgemm) {
         op->setAttr("cpu.brgemm", b.getStringAttr(impl.dtype));
         if (auto elem = cpu::brgemmElementType(impl.dtype, b))

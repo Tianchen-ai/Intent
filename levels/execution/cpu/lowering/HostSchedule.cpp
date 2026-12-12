@@ -444,7 +444,8 @@ void MatrixHostSchedule::emitOwnedTiles(const std::optional<StreamedTile> &strea
       b.create<HostContinueIf>(loc, host.logicalNot(ok));
     }
   };
-  bool use2DGrid = independentPacking && domain.hasAttr("cpu.grid_2d");
+  bool use2DGrid = domain.hasAttr("cpu.grid_2d") &&
+                   (independentPacking || brgemmElementType(domain).isF32());
   Value tlsATileBuf, tlsBGrpBuf;
   Value vG, vC, vR, vCiLocal, vEnd;
   if (streamed) {
@@ -470,7 +471,9 @@ void MatrixHostSchedule::emitOwnedTiles(const std::optional<StreamedTile> &strea
     vR = host.mul(riIv, mr_v);
     vEnd = M_v;
   } else {
-    Block *ptBb = host.distributedLoop(z0, jobs_v, c1, true);
+    bool sharePanels = domain.hasAttr("cpu.rhs_panel_columns");
+    Block *ptBb = host.distributedLoop(z0, jobs_v, c1, true, false,
+                                       sharePanels ? "dynamic" : "static", sharePanels ? 1 : 0);
     host.enter(ptBb);
     Value jobIv = ptBb->getArgument(0);
     guardStatus();

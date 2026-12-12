@@ -247,7 +247,12 @@ LogicalResult PanelViews::inputs(MatrixContract contract) {
                               packedDepth * nr});
     c.origin.push_back({PanelCoord::ColumnTile, packedDepth * nr});
     c.strides = {nr, 1};
-
+    if (auto width = domain.getAttrOfType<IntegerAttr>("cpu.rhs_panel_columns")) {
+      int64_t columns = width.getInt();
+      c.extents = {k, nr / columns, columns};
+      c.axes = {3, 2, 4};
+      c.strides = {columns, k * columns, 1};
+    }
   }
   if (pack32) {
     int64_t group = geometry.rhsReductionGroup;
