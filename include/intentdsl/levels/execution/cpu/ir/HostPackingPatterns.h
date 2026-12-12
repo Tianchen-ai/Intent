@@ -347,6 +347,7 @@ template <typename Target>
 void registerHostPacking(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate,
                          llvm::StringRef boundary) {
   compilerinfra::PatternContribution pattern;
+  gate.illegalOps.insert(mlir::memref::AllocaOp::getOperationName().str());
   pattern.name = "host-panel-packing";
   pattern.at = boundary.str();
   pattern.kind = compilerinfra::PatternKind::Conversion;
@@ -367,8 +368,7 @@ void registerHostPacking(compilerinfra::Unit &unit, compilerinfra::DialectGate &
   for (auto name : {mlir::affine::AffineApplyOp::getOperationName(),
                     mlir::LLVM::PtrToIntOp::getOperationName(), mlir::LLVM::LoadOp::getOperationName(),
                     mlir::LLVM::StoreOp::getOperationName(), mlir::LLVM::GEPOp::getOperationName(), mlir::LLVM::IntToPtrOp::getOperationName(),
-                    mlir::memref::ReinterpretCastOp::getOperationName(),
-                    mlir::memref::AllocaOp::getOperationName()})
+                    mlir::memref::ReinterpretCastOp::getOperationName()})
     pattern.dynamicOps.emplace(name.str(), [](mlir::Operation *op,
             const compilerinfra::TargetProfile &) {
       return !op->getParentOfType<typename Target::Host>();
