@@ -471,7 +471,11 @@ void MatrixHostSchedule::emitOwnedTiles(const std::optional<StreamedTile> &strea
     vR = host.mul(riIv, mr_v);
     vEnd = M_v;
   } else {
-    bool sharePanels = domain.hasAttr("cpu.rhs_panel_columns");
+    // Let workers take adjacent row tiles sharing the same resident B panel.
+    bool sharePanels = domain.hasAttr("cpu.rhs_panel_columns") ||
+                       (!independentPacking && usesBrgemm && !grouped &&
+                        brgemmElementType(domain).isF32() &&
+                        domain.getAttr("cpu.packing") == b.getStringAttr("rhs-panels-per-call"));
     Block *ptBb = host.distributedLoop(z0, jobs_v, c1, true, false,
                                        sharePanels ? "dynamic" : "static", sharePanels ? 1 : 0);
     host.enter(ptBb);
