@@ -58,6 +58,12 @@ bool usesCutileFtzAttr(Operation *op) {
          (full == "math.exp" &&
           intentdsl::kir::hasFastMath(op, arith::FastMathFlags::afn));
 }
+void bindCutileFtz(Operation *op) {
+  if (usesCutileFtzAttr(op) && intentdsl::kir::allowsSignedFtz(op))
+    op->setAttr("ct_src.ftz", UnitAttr::get(op->getContext()));
+  else
+    op->removeAttr("ct_src.ftz");
+}
 void computeCutileLoopAttrs(scf::ForOp loop, StringAttr &kindOut,
                             ArrayAttr &boundsOut) {
   Builder b(loop.getContext());
@@ -337,8 +343,10 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
     if (tma)
       for (auto f : getOperation().getOps<func::FuncOp>())
         f->setAttr("ct_src.tma", UnitAttr::get(fn.getContext()));
-    if (fn.front().front().getName().getStringRef() == "block.tile_program")
+    if (fn.front().front().getName().getStringRef() == "block.tile_program") {
+      getOperation().walk(bindCutileFtz);
       return;
+    }
     if(failed(intentdsl::specializeProjectedLayout(fn,facts,"ct_src",true))){signalPassFailure();return;}
     getOperation().walk<WalkOrder::PostOrder>([&](Operation *op) {
       if (op->getName().getDialectNamespace() != "block" ||
@@ -361,17 +369,7 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
       op->replaceAllUsesWith(lowered);
       op->erase();
     });
-    Builder fb(&getContext());
-    fn.walk([&](Operation *op) {
-      if (usesCutileFtzAttr(op)) {
-        if (intentdsl::kir::allowsSignedFtz(op))
-          op->setAttr("ct_src.ftz", fb.getUnitAttr());
-        else
-          op->removeAttr("ct_src.ftz");
-      } else if (op->hasAttr("ct_src.ftz")) {
-        op->removeAttr("ct_src.ftz");
-      }
-    });
+    fn.walk(bindCutileFtz);
   }
 };
 // cuTile 1.6 fuses two equal rounding modes even when RN is explicit.
@@ -696,14 +694,7 @@ struct Signature : PassWrapper<Signature, OperationPass<ModuleOp>> {
           else
             loop->removeAttr("ct_src.range_bounds");
         }
-        if (usesCutileFtzAttr(op)) {
-          if (intentdsl::kir::allowsSignedFtz(op))
-            op->setAttr("ct_src.ftz", b.getUnitAttr());
-          else
-            op->removeAttr("ct_src.ftz");
-        } else if (op->hasAttr("ct_src.ftz")) {
-          op->removeAttr("ct_src.ftz");
-        }
+        bindCutileFtz(op);
       });
       preserveProductRounding(f);
       auto entryAttr = f->getAttrOfType<StringAttr>("block.entry");
