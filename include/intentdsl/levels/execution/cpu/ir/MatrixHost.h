@@ -25,10 +25,6 @@ struct OriginTerm {
   int64_t stride;
 };
 enum class PanelStorage { Argument, Left, Right, Members, PrivateOutput };
-enum class PanelAddressMode {
-  SourceBytes = 1, FloatElements, WordElements, WholeRows, ColumnPanels,
-  Members, PrivateOutput, StreamLeft, StreamRight,
-};
 struct PanelParameter {
   mlir::Value source;
   mlir::Type element;
@@ -37,8 +33,6 @@ struct PanelParameter {
   PanelStorage storage = PanelStorage::Argument;
   bool writes = false;
   int64_t privateBytes = 0;
-  PanelAddressMode addressMode = PanelAddressMode::SourceBytes;
-  int64_t addressScale = 1;
   mlir::MemRefType type() const;
 };
 class MatrixExecutable;
@@ -134,7 +128,7 @@ struct PanelAddressBindings {
   mlir::ValueRange arguments;
   std::array<mlir::Value, 4> workspace;
   PanelOrigin origin;
-  mlir::Value rows, columnsPerTile, columnTiles;
+  mlir::Value liveRows, liveColumns;
   mlir::Value streamLeft, streamRight, streamColumn, streamBegin;
   mlir::Value bind(mlir::OpBuilder &, const PanelParameter &, unsigned slot) const;
 };
@@ -160,13 +154,8 @@ struct PanelHost {
   mlir::Value dest, zero, one, rows, columns, depth, tileColumns, columnTiles;
   int64_t k, nr;
 
-  using Store = llvm::function_ref<void(mlir::Value, mlir::Value, mlir::Value,
-                                        mlir::Type, bool)>;
-  using Loop =
-      llvm::function_ref<mlir::Block *(mlir::Value, mlir::Value, mlir::Value)>;
   void mappedWindow(mlir::Block *group, mlir::DenseI64ArrayAttr outputShape,
-                    Loop simd, llvm::function_ref<mlir::Value()> scratch,
-                    Store store);
+                    bool staticScratch);
   mlir::Type inputStorage() const;
   void widenInput(mlir::Value destIndex, mlir::Value source,
                   mlir::Value sourceIndex);

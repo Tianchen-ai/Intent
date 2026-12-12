@@ -6,6 +6,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "intentdsl/levels/algorithm/kir/ir/NativeDot.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
@@ -224,7 +225,6 @@ LogicalResult PanelViews::inputs(MatrixContract contract) {
     a.storage = PanelStorage::Members;
     a.origin = {{PanelCoord::Row, k}};
     a.strides = {k, 1};
-    a.addressMode = PanelAddressMode::Members;
   } else if (widen) {
     a.storage = PanelStorage::Left;
     a.origin.clear();
@@ -232,7 +232,6 @@ LogicalResult PanelViews::inputs(MatrixContract contract) {
       a.origin.push_back({PanelCoord::Group, m * geometry.lhsRowStride});
     a.origin.push_back({PanelCoord::Src, geometry.lhsRowStride});
     a.strides = {geometry.lhsRowStride, 1};
-    a.addressMode = PanelAddressMode::WholeRows;
   }
   if (widen)
     a.element = c.element = b.getF32Type();
@@ -248,13 +247,7 @@ LogicalResult PanelViews::inputs(MatrixContract contract) {
                               packedDepth * nr});
     c.origin.push_back({PanelCoord::ColumnTile, packedDepth * nr});
     c.strides = {nr, 1};
-    c.addressMode = PanelAddressMode::ColumnPanels;
-    c.addressScale = packedDepth * nr;
-    if (pack != "signed-dot4-panels")
-      c.addressScale *= cast<MemRefType>(contract.getRhs().getType())
-                            .getElementTypeBitWidth() / 8;
-    if (widen)
-      c.addressScale = packedDepth * nr * 4;
+
   }
   if (pack32) {
     int64_t group = geometry.rhsReductionGroup;
@@ -280,15 +273,11 @@ void PanelViews::inputs(MatrixWindowContract window) {
                    {k, cols}, {3, 2}, {n, 1},
                    {{PanelCoord::Group, k * n}, {PanelCoord::Col, 1}},
                    PanelStorage::Right};
-  if (pack == "mapped-right-per-call")
-    c.addressMode = c.element.isF32() ? PanelAddressMode::FloatElements
-                                     : PanelAddressMode::WordElements;
   if (pack == "mapped-f32-panels") {
     a.element = c.element = b.getF32Type();
     a.storage = PanelStorage::Left;
     a.origin = {{PanelCoord::Group, m * k}, {PanelCoord::Src, k}};
     a.strides = {k, 1};
-    a.addressMode = c.addressMode = PanelAddressMode::FloatElements;
   }
   params.push_back(std::move(a));
   params.push_back(std::move(c));
@@ -304,16 +293,13 @@ LogicalResult PanelViews::decodedInputs(Operation &dot) {
   }
   params.push_back({dot.getOperand(0), b.getF32Type(), {rows, k}, {1, 3},
                     {k, 1}, {{PanelCoord::Src, k}}, PanelStorage::Left,
-                    false, 0, PanelAddressMode::FloatElements});
+                    false, 0});
   int64_t rhsStride = quant ? nr : n;
   OriginTerm rhsOrigin = quant
                              ? OriginTerm{PanelCoord::ColumnTile, k * nr}
                              : OriginTerm{PanelCoord::Col, 1};
   params.push_back({dot.getOperand(2), b.getF32Type(), {k, cols}, {3, 2},
-                    {rhsStride, 1}, {rhsOrigin}, PanelStorage::Right, false, 0,
-                    quant ? PanelAddressMode::ColumnPanels
-                          : PanelAddressMode::FloatElements,
-                    k * nr * 4});
+                    {rhsStride, 1}, {rhsOrigin}, PanelStorage::Right});
   return success();
 }
 
@@ -334,8 +320,7 @@ void PanelViews::output(Operation &dot) {
   else if (routed)
     output = {dst, panelArgumentElement(fn, dst), {rows, cols}, {1, 2}, {nr, 1}, {},
               PanelStorage::PrivateOutput, true,
-              mr * nr * dstType.getElementTypeBitWidth() / 8,
-              PanelAddressMode::PrivateOutput};
+              mr * nr * dstType.getElementTypeBitWidth() / 8};
   else if (rank == 1)
     output = argument(dst, {rows}, {1}, {PanelCoord::Dest}, {0});
   else if (rank == 2)
@@ -887,68 +872,46 @@ void invokePanel(OpBuilder &b, Location loc, ValueRange views, Value rows,
 Value PanelAddressBindings::bind(OpBuilder &b, const PanelParameter &view, unsigned slot) const {
   Location loc = view.source.getLoc();
   HostBuilder arithmetic(b, loc);
-  auto source = cast<BlockArgument>(view.source);
-  int64_t sourceBytes = cast<MemRefType>(source.getType()).getElementTypeBitWidth() / 8;
-  auto storage = view.storage;
-  Value base;
-  switch (storage) {
-  case PanelStorage::Argument:
-    base = arguments[source.getArgNumber()];
-    break;
-  case PanelStorage::Left:
-    base = workspace[0];
-    break;
-  case PanelStorage::Right:
-    base = workspace[1];
-    break;
-  case PanelStorage::Members:
-    base = workspace[2];
-    break;
-  case PanelStorage::PrivateOutput:
-    break;
+  if (view.storage == PanelStorage::PrivateOutput) {
+    auto count = view.privateBytes / (view.element.getIntOrFloatBitWidth() / 8);
+    return b.create<memref::AllocaOp>(loc, MemRefType::get({count / view.strides.front(), view.strides.front()}, view.element),
+                                      b.getI64IntegerAttr(64));
   }
-  auto mode = view.addressMode;
-  SmallVector<Value, 4> coordinates;
-  SmallVector<int64_t, 4> strides;
-  Value groupExtent, panelWidth;
-  int64_t addressScale = view.addressScale;
+  Value base = view.storage == PanelStorage::Argument
+                   ? arguments[cast<BlockArgument>(view.source).getArgNumber()]
+                   : workspace[static_cast<unsigned>(view.storage) - 1];
+  SmallVector<int64_t> strides;
+  SmallVector<Value> coordinates;
   if (streamLeft && slot < 2) {
     base = slot == 0 ? streamLeft : streamRight;
-    mode = slot == 0 ? PanelAddressMode::StreamLeft : PanelAddressMode::StreamRight;
     if (slot == 1) {
       coordinates.push_back(streamBegin ? arithmetic.sub(streamColumn, streamBegin)
                                         : streamColumn);
-      strides.push_back(view.extents[0] * origin.tileWidth);
+      strides.push_back(view.extents.front() * origin.tileWidth);
     }
   } else {
     for (auto [coord, stride] : view.origin) {
-      Value coordinate = origin.coordinate(arithmetic, coord);
-      if (coord == PanelCoord::ChunkTimesK)
-        coordinate.getDefiningOp()->setAttr("cpu.panel_origin_scale", b.getUnitAttr());
-      coordinates.push_back(coordinate);
+      coordinates.push_back(origin.coordinate(arithmetic, coord));
       strides.push_back(stride);
     }
-    if (mode == PanelAddressMode::WholeRows) {
-      addressScale = view.strides[0];
-      if (coordinates.size() == 2)
-        groupExtent = rows;
-    }
-    if (mode == PanelAddressMode::ColumnPanels) {
-      if (coordinates.size() == 2)
-        groupExtent = columnTiles;
-      panelWidth = columnsPerTile;
-    }
-    if (mode == PanelAddressMode::Members)
-      addressScale = view.strides.front() *
-                     view.element.getIntOrFloatBitWidth() / 8;
   }
-  return b.create<BindPanel>(
-      loc, b.getIndexType(), base ? base : origin.zero, origin.zero, groupExtent,
-      panelWidth, coordinates, TypeAttr::get(view.element),
-      b.getBoolAttr(!view.writes), b.getI64IntegerAttr(view.privateBytes),
-      b.getDenseI64ArrayAttr(strides), b.getI32IntegerAttr(64),
-      b.getI32IntegerAttr(static_cast<int32_t>(mode)),
-      b.getI64IntegerAttr(sourceBytes), b.getI64IntegerAttr(addressScale));
+  OpFoldResult offset = b.getIndexAttr(0);
+  if (!coordinates.empty()) {
+    auto map = makeStridedLinearLayoutMap(strides, 0, b.getContext());
+    offset = b.create<affine::AffineApplyOp>(loc, map, coordinates).getResult();
+  }
+  SmallVector<OpFoldResult> sizes, steps;
+  for (auto [extent, axis, stride] : llvm::zip_equal(view.extents, view.axes, view.strides)) {
+    sizes.push_back(extent < 0 ? OpFoldResult(axis == 1 ? liveRows : liveColumns)
+                               : b.getIndexAttr(extent));
+    steps.push_back(b.getIndexAttr(stride));
+  }
+  auto bound = b.create<memref::ReinterpretCastOp>(loc, base, offset, sizes, steps);
+  if (!view.writes)
+    bound->setAttr("cpu.readonly", b.getUnitAttr());
+  if (bound.getType().getElementType() != view.element)
+    bound->setAttr("cpu.abi_element", TypeAttr::get(view.element));
+  return bound;
 }
 
 namespace {
@@ -1148,7 +1111,6 @@ MatrixWorkspace MatrixBuffers::bindWorkspace(OpBuilder &b) const {
       continue;
     auto bound = cast<AllocBuffer>(b.clone(*op, workspace.binding));
     Value ptr = bound.getBuffer();
-    ptr.setType(b.getIndexType());
     int64_t slot = *alloc.getWorkspaceSlot();
     workspace.slots[slot] = ptr;
     if (alloc.getPlacement() == "heap") {
@@ -1236,11 +1198,9 @@ void PanelHost::widenInput(Value destIndex, Value source, Value sourceIndex) {
                inputStorage(), 4);
 }
 void PanelHost::mappedWindow(Block *group, DenseI64ArrayAttr outputShape,
-                             Loop simd, llvm::function_ref<Value()> scratch,
-                             Store store) {
+                             bool staticScratch) {
   Location loc = prep.getLoc();
   Type f32Ty = b.getF32Type();
-  auto pk = prep.getAttrOfType<StringAttr>("kind");
 
   int64_t H = std::max<int64_t>(1, outputShape[2]);
   int64_t chunks = std::max<int64_t>(1, outputShape[1]);
@@ -1269,13 +1229,6 @@ void PanelHost::mappedWindow(Block *group, DenseI64ArrayAttr outputShape,
   Value ld3 =
       host.load(input(2), idxVal(2, {batchV, headV, chunkV, host.index(k - 1)}),
                 f32Ty, srcBb.getArgument(3).getType());
-  Type dstElemTy =
-      pk == "map-window-rhs-f32" ? f32Ty : term->getOperand(0).getType();
-  auto projected = [&](Value v) -> Value {
-    if (dstElemTy.isF32() && v.getType().isF16())
-      return b.create<arith::ExtFOp>(loc, dstElemTy, v);
-    return v;
-  };
   auto loadInvariants = [&](IRMapping &mapping, Value row) {
     for (unsigned arg : {1u, 2u}) {
       auto value =
@@ -1290,15 +1243,18 @@ void PanelHost::mappedWindow(Block *group, DenseI64ArrayAttr outputShape,
   };
   SmallVector<Value> buffers;
   if (canFissionK) {
+    auto type = MemRefType::get({staticScratch ? k : ShapedType::kDynamic}, f32Ty);
     for (size_t i = 0; i < kCut.size(); ++i)
-      buffers.push_back(scratch());
+      buffers.push_back(b.create<memref::AllocaOp>(
+          loc, type, staticScratch ? ValueRange{} : ValueRange{depth}, b.getI64IntegerAttr(64)));
     auto *loop = host.loop(zero, depth, one);
     host.enter(loop);
     IRMapping first;
     auto row = loop->getArgument(0);
     loadInvariants(first, row);
     for (auto [v, buf] : llvm::zip_equal(kCut, buffers))
-      store(first.lookup(v), buf, row, f32Ty, false);
+      b.create<memref::StoreOp>(loc, convertMatrixElement(b, loc, first.lookup(v), f32Ty),
+                                buf, ValueRange{row});
     host.enter(group);
   }
   Block *loop = host.loop(zero, depth, one);
@@ -1312,7 +1268,7 @@ void PanelHost::mappedWindow(Block *group, DenseI64ArrayAttr outputShape,
   } else {
     loadInvariants(mapping, row);
   }
-  Block *lanes = simd(zero, columns, one);
+  Block *lanes = host.distributedLoop(zero, columns, one, false, true);
   host.enter(lanes);
   Value col = lanes->getArgument(0);
   Value addr =
@@ -1324,9 +1280,9 @@ void PanelHost::mappedWindow(Block *group, DenseI64ArrayAttr outputShape,
       b.clone(op, mapping);
   Value offset =
       host.add(host.mul(host.add(host.mul(gIv, depth), row), columns), col);
-  auto result = term->getOperand(0);
-  store(projected(mapping.lookup(result)), dest, offset, dstElemTy,
-        dstElemTy.isF32() && result.getType().isBF16());
+  auto element = cast<MemRefType>(dest.getType()).getElementType();
+  Value value = convertMatrixElement(b, loc, mapping.lookup(term->getOperand(0)), element);
+  b.create<memref::StoreOp>(loc, value, dest, ValueRange{offset});
 }
 LogicalResult PanelHost::pack(
     llvm::function_ref<Block *(llvm::function_ref<Value()>, bool, bool)> outer) {

@@ -662,7 +662,7 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
   makeOp(b, loc, "end");
   b.setInsertionPoint(hFnBb.getTerminator());
 
-  intentdsl::cpu::HostBuilder host(b, loc, "weft_host");
+  intentdsl::cpu::HostBuilder host(b, loc);
   Value z0 = host.index(0), c1 = host.index(1);
   Value countVal = host.index(owners), tileVal = host.index(hostGrain);
   bool dynamic = lowerer.anyTightenedCausalLoop;

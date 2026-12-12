@@ -4,7 +4,8 @@ include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 def Cpu_Dialect : Dialect {
   let name = "cpu";
-  let dependentDialects = ["::mlir::linalg::LinalgDialect", "::mlir::affine::AffineDialect"];
+  let dependentDialects = ["::mlir::linalg::LinalgDialect", "::mlir::affine::AffineDialect",
+                           "::mlir::LLVM::LLVMDialect"];
   let cppNamespace = "::intentdsl::cpu";
   let useDefaultAttributePrinterParser = 1;
 }
@@ -88,23 +89,6 @@ def Cpu_PreparePanels : Inst<"prepare_panels"> {
   let results=(outs Index:$completion);
   let regions=(region VariadicRegion<AnyRegion>:$map);
 }
-// Typed pointer to an element inside a packed panel or a source view.
-def Cpu_PanelAddress : Inst<"panel_address", [Pure]> {
-  let arguments = (ins AnyTypeOf<[AnyMemRef, Index]>:$base, Index:$offset,
-                       BoolAttr:$is_const, OptionalAttr<TypeAttr>:$element_type);
-  let results = (outs AnyTypeOf<[AnyMemRef, Index]>:$pointer);
-}
-def Cpu_BindPanel : Inst<"bind_panel", [AttrSizedOperandSegments]> {
-  let summary = "Bind a panel to its backing storage and logical origin";
-  let arguments = (ins AnyType:$base, Index:$zero, Optional<Index>:$group_extent,
-                       Optional<Index>:$panel_width,
-                       Variadic<Index>:$coordinates, TypeAttr:$element_type,
-                       BoolAttr:$is_const, I64Attr:$private_bytes,
-                       DenseI64ArrayAttr:$strides, I32Attr:$index_bits, I32Attr:$layout,
-                       I64Attr:$element_bytes, I64Attr:$address_scale);
-  let results = (outs Index:$binding);
-  let hasVerifier = 1;
-}
 def Cpu_HostThreadInfo : Inst<"host_thread_info"> {
   let results = (outs Index:$id, Index:$count);
 }
@@ -151,14 +135,13 @@ def Cpu_HostIndexAssign : Inst<"host_index_assign"> {
   let arguments = (ins Index:$target, Index:$value);
 }
 def Cpu_PanelWorkspaceAcquire : Inst<"panel_workspace_acquire"> {
-  let arguments = (ins Index:$count, Variadic<Index>:$cleanup, TypeAttr:$element,
+  let description = [{The host runtime leases a numbered workspace per call or
+    per worker. If allocation fails it releases the earlier leases in cleanup order.}];
+  let arguments = (ins Index:$count, Variadic<AnyTypeOf<[AnyMemRef, Index]>>:$cleanup, TypeAttr:$element,
                        I64Attr:$slot, StrAttr:$placement, I64Attr:$element_bytes,
                        OptionalAttr<I64Attr>:$static_count,
                        OptionalAttr<DenseI64ArrayAttr>:$cleanup_slots);
-  let results = (outs Index:$pointer);
-}
-def Cpu_PanelWorkspaceRelease : Inst<"panel_workspace_release"> {
-  let arguments = (ins Index:$pointer, I64Attr:$slot);
+  let results = (outs AnyMemRef:$pointer);
 }
 def Cpu_HostSchedule : Inst<"host_schedule", [SingleBlock, IsolatedFromAbove]> {
   let regions = (region SizedRegion<1>:$body);
@@ -192,18 +175,6 @@ def Cpu_PanelSpan : Inst<"panel_span"> {
                        I64Attr:$elem_bytes, OptionalAttr<DenseI64ArrayAttr>:$params,
                        OptionalAttr<StrAttr>:$format);
 }
-def Cpu_PanelLoadScalar : Inst<"panel_load_scalar"> {
-  let arguments = (ins AnyType:$base, Index:$offset, TypeAttr:$elem_type);
-  let results = (outs AnyType:$value);
-}
-def Cpu_PanelMapStore : Inst<"panel_map_store"> {
-  let arguments = (ins AnyType:$value, AnyType:$destination, Index:$offset,
-                       TypeAttr:$element_type, BoolAttr:$widen_bf16);
-}
-def Cpu_PanelScratch : Inst<"panel_scratch"> {
-  let arguments = (ins Index:$count, OptionalAttr<I64Attr>:$static_count);
-  let results = (outs Index:$pointer);
-}
 def Cpu_Mx8Scale : Inst<"mx8_scale"> {
   let arguments = (ins AnyType:$source, Index:$offset);
   let results = (outs F32:$scale);
@@ -224,11 +195,6 @@ def Cpu_PackDot4Quad : Inst<"pack_dot4_quad"> {
   let arguments = (ins AnyType:$destination, AnyType:$source,
                        AnyType:$correction, Index:$column,
                        DenseI64ArrayAttr:$strides);
-}
-def Cpu_PanelRow : Inst<"panel_row", [Pure]> {
-  let summary = "Input row of a live or sanitized route-table entry";
-  let arguments = (ins Index:$route, Index:$multiplicity);
-  let results = (outs Index:$row);
 }
 def Cpu_PanelElement : Inst<"panel_element"> {
   let arguments = (ins Variadic<AnyType>:$operands, StrAttr:$op, I64Attr:$elem_bytes,
@@ -302,7 +268,7 @@ def Cpu_BrgemmMarkRows : Inst<"brgemm_mark_rows"> {
 }
 def Cpu_BrgemmLookup : Inst<"brgemm_lookup"> {
   let arguments = (ins Index:$rows, Index:$column_class, Index:$columns,
-                       Index:$depth, Variadic<Index>:$cleanup,
+                       Index:$depth, Variadic<AnyTypeOf<[AnyMemRef, Index]>>:$cleanup,
                        TypeAttr:$input_type, I64Attr:$lhs_stride,
                        I64Attr:$rhs_stride, DenseI64ArrayAttr:$cleanup_slots);
 }

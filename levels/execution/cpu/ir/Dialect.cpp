@@ -1,3 +1,4 @@
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -26,37 +27,6 @@
 #define GET_OP_CLASSES
 #include "Ops.cpp.inc"
 
-mlir::LogicalResult intentdsl::cpu::BindPanel::verify() {
-  auto layout = static_cast<PanelAddressMode>(getLayout());
-  size_t count = getCoordinates().size();
-  if (count != getStrides().size())
-    return emitOpError("expects a stride per logical coordinate");
-  switch (layout) {
-  case PanelAddressMode::WholeRows:
-  case PanelAddressMode::ColumnPanels:
-    if (count != (getGroupExtent() ? 2 : 1))
-      return emitOpError("expects a panel coordinate and an optional group coordinate");
-    break;
-  case PanelAddressMode::Members:
-  case PanelAddressMode::StreamRight:
-    if (count != 1)
-      return emitOpError("expects one coordinate in the packed buffer");
-    break;
-  case PanelAddressMode::StreamLeft:
-  case PanelAddressMode::PrivateOutput:
-    if (count != 0)
-      return emitOpError("expects the origin of its backing buffer");
-    break;
-  case PanelAddressMode::SourceBytes:
-  case PanelAddressMode::FloatElements:
-  case PanelAddressMode::WordElements:
-    break;
-  default:
-    return emitOpError("unknown panel storage layout");
-  }
-  return mlir::success();
-}
-
 mlir::LogicalResult intentdsl::cpu::MatrixExecutable::verify() {
   auto fn = (*this)->getParentOfType<mlir::func::FuncOp>();
   if (!fn || getExtents().size() != 4 || getTile().size() != 4 ||
@@ -79,21 +49,6 @@ mlir::LogicalResult intentdsl::cpu::MatrixExecutable::verify() {
 namespace {
 using namespace mlir;
 using namespace intentdsl::cpu;
-
-struct PanelBindingAddress
-    : compilerinfra::AddressOpInterface::ExternalModel<PanelBindingAddress,
-                                                         BindPanel> {
-  LogicalResult getLinearAddress(Operation *op,
-                                 compilerinfra::LinearAddressDescriptor &out) const {
-    auto offset = cast<BindPanel>(op);
-    if (offset.getCoordinates().size() != offset.getStrides().size())
-      return failure();
-    out = {};
-    llvm::append_range(out.coordinates, offset.getCoordinates());
-    llvm::append_range(out.staticStrides, offset.getStrides());
-    return success();
-  }
-};
 
 struct HostIndexVarRange
     : InferIntRangeInterface::ExternalModel<HostIndexVarRange, HostIndexVar> {
@@ -340,7 +295,6 @@ void intentdsl::cpu::CpuDialect::initialize() {
 #include "Ops.cpp.inc"
       >();
   auto *ctx = getContext();
-  BindPanel::attachInterface<PanelBindingAddress>(*ctx);
   HostIndexVar::attachInterface<HostIndexVarRange>(*ctx);
   OrderedOwnerSpace::attachInterface<CpuOwnerSpaceIndexedRegionModel>(*ctx);
   OrderedSliceRead::attachInterface<

@@ -386,18 +386,6 @@ void addHostRules(TerminalPrinter &p) {
                return llvm::Error::success();
              });
 
-  addEnterRule(p, MojoHostPanelYield::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               bool wide = view.attrOfType<BoolAttr>("widen_bf16").getValue();
-               std::string dTy = cHostScalarType(
-                   view.attrOfType<TypeAttr>("dst_type").getValue());
-               std::string v = view.operand(2).str();
-               c.line("((" + dTy + "*)(" + view.operand(0).str() + "))[" +
-                      view.operand(1).str() + "] = " +
-                      (wide ? "expand_bf(" + v + ")" : v) + ";");
-               return llvm::Error::success();
-             });
-
   rules[MojoHostCopySpanOp::getOperationName().str()] = PrintRule::format(
       "memcpy($0, $1, (size_t)($2) * {elem_bytes}ULL);");
   rules[MojoHostZeroSpanOp::getOperationName().str()] = PrintRule::format(

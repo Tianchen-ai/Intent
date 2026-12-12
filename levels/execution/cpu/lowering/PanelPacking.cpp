@@ -5,6 +5,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/RegionUtils.h"
@@ -36,7 +37,8 @@ void materializeRoutedScatter(func::FuncOp fn) {
   Block &body = scatter.getBody().emplaceBlock();
   Value routes = body.addArgument(fn.getArgument(routing.routesSlot).getType(), loc);
   Value dst = body.addArgument(output.getType(), loc);
-  Value temporary = body.addArgument(b.getIndexType(), loc);
+  Value temporary = body.addArgument(
+      MemRefType::get({ShapedType::kDynamic, nr}, cast<MemRefType>(output.getType()).getElementType()), loc);
   auto arg = [&] { return body.addArgument(b.getIndexType(), loc); };
   Value rowOrigin = arg(), colOrigin = arg(), rows = arg(), cols = arg();
   Value zero = arg(), one = arg();
@@ -245,14 +247,13 @@ void PackingLoop::gatherRows() {
   auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(source.getArgNumber(),
                                                      "cpu.shape");
   Value offset = host.mul(ordinal, host.index(strides(2)[0]));
-  Value route = b.create<PanelLoadScalar>(
-      loc, b.getIndexType(), routes, offset, TypeAttr::get(b.getI32Type()));
+  Value route = host.loadIndex(routes, offset, b.getI32Type());
   Value inBounds = host.cmp(Pred::slt, route, host.index(shape[1 - ak] * mult));
   Value nonnegative = host.cmp(Pred::sge, route, host.index(0));
   Value live = b.create<arith::AndIOp>(loc, nonnegative, inBounds);
   Value multiplicity = host.index(mult);
   Value safe = b.create<arith::SelectOp>(loc, live, route, z0);
-  Value row = b.create<PanelRow>(loc, b.getIndexType(), safe, multiplicity);
+  Value row = host.div(safe, multiplicity);
   if (wide) {
     Value src = emitPtr(u16Ty, true, source, host.mul(row, host.index(st[1 - ak])));
     Value dst = emitPtr(f32Ty, false, dstBuf, host.mul(ordinal, K_v));
@@ -669,8 +670,8 @@ void PanelHost::decodeMx8(bool standaloneTeam, bool more, Value workers,
   host.enter(columnTiles);
   Value column = columnTiles->getArgument(0);
   Value width = host.min(host.sub(columns, column), host.index(64));
-  Value scratch = b.create<PanelScratch>(loc, b.getIndexType(), host.index(64),
-                                         b.getI64IntegerAttr(64));
+  Value scratch = b.create<memref::AllocaOp>(loc, MemRefType::get({64}, f32),
+                                             b.getI64IntegerAttr(64));
   Value scaleBase = host.address(byte, true, input(1), zero);
   Block *scaleLoop = host.loop(zero, width, one);
   host.enter(scaleLoop);
@@ -799,19 +800,7 @@ void materializeHostPreparations(func::FuncOp fn, bool standaloneTeam) {
       Block *team = host.distributedLoop(
           zero, groups, one, false, false, "static", 0, false,
           standaloneTeam ? workers : Value{}, predicate);
-      panel.mappedWindow(
-          team, outputShape,
-          [&](Value lo, Value hi, Value step) {
-            return host.distributedLoop(lo, hi, step, false, true);
-          },
-          [&]() -> Value {
-            return b.create<PanelScratch>(loc, b.getIndexType(), depth,
-                  standaloneTeam ? b.getI64IntegerAttr(k) : IntegerAttr{});
-          },
-          [&](Value value, Value buffer, Value offset, Type type, bool widen) {
-            b.create<PanelMapStore>(loc, value, buffer, offset, TypeAttr::get(type),
-                                    b.getBoolAttr(widen));
-          });
+      panel.mappedWindow(team, outputShape, standaloneTeam);
       continue;
     }
 
@@ -899,12 +888,6 @@ LogicalResult inlinePanelLoop(OpBuilder &b, Operation &prep, ValueRange sources,
       if (isa<scf::ForOp, scf::IfOp>(nested) &&
           !nested->hasAttr("cpu.host_worksharing"))
         nested->setAttr("cpu.host_packing", b.getUnitAttr());
-      // Earlier CPU checkpoints represented addresses with a memref carrier.
-      if (auto addr = dyn_cast<PanelAddress>(nested))
-        if (auto memref = dyn_cast<MemRefType>(addr.getPointer().getType())) {
-          addr.setElementTypeAttr(TypeAttr::get(memref.getElementType()));
-          addr.getPointer().setType(b.getIndexType());
-        }
     });
   }
   return success();

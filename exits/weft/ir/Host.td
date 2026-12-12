@@ -432,15 +432,10 @@ def HostMx8ScaleOp : Op<WeftHost_Dialect, "host_mx8_scale"> {
   let results = (outs F32:$scale);
 }
 
-def HostPanelYieldOp : Op<WeftHost_Dialect, "host_panel_yield"> {
-  let arguments = (ins AnyType:$value, Index:$dst_ptr, Index:$dst_idx,
-                       TypeAttr:$dst_type, BoolAttr:$widen_bf16);
-}
 
 def HostViewPtrOp : Op<WeftHost_Dialect, "host_view_ptr"> {
   let arguments = (ins Variadic<AnyType>:$inputs, TypeAttr:$elem_type,
-                       BoolAttr:$is_const, I64Attr:$byte_offset,
-                       OptionalAttr<UnitAttr>:$routed_temp);
+                       BoolAttr:$is_const);
   let results = (outs Index:$ptr);
 }
 

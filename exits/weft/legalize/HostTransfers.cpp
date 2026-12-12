@@ -12,10 +12,29 @@ using namespace intentdsl::wefthost;
 
 namespace {
 struct MatrixPackingTarget {
+  using Host = HostFnOp;
+  static void linearOffset(ConversionPatternRewriter &rw, affine::AffineApplyOp op,
+                           ValueRange coords, ArrayRef<int64_t> strides) {
+    rw.replaceOpWithNewOp<AddressOp>(op, rw.getIndexType(), coords, rw.getDenseI64ArrayAttr(strides),
+                                    rw.getI32IntegerAttr(64));
+  }
+  static void view(ConversionPatternRewriter &rw, memref::ReinterpretCastOp op, Value base,
+                   Value offset, TypeAttr type) {
+    SmallVector<Value> inputs{base};
+    if (offset) {
+      if (!offset.getDefiningOp<AddressOp>())
+        offset = rw.create<AddressOp>(op.getLoc(), rw.getIndexType(), ValueRange{offset},
+                                      rw.getDenseI64ArrayAttr({1}), rw.getI32IntegerAttr(64));
+      inputs.push_back(offset);
+    }
+    rw.replaceOpWithNewOp<HostViewPtrOp>(op, rw.getIndexType(), inputs, type,
+        rw.getBoolAttr(op->hasAttr("cpu.readonly")));
+  }
   using End = EndOp;
   using If = HostIfOp;
   using Address = HostPtrOffsetOp;
   using Load = HostLoadScalarOp;
+  using Store = HostStoreElementOp;
   using Span = HostSpanOp;
   using Dialect = WeftHostDialect;
 
@@ -24,7 +43,7 @@ struct MatrixPackingTarget {
     patterns.add<LowerPackingPrimitive<intentdsl::cpu::Mx8Scale, HostMx8ScaleOp>,
                  LowerPackingPrimitive<intentdsl::cpu::Mx8StoreScale, HostMx8ScaleElementOp>,
                  LowerPackingPrimitive<intentdsl::cpu::Mx8StoreProduct, HostMx8MulElementOp>>(
-        types, patterns.getContext());
+        patterns.getContext());
   }
 
   static void replaceThreadInfo(ConversionPatternRewriter &rw,
@@ -64,22 +83,15 @@ struct MatrixPackingTarget {
                                 intentdsl::cpu::AllocBuffer op, Value count,
                                 ValueRange cleanup) {
     rw.replaceOpWithNewOp<HostAllocOp>(
-        op, op.getBuffer().getType(), count, cleanup, op.getStorageTypeAttr(),
+        op, rw.getIndexType(), count, cleanup, op.getStorageTypeAttr(),
         op.getWorkspaceSlotAttr(), op.getPlacementAttr(), op.getElementBytesAttr(),
         op.getElementsAttr(), op.getCleanupSlotsAttr());
   }
-  static void replaceMapStore(ConversionPatternRewriter &rw,
-                               intentdsl::cpu::PanelMapStore op,
-                               intentdsl::cpu::PanelMapStore::Adaptor args) {
-    rw.replaceOpWithNewOp<HostPanelYieldOp>(
-        op, args.getValue(), args.getDestination(), args.getOffset(),
-        op.getElementTypeAttr(), op.getWidenBf16Attr());
-  }
-  static void replaceScratch(ConversionPatternRewriter &rw,
-                             intentdsl::cpu::PanelScratch op, Value count) {
+  static void scratch(ConversionPatternRewriter &rw, memref::AllocaOp op,
+                      Value count, IntegerAttr extent) {
     rw.replaceOpWithNewOp<HostStackBufferOp>(
-        op, op.getType(), count, TypeAttr::get(rw.getF32Type()),
-        rw.getI64IntegerAttr(64), op.getStaticCountAttr());
+        op, rw.getIndexType(), count, TypeAttr::get(op.getType().getElementType()),
+        op.getAlignmentAttr(), extent);
   }
   static void replaceRelease(ConversionPatternRewriter &rw,
                              intentdsl::cpu::ReleaseBuffer op, Value ptr) {
@@ -135,39 +147,9 @@ struct LowerPanelWorkspaceAcquire
                                 OpAdaptor args,
                                 ConversionPatternRewriter &rw) const override {
     rw.replaceOpWithNewOp<HostAllocOp>(
-        op, op.getType(), args.getCount(), args.getCleanup(), op.getElementAttr(),
+        op, rw.getIndexType(), args.getCount(), args.getCleanup(), op.getElementAttr(),
         op.getSlotAttr(), op.getPlacementAttr(), op.getElementBytesAttr(),
         op.getStaticCountAttr(), op.getCleanupSlotsAttr());
-    return success();
-  }
-};
-
-struct LowerPanelWorkspaceRelease
-    : OpConversionPattern<intentdsl::cpu::PanelWorkspaceRelease> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::PanelWorkspaceRelease op,
-                                OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    rw.replaceOpWithNewOp<HostFreeOp>(op, args.getPointer(), op.getSlotAttr(), UnitAttr{});
-    return success();
-  }
-};
-struct LowerPanelBind : OpConversionPattern<intentdsl::cpu::BindPanel> {
-  using OpConversionPattern::OpConversionPattern;
-  LogicalResult matchAndRewrite(intentdsl::cpu::BindPanel op,
-                                OpAdaptor args,
-                                ConversionPatternRewriter &rw) const override {
-    SmallVector<Value, 2> inputs;
-    if (!op.getPrivateBytes())
-      inputs.push_back(args.getBase());
-    if (!args.getCoordinates().empty())
-      inputs.push_back(rw.create<AddressOp>(
-          op.getLoc(), rw.getIndexType(), args.getCoordinates(),
-          op.getStridesAttr(), op.getIndexBitsAttr()));
-    rw.replaceOpWithNewOp<HostViewPtrOp>(
-        op, op.getType(), inputs, op.getElementTypeAttr(),
-        op.getIsConstAttr(), op.getPrivateBytesAttr(),
-        op.getPrivateBytes() ? rw.getUnitAttr() : UnitAttr{});
     return success();
   }
 };
@@ -286,7 +268,6 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   gate.illegalOps.insert(HostIndexVar::getOperationName().str());
   gate.illegalOps.insert(HostIndexAssign::getOperationName().str());
   gate.illegalOps.insert(PanelWorkspaceAcquire::getOperationName().str());
-  gate.illegalOps.insert(PanelWorkspaceRelease::getOperationName().str());
   compilerinfra::PatternContribution hostSchedule;
   hostSchedule.name = "host-schedule";
   hostSchedule.at = "weft@realized";
@@ -295,12 +276,11 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
                               const compilerinfra::TargetProfile &) {
     using intentdsl::cpu::detail::LowerPackingPrimitive;
     patterns.add<LowerHostIndexVar, LowerPanelWorkspaceAcquire,
-                 LowerPanelWorkspaceRelease,
                  LowerPackingPrimitive<HostIndexAssign, HostAssignOp>,
                  LowerPackingPrimitive<HostContinueIf, HostGuardContinueOp>,
                  LowerPackingPrimitive<HostErrorPending, HostStatusNonzeroOp>,
                  LowerPackingPrimitive<HostThreadId, HostOmpTidOp>>(
-        *types, patterns.getContext());
+        patterns.getContext());
   };
   unit.patterns.push_back({std::move(hostSchedule), COMPILERINFRA_SOURCE});
   gate.illegalOps.insert(intentdsl::cpu::Mx8Scale::getOperationName().str());
@@ -308,7 +288,6 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   gate.illegalOps.insert(intentdsl::cpu::Mx8StoreProduct::getOperationName().str());
   intentdsl::cpu::registerHostWorksharing<MatrixPackingTarget>(unit, gate,
                                                                "weft@realized");
-  gate.illegalOps.insert(intentdsl::cpu::BindPanel::getOperationName().str());
   gate.illegalOps.insert(intentdsl::cpu::PanelInvoke::getOperationName().str());
   compilerinfra::PatternContribution panelAddresses;
   panelAddresses.name = "panel-addresses";
@@ -316,8 +295,7 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   panelAddresses.kind = compilerinfra::PatternKind::Conversion;
   panelAddresses.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                                 const compilerinfra::TargetProfile &) {
-    patterns.add<LowerPanelBind, LowerPanelInvoke>(*types,
-                                                          patterns.getContext());
+    patterns.add<LowerPanelInvoke>(patterns.getContext());
   };
   unit.patterns.push_back({std::move(panelAddresses), COMPILERINFRA_SOURCE});
   intentdsl::cpu::registerHostPacking<MatrixPackingTarget>(unit, gate, "weft@realized");
@@ -332,7 +310,7 @@ void registerHostTransferPatterns(compilerinfra::Unit &unit,
   pattern.populate = [](RewritePatternSet &patterns, TypeConverter *types,
                         const compilerinfra::TargetProfile &) {
     patterns.add<LowerHostSpan, LowerHostElement, LowerHostAllocation>(
-        *types, patterns.getContext());
+        patterns.getContext());
   };
   pattern.dynamicOps = {
       {HostAllocOp::getOperationName().str(),

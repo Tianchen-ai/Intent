@@ -246,10 +246,6 @@ def MojoHostPackDot4QuadOp : RowInst<"host_elem_dot4_quad"> {
   let arguments = (ins AnyType:$dst, AnyType:$src, AnyType:$correction, AnyType:$index, DenseI64ArrayAttr:$strides);
 }
 
-def MojoHostPanelYield : RowInst<"host_panel_yield"> {
-  let arguments=(ins AnyType:$dst_ptr, Index:$index, AnyType:$value,
-                     TypeAttr:$dst_type, BoolAttr:$widen_bf16);
-}
 def MojoHostBrgemmPlanDecl : RowInst<"host_brgemm_plan_decl"> {
 }
 def MojoHostBrgemmMarkRows : RowInst<"host_brgemm_mark_rows"> {

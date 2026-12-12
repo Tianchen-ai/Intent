@@ -2,6 +2,7 @@
 
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "intentdsl/levels/execution/cpu/ir/PanelPacking.h"
 
 namespace intentdsl::cpu {
@@ -92,8 +93,8 @@ FailureOr<StreamedTile> streamPanelTiles(
                     b.create<HostPointerValid>(loc, b.getI1Type(), right).getValid()),
         b.create<HostPointerValid>(loc, b.getI1Type(), left).getValid());
   } else {
-    ready = host.bitAnd(host.cmp(Pred::ne, right, zero),
-                        host.cmp(Pred::ne, left, zero));
+    ready = host.bitAnd(host.cmp(Pred::ne, b.create<memref::ExtractAlignedPointerAsIndexOp>(loc, right), zero),
+                        host.cmp(Pred::ne, b.create<memref::ExtractAlignedPointerAsIndexOp>(loc, left), zero));
   }
   host.enter(host.guard(ready));
   Block *groups = host.loop(intervals[0], intervals[1], host.index(group));
@@ -147,7 +148,7 @@ struct MatrixHostSchedule {
         domain(taskBody.front()), buffers(fn), b(taskBody.getTerminator()),
         hBb(b.create<HostSchedule>(loc).getBody().emplaceBlock()), views(views) {
     for (unsigned i = 0; i < fn.getNumArguments(); ++i)
-      hostArgs.push_back(hBb.addArgument(b.getIndexType(), loc));
+      hostArgs.push_back(hBb.addArgument(fn.getArgument(i).getType(), loc));
     workersVal = hBb.addArgument(b.getIndexType(), loc);
     b.setInsertionPointToEnd(&hBb);
     b.create<end>(loc);
@@ -313,8 +314,8 @@ LogicalResult MatrixHostSchedule::build(bool independentPacking,
 
   host.enter(team);
   if (streamed) {
-    b.create<PanelWorkspaceRelease>(loc, streamed->left, b.getI64IntegerAttr(0));
-    b.create<PanelWorkspaceRelease>(loc, streamed->right, b.getI64IntegerAttr(1));
+    b.create<ReleaseBuffer>(loc, streamed->left, b.getStringAttr("tls"), b.getI64IntegerAttr(0));
+    b.create<ReleaseBuffer>(loc, streamed->right, b.getStringAttr("tls"), b.getI64IntegerAttr(1));
   }
   if (usePlan) {
     b.create<BrgemmContextEnd>(loc);
@@ -322,7 +323,7 @@ LogicalResult MatrixHostSchedule::build(bool independentPacking,
   }
   host.enter(&hBb);
   if (routedTailBuffer)
-    b.create<PanelWorkspaceRelease>(loc, routedTailBuffer, b.getI64IntegerAttr(tailSlot));
+    b.create<ReleaseBuffer>(loc, routedTailBuffer, b.getStringAttr("heap"), b.getI64IntegerAttr(tailSlot));
   buffers.releaseWorkspace(b, workspace);
   return success();
 }
@@ -420,7 +421,7 @@ void MatrixHostSchedule::emitOwnedTiles(const std::optional<StreamedTile> &strea
                      std::max<int64_t>(1, nr), std::max<int64_t>(1, multiplicity)};
 
   PanelAddressBindings addresses{
-      hostArgs, workspace.slots, origin, M_v, nr_v, nc_v,
+      hostArgs, workspace.slots, origin, vRows, vCols,
       tlsATileBuf, tlsBGrpBuf, vCiLocal, {}};
   SmallVector<Value> slotPtrs;
   SmallVector<int64_t> flatStrides;
@@ -475,8 +476,7 @@ void MatrixHostSchedule::guardWorker() {
 Value MatrixHostSchedule::bindSlot(size_t i, HostTile &tile) {
   PanelOrigin origin{z0, tile.g, tile.c, tile.r, tile.src, tile.dest,
                      tile.batch, tile.chunk, tile.head, K_v, nr, multiplicity};
-  PanelAddressBindings addresses{hostArgs, workspace.slots, origin, M_v, nr_v,
-                                 nc_v, tile.aTile, tile.bGrp, tile.ci, tile.cb};
+  PanelAddressBindings addresses{hostArgs, workspace.slots, origin, tile.R, tile.C, tile.aTile, tile.bGrp, tile.ci, tile.cb};
   Value binding = addresses.bind(b, views[i], i);
   if (views[i].privateBytes)
     tile.routedOutBuf = binding;

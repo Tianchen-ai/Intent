@@ -3,14 +3,10 @@
 #include <optional>
 
 namespace intentdsl::cpu {
-// Emit the common structured host instruction interface into a terminal
-// dialect. Worksharing bounds are always the first three operands. Optional
-// launch operands and ABI-specific clauses are supplied by the terminal.
+// Build the CPU matrix host schedule and its software packing loops.
 class HostBuilder {
 public:
   HostBuilder(mlir::OpBuilder &b, mlir::Location loc) : b(b), loc(loc) {}
-  HostBuilder(mlir::OpBuilder &b, mlir::Location loc, llvm::StringRef dialect)
-      : b(b), loc(loc), dialect(dialect) {}
   mlir::Value index(int64_t v);
   mlir::Value boolean(bool v);
   mlir::Value zeroF32();
@@ -27,8 +23,6 @@ public:
   mlir::Value bitOr(mlir::Value x, mlir::Value y);
   mlir::Value logicalNot(mlir::Value x);
   void enter(mlir::Block *bb);
-  mlir::Block *region(llvm::StringRef opName, mlir::ValueRange operands,
-                      llvm::ArrayRef<mlir::NamedAttribute> attrs, bool withIv);
   mlir::Block *guard(mlir::Value cond);
   mlir::Block *loop(mlir::Value lb, mlir::Value ub, mlir::Value step);
   mlir::Block *team(mlir::Value workers, mlir::Value condition,
@@ -52,27 +46,14 @@ public:
                mlir::Type dstTy, mlir::Value srcPtr, mlir::Value srcIdx,
                mlir::Type srcTy, int64_t eb);
   void copyElement(mlir::Value dstPtr, mlir::Value srcPtr, int64_t eb);
-  void storeElement(mlir::Value dstPtr, mlir::Value dstIdx, mlir::Type dstTy,
-                    mlir::Value val, int64_t eb);
   mlir::Value allocate(mlir::Value count, mlir::Type elemTy, int64_t wsSlot,
                        llvm::StringRef place, int64_t elemBytes,
                        std::optional<int64_t> staticCnt = std::nullopt,
                        llvm::ArrayRef<mlir::Value> cleanPtrs = {},
                        llvm::ArrayRef<int64_t> cleanSlots = {});
-  mlir::Block *workshare(mlir::ValueRange boundsAndControls, bool simd,
-                         bool nowait, llvm::StringRef schedule,
-                         llvm::ArrayRef<mlir::NamedAttribute> clauses);
-  void transfer(bool span, mlir::ValueRange inputs,
-                llvm::ArrayRef<mlir::NamedAttribute> attrs) {
-    op(span ? "host_span_op" : "host_elem_op", inputs, {}, attrs);
-  }
 
 private:
-  mlir::Operation *op(llvm::StringRef name, mlir::ValueRange inputs = {},
-                      mlir::TypeRange types = {},
-                      llvm::ArrayRef<mlir::NamedAttribute> attrs = {});
   mlir::OpBuilder &b;
   mlir::Location loc;
-  llvm::StringRef dialect;
 };
 } // namespace intentdsl::cpu

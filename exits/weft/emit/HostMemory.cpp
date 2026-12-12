@@ -182,40 +182,14 @@ void addHostMemoryRules(TerminalPrinter &p) {
                  return llvm::Error::success();
                });
 
-  addEnterRule(p, HostPanelYieldOp::getOperationName(),
-             [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
-               bool wide = view.attrOfType<BoolAttr>("widen_bf16").getValue();
-               std::string dstTy = cHostScalarType(
-                   view.attrOfType<TypeAttr>("dst_type").getValue());
-               std::string v = view.operand(0).str();
-               c.line("((" + dstTy + "*)(" + view.operand(1).str() + "))[" +
-                      view.operand(2).str() + "] = " +
-                      (wide ? "expand_bf(" + v + ")" : v) + ";");
-               return llvm::Error::success();
-             });
-
   addEnterRule(p, HostViewPtrOp::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
                Type elemTy = view.attrOfType<TypeAttr>("elem_type").getValue();
                bool isConst = view.attrOfType<BoolAttr>("is_const").getValue();
                std::string ptrTy =
                    (isConst ? "const " : "") + cHostScalarType(elemTy) + " *";
-               int64_t byteOff =
-                   view.attrOfType<IntegerAttr>("byte_offset").getInt();
                std::string outN = view.result(0).str();
-               if (view.attr("routed_temp")) {
-                 std::string tmpArr = "_rt_" + outN;
-                 c.line("_Alignas(64) uint8_t " + tmpArr + "[" +
-                        std::to_string(byteOff) + "]; " + ptrTy + outN +
-                        " = (" + ptrTy + ")" + tmpArr + ";");
-                 return llvm::Error::success();
-               }
-               std::string base = view.operand(0).str();
-               std::string rawBase =
-                   byteOff == 0
-                       ? ("(" + ptrTy + ")(" + base + ")")
-                       : ("(" + ptrTy + ")((const char*)(" + base + ") + " +
-                          std::to_string(byteOff) + "LL)");
+               std::string rawBase = "(" + ptrTy + ")(" + view.operand(0).str() + ")";
                if (view.numOperands() > 1)
                  c.line(ptrTy + outN + " = " + rawBase + " + (ptrdiff_t)" +
                         view.operand(1).str() + ";");
