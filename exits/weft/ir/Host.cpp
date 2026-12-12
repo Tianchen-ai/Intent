@@ -3,7 +3,7 @@
 #include "../legalize/Ordered.h"
 #include "compilerinfra/Assembly.h"
 #include "compilerinfra/Contract.h"
-#include "compilerinfra/Proofs.h"
+#include "intentdsl/levels/execution/cpu/ir/NarrowAddress.h"
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixTask.h"
 #include "intentdsl/levels/execution/cpu/ir/MatrixHost.h"
@@ -17,9 +17,6 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
-#include "mlir/Interfaces/ControlFlowInterfaces.h"
-#include "mlir/Interfaces/InferIntRangeInterface.h"
-#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include <algorithm>
@@ -63,32 +60,6 @@ struct WeftTaskContractModel
   }
 };
 
-template <typename ConcreteOp>
-struct WeftRegionBranchModel
-    : public RegionBranchOpInterface::ExternalModel<
-          WeftRegionBranchModel<ConcreteOp>, ConcreteOp> {
-  OperandRange getEntrySuccessorOperands(Operation *op,
-                                         RegionBranchPoint) const {
-    return OperandRange(op->operand_end(), op->operand_end());
-  }
-  void getEntrySuccessorRegions(
-      Operation *op, ArrayRef<Attribute>,
-      SmallVectorImpl<RegionSuccessor> &regions) const {
-    getSuccessorRegions(op, RegionBranchPoint::parent(), regions);
-  }
-  void getSuccessorRegions(Operation *op, RegionBranchPoint point,
-                           SmallVectorImpl<RegionSuccessor> &regions) const {
-    if (point.isParent()) {
-      for (Region &r : op->getRegions())
-        if (!r.empty())
-          regions.emplace_back(&r);
-      regions.emplace_back();
-    } else {
-      regions.emplace_back();
-    }
-  }
-};
-
 struct HostDefI64RangeModel
     : public InferIntRangeInterface::ExternalModel<
           HostDefI64RangeModel, intentdsl::wefthost::HostDefI64Op> {
@@ -113,28 +84,7 @@ struct HostDefI64RangeModel
 };
 
 struct WeftTaskForLoopModel
-    : public LoopLikeOpInterface::ExternalModel<
-          WeftTaskForLoopModel, intentdsl::wefthost::TaskForOp> {
-  SmallVector<Region *> getLoopRegions(Operation *op) const {
-    return {&op->getRegion(0)};
-  }
-  std::optional<SmallVector<Value>> getLoopInductionVars(Operation *op) const {
-    if (op->getRegion(0).empty() ||
-        op->getRegion(0).front().getNumArguments() < 1)
-      return std::nullopt;
-    return SmallVector<Value>{op->getRegion(0).front().getArgument(0)};
-  }
-  std::optional<SmallVector<OpFoldResult>>
-  getLoopLowerBounds(Operation *op) const {
-    return SmallVector<OpFoldResult>{OpFoldResult(op->getOperand(0))};
-  }
-  std::optional<SmallVector<OpFoldResult>>
-  getLoopUpperBounds(Operation *op) const {
-    return SmallVector<OpFoldResult>{OpFoldResult(op->getOperand(1))};
-  }
-  std::optional<SmallVector<OpFoldResult>> getLoopSteps(Operation *op) const {
-    return SmallVector<OpFoldResult>{OpFoldResult(op->getOperand(2))};
-  }
+    : intentdsl::cpu::address::SteppedLoop<WeftTaskForLoopModel, intentdsl::wefthost::TaskForOp> {
   OperandRange getInits(Operation *op) const {
     return cast<intentdsl::wefthost::TaskForOp>(op).getInits();
   }
@@ -170,56 +120,6 @@ struct WeftSteppedBoundsModel
     out.dynamicUpperExclusive = op->getOperand(1);
     out.dynamicStep = op->getOperand(2);
     return success();
-  }
-};
-
-template <typename ConcreteOp>
-struct WeftSteppedRangeModel
-    : public InferIntRangeInterface::ExternalModel<
-          WeftSteppedRangeModel<ConcreteOp>, ConcreteOp> {
-  void inferResultRanges(Operation *op, ArrayRef<ConstantIntRanges> argRanges,
-                         SetIntRangeFn setResultRanges) const {
-    intrange::detail::defaultInferResultRangesFromOptional(
-        cast<InferIntRangeInterface>(op), argRanges, setResultRanges);
-  }
-  void inferResultRangesFromOptional(Operation *op,
-                                     ArrayRef<IntegerValueRange> argRanges,
-                                     SetIntLatticeFn setResultRanges) const {
-    if (op->getNumRegions() == 0 || op->getRegion(0).empty() ||
-        op->getRegion(0).front().getNumArguments() < 1)
-      return;
-    Value iv = op->getRegion(0).front().getArgument(0);
-    unsigned bw = ConstantIntRanges::getStorageBitwidth(iv.getType());
-    if (bw == 0)
-      return;
-    if (argRanges.size() < 3 || argRanges[0].isUninitialized() ||
-        argRanges[1].isUninitialized() || argRanges[2].isUninitialized()) {
-      setResultRanges(iv, ConstantIntRanges::maxRange(bw));
-      return;
-    }
-    const auto &lbR = argRanges[0].getValue();
-    const auto &ubR = argRanges[1].getValue();
-    const auto &stR = argRanges[2].getValue();
-    APInt lbLo = lbR.smin().sextOrTrunc(bw);
-    APInt lbHi = lbR.smax().sextOrTrunc(bw);
-    APInt ubHi = ubR.smax().sextOrTrunc(bw);
-    APInt stLo = stR.smin().sextOrTrunc(bw);
-    APInt stHi = stR.smax().sextOrTrunc(bw);
-    if (lbLo.isNegative() || !stLo.isStrictlyPositive()) {
-      setResultRanges(iv, ConstantIntRanges::maxRange(bw));
-      return;
-    }
-    if (ubHi.sle(lbLo)) {
-      setResultRanges(iv, ConstantIntRanges(lbLo, lbLo, lbLo, lbLo));
-      return;
-    }
-    APInt one(bw, 1, /*isSigned=*/true);
-    APInt hi = ubHi - one;
-    if (lbLo == lbHi && stLo == stHi) {
-      APInt trips = (ubHi - one - lbLo).sdiv(stLo);
-      hi = lbLo + trips * stLo;
-    }
-    setResultRanges(iv, ConstantIntRanges(lbLo, hi, lbLo, hi));
   }
 };
 
@@ -275,30 +175,17 @@ void intentdsl::wefthost::WeftHostDialect::initialize() {
       >();
   MLIRContext *ctx = getContext();
   TaskContractOp::attachInterface<WeftTaskContractModel>(*ctx);
-  MatrixProgramOp::attachInterface<WeftRegionBranchModel<MatrixProgramOp>>(
-      *ctx);
-  OwnerProgramOp::attachInterface<WeftRegionBranchModel<OwnerProgramOp>>(*ctx);
-  TaskKernelOp::attachInterface<WeftRegionBranchModel<TaskKernelOp>>(*ctx);
-  TaskScanOp::attachInterface<WeftRegionBranchModel<TaskScanOp>>(*ctx);
-  TaskForOp::attachInterface<WeftRegionBranchModel<TaskForOp>>(*ctx);
-  TaskForOp::attachInterface<WeftTaskForLoopModel>(*ctx);
-  TaskForOp::attachInterface<WeftSteppedBoundsModel<TaskForOp>>(*ctx);
-  TaskForOp::attachInterface<WeftSteppedRangeModel<TaskForOp>>(*ctx);
-  TaskIfOp::attachInterface<WeftRegionBranchModel<TaskIfOp>>(*ctx);
+  using namespace intentdsl::cpu::address;
+  attachRegionBranches<MatrixProgramOp, OwnerProgramOp, TaskKernelOp, TaskScanOp,
+                       TaskForOp, TaskIfOp, HostFnOp, HostOwnerFnOp, HostIfOp,
+                       HostOmpParallelOp, HostOmpForOp, HostForOp, HostWhileOp>(*ctx);
+  TaskForOp::attachInterface<WeftTaskForLoopModel, WeftSteppedBoundsModel<TaskForOp>,
+                             SteppedRange<TaskForOp>>(*ctx);
   TaskSubviewOp::attachInterface<WeftTaskSubviewTiledAccessModel>(*ctx);
   AddressOp::attachInterface<WeftAddressLinearModel>(*ctx);
-  HostFnOp::attachInterface<WeftRegionBranchModel<HostFnOp>>(*ctx);
-  HostOwnerFnOp::attachInterface<WeftRegionBranchModel<HostOwnerFnOp>>(*ctx);
-  HostIfOp::attachInterface<WeftRegionBranchModel<HostIfOp>>(*ctx);
-  HostOmpParallelOp::attachInterface<WeftRegionBranchModel<HostOmpParallelOp>>(
-      *ctx);
-  HostOmpForOp::attachInterface<WeftRegionBranchModel<HostOmpForOp>>(*ctx);
-  HostOmpForOp::attachInterface<WeftSteppedBoundsModel<HostOmpForOp>>(*ctx);
-  HostOmpForOp::attachInterface<WeftSteppedRangeModel<HostOmpForOp>>(*ctx);
-  HostForOp::attachInterface<WeftRegionBranchModel<HostForOp>>(*ctx);
-  HostForOp::attachInterface<WeftSteppedBoundsModel<HostForOp>>(*ctx);
-  HostForOp::attachInterface<WeftSteppedRangeModel<HostForOp>>(*ctx);
-  HostWhileOp::attachInterface<WeftRegionBranchModel<HostWhileOp>>(*ctx);
+  HostOmpForOp::attachInterface<WeftSteppedBoundsModel<HostOmpForOp>,
+                                SteppedRange<HostOmpForOp>>(*ctx);
+  HostForOp::attachInterface<WeftSteppedBoundsModel<HostForOp>, SteppedRange<HostForOp>>(*ctx);
   HostDefI64Op::attachInterface<HostDefI64RangeModel>(*ctx);
 }
 
