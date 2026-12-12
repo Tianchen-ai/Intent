@@ -867,11 +867,16 @@ void materializeBrgemmPlan(func::FuncOp fn) {
   host.enter(host.guard(host.cmp(arith::CmpIPredicate::sgt, width, zero)));
   Block *rows = host.loop(one, host.index(rowsAndColumns[0] + 1), one);
   host.enter(rows);
+  // oneDNN measures ldb in logical columns. A packed B row advances
+  // one complete group of K elements for each of those columns.
+  PanelView rhs = views[1];
+  int64_t groupSize = rhs.getExtents().size() == 3 ? rhs.getExtents().back() : 1;
+  int64_t ldb = rhs.getStrides()[0] / groupSize;
   auto lookup = [&](BrgemmSegment segment, Value depth, bool accumulate) {
     b.create<BrgemmLookup>(
         loc, rows->getArgument(0), columnClass, width, depth, cleanup,
         TypeAttr::get(inputType), b.getI64IntegerAttr(views[0].getStrides()[0]),
-        b.getI64IntegerAttr(views[1].getStrides()[0]), b.getDenseI64ArrayAttr(slots),
+        b.getI64IntegerAttr(ldb), b.getDenseI64ArrayAttr(slots),
         b.getI32IntegerAttr(static_cast<int32_t>(segment)), b.getBoolAttr(accumulate));
   };
   if (split) {

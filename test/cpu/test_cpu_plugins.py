@@ -111,6 +111,33 @@ def test_rectangular_weighted_fold(layout, backend):
         assert artifact["onednn"] and "intent_fold_brgemm" in artifact["source"]
 
 
+def test_mojo_bf16_brgemm_packed_rhs_ldb(layout):
+    torch = pytest.importorskip("torch")
+    if not shutil.which(os.getenv("INTENT_MOJO", "mojo")):
+        pytest.skip("requires Mojo")
+    family = "levels/execution/cpu::matrix-partition"
+    defaults = layout["configuration"]["nodes"]["cpu"]["decisions"][family]
+    decision = dict(defaults, candidate="32x64x64-onednn-brgemm-bf16")
+    kernel = I.jit(OBJECTS["qkv_projection"], backend="mojo",
+                   configuration={"nodes": {"cpu": {"decisions": {family: decision}}}})
+    x = (torch.arange(32 * 64).reshape(32, 64) % 3 - 1).bfloat16()
+    weights = (torch.arange(64 * 128).reshape(1, 64, 128) % 5 - 2).bfloat16()
+    inputs, _, device = kernel.binding.bind((x, weights), None)
+    caps = kernel.target.options(kernel.target.profile(device, inputs))
+    if not (caps["onednn_runtime"] and caps["amx_bf16"]):
+        pytest.skip("requires oneDNN BRGEMM and AMX BF16")
+
+    with kernel.compilation_target(x, weights) as cc:
+        root = I.canonical_ir(kernel.definition, dimensions=dict(Element="bf16", P=1, M=32, K=64, N=128))
+        ir = cc.compile(root, exit="mojo", through="mojo@realized", text=True)
+    # Check the descriptor before executing it. A physical pair stride of
+    # 128 here makes oneDNN read beyond the 64-column packed panel.
+    lookups = [line for line in ir.splitlines() if b'"mojo_row.host_brgemm_lookup"' in line]
+    assert lookups and all(b"ldb = 64 : i64" in line for line in lookups)
+    torch.testing.assert_close(kernel.run(x, weights), (x.float() @ weights.float()).bfloat16(),
+                               atol=0, rtol=0)
+
+
 @I.kernel
 def largest_pair(x: I.In[I.i32, ("R", "N")], y: I.Out[I.i32, ("R", 2)]):
     for row in I.parallel(x.dim(0)):
