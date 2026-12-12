@@ -30,7 +30,7 @@ void dialect(DialectRegistry &);
 TerminalPrinter weftTerminalPrinter();
 void registerWeftMatrixContracts(Unit &);
 void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &, int64_t,
-                                 bool, bool);
+                                 bool, bool, int64_t);
 void publishWeftABI(OpPassManager &);
 void lower(OpPassManager &, StringRef, const intentdsl::CallFacts &,
            const RecordFields &, const TargetProfile &);
@@ -245,7 +245,8 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   matrix->choices = {
       {2, v, 32, v}, {4, 2 * v, 64, v}, {8, 4 * v, 128, v}, {8, 3 * v, 64, v}};
   matrix->estimate = "exits/weft::native-panels";
-  populateWeftMatrixContracts(*matrix, v, isRvv, p.features.count("weft_amx_vnni"));
+  populateWeftMatrixContracts(*matrix, v, isRvv, p.features.count("weft_amx_vnni"),
+                              vecRegs);
   if (auto e = p.services.provide<intentdsl::cpu::MatrixMachine>(matrix))
     return e;
   if (auto e = p.services.provide<RecordFields>(std::make_shared<RecordFields>(

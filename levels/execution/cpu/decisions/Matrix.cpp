@@ -365,6 +365,7 @@ LogicalResult verifyMatrixPartition(func::FuncOp fn, Operation &region,
     const MatrixImplementation *matched = nullptr;
     for (auto &c : caps->contracts) {
       if (c.id == implAttr.getValue() &&
+          c.registerFma == region.hasAttr("cpu.register_fma") &&
           tile.asArrayRef() ==
               ArrayRef<int64_t>{c.rows, c.cols, c.depth, c.lanes} &&
           validContractPacking(dot, kind, inType, c, packCode)) {
@@ -378,7 +379,6 @@ LogicalResult verifyMatrixPartition(func::FuncOp fn, Operation &region,
     Builder b(region.getContext());
     auto kernel = region.getAttrOfType<IntegerAttr>("cpu.matrix_panel_kernel");
     if (matched->brgemm != bool(engine) || (engine && engine != matched->dtype) ||
-        matched->registerFma != region.hasAttr("cpu.register_fma") ||
         (region.hasAttr("cpu.matrix_engine") &&
          matrixEngine(region) != matched->selectedEngine()) ||
         (kernel && kernel.getInt() != static_cast<int64_t>(matched->panelKernel)) ||

@@ -139,6 +139,13 @@ void nativePanelCost(compilerinfra::Unit &u) {
                                   ? std::min<double>(effRows, 2.0)
                                   : 1.0)
                            : std::min<double>(effRows, maxLiveRows));
+          // A widened panel with a narrow output cannot use the FP32 outer
+          // product. materializeSoftwarePanel shares an RHS across at most
+          // two rows, or just one row for ragged or odd row counts.
+          if (machine->boundWidening && packCode == 3 && !outElem.isF32())
+            simultaneousRows = std::min(
+                effRows, !intentdsl::kir::contractOffsets(dot) && g->m % 2 == 0
+                             ? 2.0 : 1.0);
           if (registerFma)
             simultaneousRows = effRows;
           double reloads =

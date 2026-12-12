@@ -503,7 +503,7 @@ void registerWeftMatrixContracts(Unit &u) {
 }
 
 void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
-                                 bool isRvv, bool packedBfloat) {
+                                 bool isRvv, bool packedBfloat, int64_t vectorRegisters) {
   m.independentPackingTeams = true;
   m.testGridColumnCount = true;
   m.nativePanelProduct = !isRvv;
@@ -540,6 +540,13 @@ void populateWeftMatrixContracts(intentdsl::cpu::MatrixMachine &m, int64_t v,
     m.addContract(r, c, d, v, "exits/weft", "weft-f32-panel-fma",
                   "native-panels", "f32");
     m.contracts.back().acceptsWidenedInput = isRvv;
+    // Keep one FP32 accumulator per row and one RHS fragment live. Count
+    // register groups in units of VLEN, including space for the epilogue.
+    if (isRvv && (r + 2) * llvm::divideCeil(c, v) <= vectorRegisters) {
+      m.addContract(r, c, d, v, "exits/weft", "weft-f32-panel-fma",
+                    "native-panels", "f32");
+      m.contracts.back().registerFma = true;
+    }
   }
 }
 } // namespace CI_UNIT_NAMESPACE
