@@ -5,6 +5,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/JSON.h"
@@ -27,6 +28,51 @@ inline mlir::scf::ForOp returnedScoreFold(mlir::scf::YieldOp yield) {
   return fold;
 }
 
+// LocalAliasAnalysis resolves views and region arguments and computes ModRef
+// from MLIR effects. Projected In/Out slots also have disjoint storage.
+struct ScoreArgumentAliases : mlir::LocalAliasAnalysis {
+  llvm::DenseSet<mlir::Value> inputs, outputs;
+
+  static ScoreArgumentAliases from(mlir::func::FuncOp fn) {
+    ScoreArgumentAliases result;
+    if (!fn)
+      return result;
+    bool projected = fn->hasAttr("kir.iteration");
+    auto abi = fn->getAttrOfType<mlir::StringAttr>(projected ? "kir.public_abi" : "kir.abi");
+    if (!abi)
+      return result;
+    auto signature = llvm::json::parse(abi.getValue());
+    if (!signature) {
+      llvm::consumeError(signature.takeError());
+      return result;
+    }
+    auto *descriptors = signature->getAsArray();
+    if (!descriptors)
+      return result;
+    for (auto arg : fn.getArguments()) {
+      auto source = fn.getArgAttrOfType<mlir::IntegerAttr>(arg.getArgNumber(), "kir.source");
+      int64_t slot = projected ? (source ? source.getInt() : -1) : int64_t(arg.getArgNumber());
+      if (slot < 0 || size_t(slot) >= descriptors->size())
+        return {};
+      auto *descriptor = (*descriptors)[slot].getAsObject();
+      auto direction = descriptor ? descriptor->getString("direction") : std::nullopt;
+      if (!direction)
+        return {};
+      if (*direction == "In")
+        result.inputs.insert(arg);
+      else if (*direction == "Out")
+        result.outputs.insert(arg);
+    }
+    return result;
+  }
+
+  mlir::AliasResult aliasImpl(mlir::Value lhs, mlir::Value rhs) override {
+    if ((inputs.contains(lhs) && outputs.contains(rhs)) || (inputs.contains(rhs) && outputs.contains(lhs)))
+      return mlir::AliasResult::NoAlias;
+    return LocalAliasAnalysis::aliasImpl(lhs, rhs);
+  }
+};
+
 inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
                                                   mlir::scf::ForOp consumer = {}) {
   using namespace mlir;
@@ -36,72 +82,9 @@ inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
     return {};
 
   auto fn = space.getParentOfType<func::FuncOp>();
-  SmallVector<int64_t, 8> argPublicSlot;
-  SmallVector<std::string, 8> argDirection;
-  bool hasAbiFacts = false;
-  if (fn) {
-    bool projected = fn->hasAttr("kir.iteration");
-    auto abiAttr = fn->getAttrOfType<StringAttr>(
-        projected ? "kir.public_abi" : "kir.abi");
-    if (abiAttr) {
-      if (auto parsed = llvm::json::parse(abiAttr.getValue())) {
-        if (auto *slots = parsed->getAsArray()) {
-          bool ok = true;
-          argPublicSlot.resize(fn.getNumArguments(), -1);
-          argDirection.resize(fn.getNumArguments());
-          for (unsigned k = 0; k < fn.getNumArguments(); ++k) {
-            int64_t pubIdx = int64_t(k);
-            if (projected) {
-              auto src = fn.getArgAttrOfType<IntegerAttr>(k, "kir.source");
-              if (!src) {
-                ok = false;
-                break;
-              }
-              pubIdx = src.getInt();
-            }
-            if (pubIdx < 0 || size_t(pubIdx) >= slots->size()) {
-              ok = false;
-              break;
-            }
-            auto *obj = (*slots)[pubIdx].getAsObject();
-            auto dir = obj ? obj->getString("direction") : std::nullopt;
-            if (!dir) {
-              ok = false;
-              break;
-            }
-            argPublicSlot[k] = pubIdx;
-            argDirection[k] = dir->str();
-          }
-          hasAbiFacts = ok;
-        }
-      } else {
-        llvm::consumeError(parsed.takeError());
-      }
-    }
-  }
-
-  auto resolveFuncArg = [&](auto &self, Value v) -> std::optional<unsigned> {
-    if (!v || !fn)
-      return std::nullopt;
-    if (auto ba = dyn_cast<BlockArgument>(v)) {
-      if (ba.getOwner() == &fn.front())
-        return ba.getArgNumber();
-      if (Operation *parent = ba.getOwner()->getParentOp()) {
-        unsigned nArgs = ba.getOwner()->getNumArguments();
-        unsigned nOps = parent->getNumOperands();
-        if (nArgs == nOps && ba.getArgNumber() < nOps)
-          return self(self, parent->getOperand(ba.getArgNumber()));
-        if (nArgs == nOps + 1 && ba.getArgNumber() >= 1)
-          return self(self, parent->getOperand(ba.getArgNumber() - 1));
-      }
-      return std::nullopt;
-    }
-    auto *def = v.getDefiningOp();
-    if (isa_and_nonnull<memref::CastOp, memref::SubViewOp,
-                        memref::ReinterpretCastOp>(def))
-      return self(self, def->getOperand(0));
-    return std::nullopt;
-  };
+  DominanceInfo dominance;
+  AliasAnalysis aliases(&space);
+  aliases.addAnalysisImplementation(ScoreArgumentAliases::from(fn));
 
   auto nonMarkAttrs = [](Operation *op) {
     SmallVector<NamedAttribute, 4> res;
@@ -121,62 +104,34 @@ inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
            op->getAttrOfType<StringAttr>("opcode") == opcode;
   };
 
-  auto collectExprReadViews =
-      [&](ArrayRef<Value> roots,
-          llvm::SmallDenseSet<Value, 8> &rawReadViews,
-          llvm::SmallDenseSet<unsigned, 8> &resolvedReadArgs,
-          bool &allResolved) -> bool {
+  auto collectExprReadViews = [&](ArrayRef<Value> roots, llvm::SmallDenseSet<Value, 8> &views) {
     llvm::SmallDenseSet<Value, 16> visited;
-    SmallVector<Value, 16> work;
-    for (Value r : roots)
-      if (r)
-        work.push_back(r);
+    SmallVector<Value, 16> work(roots);
     while (!work.empty()) {
-      Value cur = work.pop_back_val();
-      if (!visited.insert(cur).second)
+      Value value = work.pop_back_val();
+      if (!value || !visited.insert(value).second)
         continue;
-      if (isa<MemRefType>(cur.getType())) {
-        rawReadViews.insert(cur);
-        if (auto idx = resolveFuncArg(resolveFuncArg, cur))
-          resolvedReadArgs.insert(*idx);
-        else
-          allResolved = false;
-      }
-      if (auto ba = dyn_cast<BlockArgument>(cur)) {
-        if (auto ifParent = dyn_cast<scf::IfOp>(ba.getOwner()->getParentOp())) {
-          (void)ifParent;
-          return false;
-        }
-        continue;
-      }
-      Operation *def = cur.getDefiningOp();
+      if (isa<MemRefType>(value.getType()))
+        views.insert(value);
+      auto *def = value.getDefiningOp();
       if (!def)
         continue;
-      if (auto ifOp = dyn_cast<scf::IfOp>(def)) {
-        if (ifOp.getElseRegion().empty())
+      if (def->getNumRegions()) {
+        if (!isa<scf::IfOp, scf::ForOp>(def))
           return false;
-        work.push_back(ifOp.getCondition());
-        for (Operation &sub : ifOp.getThenRegion().front())
-          for (Value in : sub.getOperands())
-            work.push_back(in);
-        for (Operation &sub : ifOp.getElseRegion().front())
-          for (Value in : sub.getOperands())
-            work.push_back(in);
-        continue;
-      }
-      if (auto fold = dyn_cast<scf::ForOp>(def)) {
-        for (Operation &point : *fold.getBody()) {
-          if (point.getNumRegions() || !isPureOrRead(&point))
+        for (auto &region : def->getRegions()) {
+          if (region.empty())
             return false;
-          llvm::append_range(work, point.getOperands());
+          for (Operation &op : region.front()) {
+            if (isa<scf::ForOp>(def) && (op.getNumRegions() || !isPureOrRead(&op)))
+              return false;
+            llvm::append_range(work, op.getOperands());
+          }
         }
-        llvm::append_range(work, fold->getOperands());
-        continue;
-      }
-      if (def->getNumRegions() != 0 || !isPureOrRead(def))
+      } else if (!isPureOrRead(def)) {
         return false;
-      for (Value in : def->getOperands())
-        work.push_back(in);
+      }
+      llvm::append_range(work, def->getOperands());
     }
     return true;
   };
@@ -354,69 +309,22 @@ inline std::optional<RepeatedScore> repeatedScore(mlir::Operation &space,
       // every memory read in the score expression, guard predicates, and loop
       // bounds must observe identical memory contents in both folds.
       llvm::SmallDenseSet<Value, 8> rawReadViews;
-      llvm::SmallDenseSet<unsigned, 8> scoreReadArgs;
-      bool allReadsResolved = true;
       if (!collectExprReadViews(
               {scoreA, condA, a.getLowerBound(), a.getUpperBound(),
                matchedReplay->getResult(0), condB, b.getLowerBound(),
                b.getUpperBound()},
-              rawReadViews, scoreReadArgs, allReadsResolved))
+              rawReadViews))
         continue;
       // Reject reads from buffers defined inside [a, b] (e.g. local allocas).
       bool localReadBuf = llvm::any_of(rawReadViews, [&](Value v) {
         auto *def = v.getDefiningOp();
-        return def && !def->isBeforeInBlock(a);
+        return def && !dominance.properlyDominates(def, a.getOperation());
       });
       if (localReadBuf)
         continue;
 
-      auto disjointPublicAbiArgs = [&](Value lhs, Value rhs) -> bool {
-        if (!hasAbiFacts || !lhs || !rhs || lhs == rhs)
-          return false;
-        auto lIdx = resolveFuncArg(resolveFuncArg, lhs);
-        auto rIdx = resolveFuncArg(resolveFuncArg, rhs);
-        if (!lIdx || !rIdx || *lIdx == *rIdx || *lIdx >= argDirection.size() ||
-            *rIdx >= argDirection.size() ||
-            argPublicSlot[*lIdx] == argPublicSlot[*rIdx])
-          return false;
-        const auto &ld = argDirection[*lIdx], &rd = argDirection[*rIdx];
-        return (ld == "In" && rd == "Out") || (ld == "Out" && rd == "In");
-      };
-
-      struct PublicAbiAliasModel {
-        std::function<bool(Value, Value)> disjoint;
-        AliasResult alias(Value lhs, Value rhs) {
-          return disjoint(lhs, rhs) ? AliasResult::NoAlias
-                                    : AliasResult::MayAlias;
-        }
-        ModRefResult getModRef(Operation *op, Value location) {
-          auto mem = dyn_cast<MemoryEffectOpInterface>(op);
-          if (!mem)
-            return ModRefResult::getModAndRef();
-          SmallVector<MemoryEffects::EffectInstance, 4> effects;
-          mem.getEffects(effects);
-          ModRefResult res = ModRefResult::getNoModRef();
-          for (const auto &e : effects) {
-            Value v = e.getValue();
-            if (!v || !disjoint(v, location)) {
-              if (isa<MemoryEffects::Write, MemoryEffects::Free,
-                      MemoryEffects::Allocate>(e.getEffect()))
-                res = res.merge(ModRefResult::getMod());
-              if (isa<MemoryEffects::Read>(e.getEffect()))
-                res = res.merge(ModRefResult::getRef());
-            }
-          }
-          return res;
-        }
-      };
-
-      AliasAnalysis aa(&space);
-      aa.addAnalysisImplementation(LocalAliasAnalysis());
-      aa.addAnalysisImplementation(PublicAbiAliasModel{disjointPublicAbiArgs});
-      SmallVector<Value, 8> readLocations(rawReadViews.begin(),
-                                          rawReadViews.end());
       if (!compilerinfra::proveValueReplay(producer, matchedReplay,
-                                           readLocations, &aa)
+                                           llvm::to_vector(rawReadViews), &aliases)
                .proven)
         continue;
 

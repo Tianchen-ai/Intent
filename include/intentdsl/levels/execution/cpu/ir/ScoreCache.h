@@ -1,5 +1,6 @@
 #pragma once
 #include "intentdsl/levels/algorithm/kir/ir/Performance.h"
+#include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "intentdsl/levels/execution/cpu/ir/RepeatedScore.h"
 #include "llvm/ADT/SmallPtrSet.h"
 namespace intentdsl::cpu {
@@ -23,48 +24,26 @@ inline std::optional<int64_t> staticIndexValue(mlir::Value v,
       return (*arr)[*idx].getAsInteger();
     return {};
   }
-  if (auto add = v.getDefiningOp<arith::AddIOp>()) {
-    auto l = staticIndexValue(add.getLhs(), facts),
-         r = staticIndexValue(add.getRhs(), facts);
-    if (l && r)
-      return *l + *r;
+  auto *op = v.getDefiningOp();
+  if (!isa_and_nonnull<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op))
+    return {};
+  SmallVector<Attribute> operands;
+  for (Value operand : op->getOperands()) {
+    auto value = staticIndexValue(operand, facts);
+    if (!value)
+      return {};
+    operands.push_back(IntegerAttr::get(operand.getType(), *value));
   }
-  if (auto sub = v.getDefiningOp<arith::SubIOp>()) {
-    auto l = staticIndexValue(sub.getLhs(), facts),
-         r = staticIndexValue(sub.getRhs(), facts);
-    if (l && r)
-      return *l - *r;
-  }
-  if (auto mul = v.getDefiningOp<arith::MulIOp>()) {
-    auto l = staticIndexValue(mul.getLhs(), facts),
-         r = staticIndexValue(mul.getRhs(), facts);
-    if (l && r)
-      return *l * *r;
-  }
-  return {};
+  SmallVector<OpFoldResult> results;
+  if (failed(op->fold(operands, results)) || results.size() != 1)
+    return {};
+  return getConstantIntValue(results.front());
 }
-inline int64_t tensorSliceExtent(mlir::Value v, const CallFacts &facts) {
-  using namespace mlir;
-  llvm::SmallPtrSet<Operation *, 8> seen;
-  SmallVector<Value, 8> work{v};
-  while (!work.empty()) {
-    Value cur = work.pop_back_val();
-    auto *op = cur.getDefiningOp();
-    if (!op || !seen.insert(op).second)
-      continue;
-    auto kind = op->getName().stripDialect();
-    if (kind == "slice_read" || kind == "lane_splat") {
-      Value view = op->getOperand(kind == "slice_read" ? 0 : 1);
-      auto ax = op->getAttrOfType<IntegerAttr>("axis");
-      auto *arr = ax ? facts.shapeOf(view) : nullptr;
-      if (arr && size_t(ax.getInt()) < arr->size())
-        if (auto ext = (*arr)[ax.getInt()].getAsInteger(); ext && *ext > 0)
-          return *ext;
-    }
-    for (Value in : op->getOperands())
-      if (isa<RankedTensorType>(in.getType()))
-        work.push_back(in);
-  }
+
+inline int64_t tensorSliceExtent(mlir::Value value, const CallFacts &facts) {
+  if (auto axis = kir::memberAxis(value))
+    if (auto *shape = facts.shapeOf(axis->first); shape && axis->second < shape->size())
+      return (*shape)[axis->second].getAsInteger().value_or(0);
   return 0;
 }
 inline bool dependsOnValue(mlir::Value v, mlir::Value target) {
