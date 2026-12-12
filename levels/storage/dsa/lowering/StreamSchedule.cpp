@@ -96,7 +96,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     if (!add || add.getLhs() != iv)
       return {};
     auto offset = getConstantIntValue(add.getRhs());
-    return offset && *offset > 0 && *offset % lanes == 0 ? offset : std::nullopt;
+    return offset && *offset >= 0 && *offset % lanes == 0 ? offset : std::nullopt;
   };
   struct Access {
     Value view;
@@ -365,6 +365,24 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
   if (loop->getParentOp() != &space || !counterCoordinates.empty() ||
       llvm::any_of(accesses, [](const Access &a) { return a.offset != 0; })) {
     auto fn = space.getParentOfType<func::FuncOp>();
+    // Compare physical strip origins. Different outer coordinates can
+    // address adjacent strips, or alias through a short or zero stride.
+    auto independentLanes = [&](const Access &a, const Access &b) {
+      int64_t distance = a.offset - b.offset;
+      for (auto [axis, x] : llvm::enumerate(a.outer)) {
+        Value y = b.outer[axis];
+        if (x == y)
+          continue;
+        int64_t stride = dimAttr(a.view, "block.strides", axis);
+        auto delta = ValueBoundsConstraintSet::computeConstantDelta(x, y);
+        int64_t term;
+        if (stride < 0 || failed(delta) ||
+            llvm::MulOverflow(*delta, stride, term) ||
+            llvm::AddOverflow(distance, term, distance))
+          return false;
+      }
+      return distance == 0 || distance >= N || distance <= -N;
+    };
     for (auto [i, a] : llvm::enumerate(accesses))
       for (const auto &b : ArrayRef(accesses).drop_front(i + 1)) {
         if (!a.write && !b.write)
@@ -372,8 +390,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
         if (a.view != b.view) {
           if (!block::orderedViewsDisjoint(fn, nullptr, a.view, b.view))
             return false;
-        } else if (a.outer != b.outer ||
-                   (a.offset != b.offset && std::abs(a.offset - b.offset) < N)) {
+        } else if (!independentLanes(a, b)) {
           return false;
         }
       }
