@@ -41,45 +41,6 @@ void lowerOuterProduct(IRRewriter &rw, linalg::MatmulOp op, VectorType rowType,
   rw.create<vector::TransferWriteOp>(loc, sum, op.getOutputs()[0], origin, ArrayRef<bool>{true});
   rw.eraseOp(op);
 }
-// Remove a K block boundary when no operation places data or changes state
-// at that boundary. Both inputs must be addressed by the single absolute K.
-struct CoalesceDepth : OpRewritePattern<scf::ForOp> {
-  using OpRewritePattern::OpRewritePattern;
-  LogicalResult matchAndRewrite(scf::ForOp outer, PatternRewriter &rw) const override {
-    auto body = outer.getBody()->without_terminator();
-    if (!llvm::hasSingleElement(body) || outer.getNumRegionIterArgs())
-      return failure();
-    auto inner = dyn_cast<scf::ForOp>(*body.begin());
-    if (!inner || inner.getNumRegionIterArgs() ||
-        !matchPattern(inner.getLowerBound(), m_Zero()) ||
-        !matchPattern(inner.getStep(), m_One()))
-      return failure();
-    auto lo = getConstantIntValue(outer.getLowerBound());
-    auto hi = getConstantIntValue(outer.getUpperBound());
-    auto width = getConstantIntValue(outer.getStep());
-    if (!lo || !hi || !width || *width <= 0 || *lo < 0 || *hi < *lo ||
-        (*hi - *lo) % *width || getConstantIntValue(inner.getUpperBound()) != width)
-      return failure();
-    Value local = inner.getInductionVar(), base = outer.getInductionVar();
-    auto combined = [](Value a, Value b) {
-      return llvm::all_of(a.getUsers(), [&](Operation *use) {
-        auto add = dyn_cast<arith::AddIOp>(use);
-        return add && (add.getLhs() == b || add.getRhs() == b);
-      });
-    };
-    if (!combined(local, base) || !combined(base, local))
-      return failure();
-    for (Operation *sum : llvm::make_early_inc_range(local.getUsers()))
-      rw.replaceOp(sum, local);
-    rw.modifyOpInPlace(inner, [&] {
-      inner.setLowerBound(outer.getLowerBound());
-      inner.setUpperBound(outer.getUpperBound());
-    });
-    rw.moveOpBefore(inner, outer);
-    rw.eraseOp(outer);
-    return success();
-  }
-};
 } // namespace
 
 LogicalResult tileRegisterContraction(
@@ -116,24 +77,30 @@ LogicalResult tileRegisterContraction(
   rw.create<BoundPanelYield>(loc, ValueRange{});
 
   rw.setInsertionPoint(dot);
-  // The selected K block encloses the sequence of register outer products.
-  // Both loops carry the very same accumulator across block boundaries.
-  if (a.getDimSize(1) > depthTile) {
+  // No data is placed between complete K blocks. Tile their joint interval
+  // and the single partial block directly through the matmul interface.
+  int64_t depth = a.getDimSize(1);
+  if (depth > depthTile && depth % depthTile) {
+    auto tiling = cast<TilingInterface>(dot.getOperation());
     scf::SCFTilingOptions blocking;
     blocking.setTileSizes(getAsIndexOpFoldResult(rw.getContext(), {0, 0, depthTile}));
-    auto blocks = scf::tileUsingSCF(rw, cast<TilingInterface>(dot.getOperation()), blocking);
+    auto blocks = scf::tileUsingSCF(rw, tiling, blocking);
     if (failed(blocks))
-      return dot.emitOpError("cannot partition the selected depth tile");
+      return dot.emitOpError("cannot partition its reduction interval");
+    auto complete = cast<scf::ForOp>(blocks->loops.front().getOperation());
+    scf::ForOp tail;
+    if (failed(scf::peelForLoopAndSimplifyBounds(rw, complete, tail)))
+      return dot.emitOpError("cannot peel its partial depth block");
+    rw.setInsertionPoint(complete);
+    auto offsets = getAsIndexOpFoldResult(rw.getContext(), {0, 0, 0});
+    auto sizes = getAsIndexOpFoldResult(rw.getContext(), {m, n, depth - depth % depthTile});
+    if (failed(tiling.getTiledImplementation(rw, offsets, sizes)))
+      return dot.emitOpError("cannot tile its complete reduction interval");
+    rw.eraseOp(complete);
     rw.eraseOp(dot);
-    auto outer = cast<scf::ForOp>(blocks->loops.front().getOperation());
-    if (a.getDimSize(1) % depthTile) {
-      scf::ForOp tail;
-      if (failed(scf::peelForLoopAndSimplifyBounds(rw, outer, tail)))
-        return outer.emitOpError("cannot separate the partial depth tile");
-    }
   }
   SmallVector<linalg::MatmulOp> tiles;
-  panel->walk([&](linalg::MatmulOp tile) { tiles.push_back(tile); });
+  panel->walk([&](linalg::MatmulOp op) { tiles.push_back(op); });
   for (auto tile : tiles) {
     rw.setInsertionPoint(tile);
     scf::SCFTilingOptions options;
@@ -154,10 +121,6 @@ LogicalResult tileRegisterContraction(
   scf::ForOp::getCanonicalizationPatterns(aliases, rw.getContext());
   FrozenRewritePatternSet fold{std::move(aliases)};
   if (failed(applyPatternsGreedily(panel, fold)))
-    return failure();
-  RewritePatternSet placement(rw.getContext());
-  placement.add<CoalesceDepth>(rw.getContext());
-  if (failed(applyPatternsGreedily(panel, std::move(placement))))
     return failure();
   linalg::hoistRedundantVectorTransfers(panel);
   vector::transferOpflowOpt(rw, panel);

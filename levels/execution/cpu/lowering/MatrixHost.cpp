@@ -405,7 +405,6 @@ void materializeSoftwarePanel(OpBuilder &b, Location loc, Block &body,
       accumulator = b.getI32Type();
   }
   auto index = [&](int64_t n) { return b.create<arith::ConstantIndexOp>(loc, n); };
-  auto zeroAccumulator = [&] { return b.create<arith::ConstantOp>(loc, b.getZeroAttr(accumulator)); };
   bool columnAxis = views.back().axes.size() == 2;
   int64_t n = columnAxis ? views.back().type().getDimSize(1) : 1;
   auto rowCarrier = [&](Type element) {
@@ -414,7 +413,7 @@ void materializeSoftwarePanel(OpBuilder &b, Location loc, Block &body,
         PanelEncodingAttr::get(b.getContext(), b.getDenseI64ArrayAttr({2})));
   };
   MatrixEpilogue epilogue(domain);
-  auto write = [&](Value acc, Value row, Value column) {
+  auto write = [&](OpBuilder &b, Value acc, Value row, Value column) {
     Value biasIndex = columnAxis ? column : row;
     bool scalar = bool(biasIndex);
     Value updated = epilogue.apply(
@@ -439,63 +438,54 @@ void materializeSoftwarePanel(OpBuilder &b, Location loc, Block &body,
   };
 
   Value zero = index(0), one = index(1);
-  if (depth == 0) {
-    auto rowLoop = b.create<scf::ForOp>(loc, zero, rows, one);
-    b.setInsertionPoint(rowLoop.getBody()->getTerminator());
-    Value initial = zeroAccumulator();
-    Value row = rowLoop.getInductionVar();
-    if (columnAxis) {
-      auto colLoop = b.create<scf::ForOp>(loc, zero, columns, one);
-      b.setInsertionPoint(colLoop.getBody()->getTerminator());
-      write(initial, row, colLoop.getInductionVar());
-    } else {
-      write(initial, row, {});
-    }
-    b.setInsertionPointAfter(rowLoop);
-    b.create<BoundPanelYield>(loc, ValueRange{});
-    return;
-  }
-
-  Value endK = index(depth);
-  Type lhs = views[0].element, rhs = views[1].element;
-  Type vector = rowCarrier(accumulator);
-  bool pairRows = (lhs.isF32() || lhs.isInteger(8)) &&
-                  matrixRouting(domain).offsetsSlot < 0 && extents[0] % 2 == 0 &&
-                  n > 0;
+  Value endK = depth ? index(depth) : Value{};
+  bool pairRows = depth && (views[0].element.isF32() || views[0].element.isInteger(8)) &&
+                  matrixRouting(domain).offsetsSlot < 0 && extents[0] % 2 == 0 && n > 0;
   int64_t rowGroup = pairRows ? std::min<int64_t>(tile[0], 2) : 1;
-  auto rowLoop = b.create<scf::ForOp>(loc, zero, rows, index(rowGroup));
-  b.setInsertionPoint(rowLoop.getBody()->getTerminator());
-  ValueRange dynamicColumns = ShapedType::isDynamic(n) ? ValueRange(columns) : ValueRange{};
-  Value initial = b.create<tensor::SplatOp>(loc, zeroAccumulator(), vector, dynamicColumns);
-  Value row = rowLoop.getInductionVar();
-  SmallVector<Value, 2> rowCoordinates{row};
-  if (rowGroup == 2)
-    rowCoordinates.push_back(b.create<arith::AddIOp>(loc, row, index(1)));
-  SmallVector<Value, 2> init(rowGroup, initial);
-  auto loop = b.create<scf::ForOp>(
-      loc, zero, endK, one, init,
-      [&](OpBuilder &b, Location loc, Value k, ValueRange accumulators) {
-        Value right = b.create<bufferization::ToTensorOp>(
-            loc, rowCarrier(rhs), rowSubview(b, loc, panels[1], k, columns));
-        Value bWide = convertMatrixElement(b, loc, right, vector);
-        SmallVector<Value, 2> next;
-        for (auto [r, acc] : llvm::zip_equal(rowCoordinates, accumulators)) {
-          Value left = b.create<memref::LoadOp>(loc, panels[0], ValueRange{r, k});
-          Value aWide = convertMatrixElement(b, loc, left, accumulator);
-          Value scale = b.create<tensor::SplatOp>(loc, aWide, vector, dynamicColumns);
-          if (isa<FloatType>(accumulator)) {
-            Value product = b.create<arith::MulFOp>(loc, bWide, scale);
-            next.push_back(b.create<arith::AddFOp>(loc, acc, product));
-          } else {
-            Value product = b.create<arith::MulIOp>(loc, bWide, scale);
-            next.push_back(b.create<arith::AddIOp>(loc, acc, product));
+  auto vector = rowCarrier(accumulator);
+  scf::buildLoopNest(b, loc, zero, rows, depth ? index(rowGroup) : one,
+      [&](OpBuilder &b, Location loc, ValueRange rowIv) {
+    Value row = rowIv.front();
+    Value seed = b.create<arith::ConstantOp>(loc, b.getZeroAttr(accumulator));
+    if (!depth) {
+      if (columnAxis)
+        scf::buildLoopNest(b, loc, zero, columns, one, [&](OpBuilder &inner, Location, ValueRange col) {
+          write(inner, seed, row, col.front());
+        });
+      else
+        write(b, seed, row, {});
+      return;
+    }
+    ValueRange dynamicColumns = ShapedType::isDynamic(n) ? ValueRange(columns) : ValueRange{};
+    Value initial = b.create<tensor::SplatOp>(loc, seed, vector, dynamicColumns);
+    SmallVector<Value, 2> rowCoordinates{row};
+    if (rowGroup == 2)
+      rowCoordinates.push_back(b.create<arith::AddIOp>(loc, row, b.create<arith::ConstantIndexOp>(loc, 1)));
+    SmallVector<Value, 2> init(rowGroup, initial);
+    auto reduction = scf::buildLoopNest(b, loc, zero, endK, one, init,
+        [&](OpBuilder &b, Location loc, ValueRange ivs, ValueRange accumulators) {
+          Value k = ivs.front();
+          Value right = b.create<bufferization::ToTensorOp>(
+              loc, rowCarrier(views[1].element), rowSubview(b, loc, panels[1], k, columns));
+          Value bWide = convertMatrixElement(b, loc, right, vector);
+          SmallVector<Value> next;
+          for (auto [r, acc] : llvm::zip_equal(rowCoordinates, accumulators)) {
+            Value left = b.create<memref::LoadOp>(loc, panels[0], ValueRange{r, k});
+            Value aWide = convertMatrixElement(b, loc, left, accumulator);
+            Value scale = b.create<tensor::SplatOp>(loc, aWide, vector, dynamicColumns);
+            if (isa<FloatType>(accumulator)) {
+              Value product = b.create<arith::MulFOp>(loc, bWide, scale);
+              next.push_back(b.create<arith::AddFOp>(loc, acc, product));
+            } else {
+              Value product = b.create<arith::MulIOp>(loc, bWide, scale);
+              next.push_back(b.create<arith::AddIOp>(loc, acc, product));
+            }
           }
-        }
-        b.create<scf::YieldOp>(loc, next);
-      });
-  for (auto [r, acc] : llvm::zip_equal(rowCoordinates, loop.getResults()))
-    write(acc, r, {});
-  b.setInsertionPointAfter(rowLoop);
+          return next;
+        });
+    for (auto [r, acc] : llvm::zip_equal(rowCoordinates, reduction.results))
+      write(b, acc, r, {});
+  });
   b.create<BoundPanelYield>(loc, ValueRange{});
 }
 } // namespace

@@ -133,7 +133,13 @@ struct LanePanel {
   Value argR, argC, argBrgH, argBrgS;
 
   void bind();
-  scf::ForOp reductionLoop(Value lo, Value hi, Value step, ValueRange init);
+  void contractGrid(int64_t width, int64_t rows, int64_t vectors,
+                    Value rowBase, Value columnBase = {});
+  Value update(OpBuilder &b, Value left, Value right, Value prior);
+  SmallVector<int64_t, 2> packedLhsStrides() const {
+    const auto &strides = views.front().strides;
+    return {strides.front(), strides.back()};
+  }
   Value emitEpilogue(Value accumulator, Value column, int64_t width);
   void publish(Value result, Value row, Value column, int64_t width);
   void publishGrid(ValueRange results, VectorType type, int64_t rows,
@@ -152,15 +158,6 @@ void LanePanel::bind() {
     argBrgH = pfnBb.addArgument(b.getIndexType(), loc);
     argBrgS = pfnBb.addArgument(b.getIndexType(), loc);
   }
-}
-
-scf::ForOp LanePanel::reductionLoop(Value lo, Value hi, Value step, ValueRange init) {
-  auto loop = b.create<scf::ForOp>(
-      loc, lo, hi, step, init,
-      [](OpBuilder &bodyBuilder, Location loc, Value, ValueRange carries) {
-        bodyBuilder.create<scf::YieldOp>(loc, carries);
-      });
-  return loop;
 }
 
 Value LanePanel::emitEpilogue(Value accumulator, Value column, int64_t width) {
@@ -243,197 +240,135 @@ void LanePanel::brgemm() {
   });
 }
 
-void LanePanel::packedDot() {
-  // Packed dot products share a register block and a row-tail loop.
-  int64_t vectors = nr / 16;
-  int64_t kStep = geometry.rhsReductionGroup;
-  auto accumulator = VectorType::get({16}, usesBf16Dot ? Type(b.getF32Type())
-                                                       : Type(b.getI32Type()));
-  auto u8Vec64Ty = VectorType::get({64}, b.getIntegerType(8, false));
-  Type rhsElement = usesBf16Dot ? Type(b.getBF16Type()) : Type(b.getI8Type());
-  // Packed dot groups are adjacent in the logical reduction dimension.
-  ArrayRef<int64_t> lhsStrides = views[0].strides;
-  SmallVector<int64_t, 2> flatLhs{lhsStrides.front(), lhsStrides.back()};
-  auto emitPackedBody = [&](int64_t rows, Value rBase, Block *targetBb) {
-    b.setInsertionPoint(targetBb->getTerminator());
-    SmallVector<Value> accs(rows * vectors);
-    for (int64_t v = 0; v < vectors; ++v) {
-      Value corr;
-      if (usesVnni) {
-        Value corrIdx = constIdx(b, loc, K * nr + 64 * v);
-        Value bytes = readLanes(b, loc, rhsElement, 64, panelViews[1], corrIdx, {1});
-        corr = b.create<vector::BitCastOp>(loc, accumulator, bytes);
-      }
-      for (int64_t m = 0; m < rows; ++m)
-        accs[m * vectors + v] =
-            corr ? corr : b.create<arith::ConstantOp>(loc, accumulator, b.getZeroAttr(accumulator)).getResult();
-    }
-    Value c0 = constIdx(b, loc, 0), kBound = constIdx(b, loc, K),
-          step = constIdx(b, loc, kStep);
-    auto kLoop = reductionLoop(c0, kBound, step, accs);
-    Value kIv = kLoop.getInductionVar();
-    b.setInsertionPoint(kLoop.getBody()->getTerminator());
-    SmallVector<Value> next(accs.size());
-    SmallVector<Value> bVecs(vectors);
-    for (int64_t v = 0; v < vectors; ++v) {
-      Value vOff = constIdx(b, loc, 16 * kStep * v);
-      bVecs[v] = readLanes(b, loc, rhsElement, 16 * kStep, panelViews[1],
-                           {kIv, vOff}, {nr, 1});
-      if (usesBf16Dot)
-        bVecs[v] = b.create<vector::ShapeCastOp>(
-            loc, VectorType::get({16, 2}, b.getBF16Type()), bVecs[v]);
-    }
-    for (int64_t m = 0; m < rows; ++m) {
-      Value rCoord = addOffset(b, loc, rBase, m);
-      Value aVec = readLanes(b, loc, views[0].element, kStep, panelViews[0],
-                             {rCoord, kIv}, flatLhs);
-      if (usesVnni) {
-        // Shift signed bytes to the unsigned input domain of vpdpbusd.
-        auto oneWord = VectorType::get({1}, b.getI32Type());
-        Value word = b.create<vector::BitCastOp>(loc, oneWord, aVec);
-        word = b.create<vector::ExtractOp>(loc, word, 0);
-        Value mask = b.create<arith::ConstantIntOp>(loc, -2139062144LL, 32);
-        Value shifted = b.create<arith::XOrIOp>(loc, word, mask);
-        Value repeated = b.create<vector::BroadcastOp>(loc, accumulator, shifted);
-        aVec = b.create<vector::BitCastOp>(loc, u8Vec64Ty, repeated);
-      }
-      for (int64_t v = 0; v < vectors; ++v) {
-        Value cur = kLoop.getRegionIterArgs()[m * vectors + v];
-        Value upd;
-        if (usesBf16Dot) {
-          auto n = b.getAffineDimExpr(0), k = b.getAffineDimExpr(1);
-          auto map = [&](ArrayRef<AffineExpr> axes) {
-            return AffineMapAttr::get(
-                AffineMap::get(2, 0, axes, b.getContext()));
-          };
-          auto contraction = b.create<vector::ContractionOp>(
-              loc, accumulator, aVec, bVecs[v], cur,
-              b.getArrayAttr({map({k}), map({n, k}), map({n})}),
-              b.getArrayAttr({vector::IteratorTypeAttr::get(
-                                  b.getContext(), vector::IteratorType::parallel),
-                              vector::IteratorTypeAttr::get(
-                                  b.getContext(), vector::IteratorType::reduction)}));
-          contraction->setAttr(implNamedAttr.getName(), implAttr);
-          if (auto mode = dot.getAttr("denormal-fp-math"))
-            contraction->setAttr("denormal-fp-math", mode);
-          upd = contraction;
-        } else {
-          auto native = b.create<PanelDot4>(loc, accumulator, cur, aVec, bVecs[v],
-                                            flatLhs, packing, nr, K);
-          native->setAttr(implNamedAttr.getName(), implAttr);
-          upd = native;
-        }
-        next[m * vectors + v] = upd;
-      }
-    }
-    kLoop.getBody()->getTerminator()->setOperands(next);
-    b.setInsertionPointAfter(kLoop);
-    publishGrid(kLoop.getResults(), accumulator, rows, vectors, rBase);
-  };
-
-  {
-    Block &fBb = appendFullTile(b, loc, argR, argC, mr, nr, false);
-    emitPackedBody(mr, constIdx(b, loc, 0), &fBb);
-    enterRemainder(b, fBb);
+Value LanePanel::update(OpBuilder &b, Value left, Value right, Value prior) {
+  Value result;
+  if (usesBf16Dot) {
+    auto n = b.getAffineDimExpr(0), k = b.getAffineDimExpr(1);
+    using Iter = vector::IteratorType;
+    result = b.create<vector::ContractionOp>(
+        loc, left, right, prior, ArrayRef<ArrayRef<AffineExpr>>{{k}, {n, k}, {n}},
+        ArrayRef<Iter>{Iter::parallel, Iter::reduction});
+    if (auto mode = dot.getAttr("denormal-fp-math"))
+      result.getDefiningOp()->setAttr("denormal-fp-math", mode);
+  } else if (usesVnni) {
+    result = b.create<PanelDot4>(loc, prior.getType(), prior, left, right, packedLhsStrides(),
+                                packing, nr, K);
+  } else {
+    if (getElementTypeOrSelf(prior).isInteger(32))
+      result = b.create<arith::AddIOp>(loc, prior, b.create<arith::MulIOp>(loc, left, right));
+    else
+      result = b.create<vector::FMAOp>(loc, left, right, prior);
+    result.getDefiningOp()->setAttr("cpu.lhs_strides", b.getDenseI64ArrayAttr(views[0].strides));
+    result.getDefiningOp()->setAttr("cpu.rhs_strides", b.getDenseI64ArrayAttr(views[1].strides));
   }
-  Value c0 = constIdx(b, loc, 0), c1 = constIdx(b, loc, 1);
-  Value rBound =
-      b.create<arith::IndexCastOp>(loc, b.getIndexType(), argR).getResult();
-  auto rLoop = b.create<scf::ForOp>(loc, c0, rBound, c1);
-  Block &rBb = *rLoop.getBody();
-  Value rIv = rLoop.getInductionVar();
-  emitPackedBody(1, rIv, &rBb);
+  result.getDefiningOp()->setAttr(implNamedAttr.getName(), implAttr);
+  return result;
+}
+
+void LanePanel::contractGrid(int64_t width, int64_t rows, int64_t vectors,
+                             Value rowBase, Value columnBase) {
+  bool packed = usesVnni || usesBf16Dot;
+  Type accElement = (usesVnni || views[0].element.isSignlessInteger(8)) ? Type(b.getI32Type()) : b.getF32Type();
+  auto accumulator = VectorType::get({width}, accElement);
+  int64_t group = packed ? geometry.rhsReductionGroup : 1;
+  SmallVector<Value> init(rows * vectors);
+  if (packed) {
+    for (int64_t col = 0; col < vectors; ++col) {
+      Value correction;
+      if (usesVnni) {
+        Value offset = constIdx(b, loc, K * nr + 64 * col);
+        Value bytes = readLanes(b, loc, b.getI8Type(), 64, panelViews[1], offset, {1});
+        correction = b.create<vector::BitCastOp>(loc, accumulator, bytes);
+      }
+      for (int64_t r = 0; r < rows; ++r)
+        init[r * vectors + col] = correction ? correction
+            : b.create<arith::ConstantOp>(loc, b.getZeroAttr(accumulator)).getResult();
+    }
+  } else {
+    std::fill(init.begin(), init.end(), b.create<arith::ConstantOp>(loc, b.getZeroAttr(accumulator)).getResult());
+  }
+  Value zero = constIdx(b, loc, 0), end = constIdx(b, loc, K);
+  Value step = constIdx(b, loc, packed ? group : depth);
+  Value innerStep = packed ? step : constIdx(b, loc, 1);
+  auto reduce = [&](OpBuilder &builder, Value lo, Value hi, ValueRange previous) {
+    return scf::buildLoopNest(builder, loc, lo, hi, innerStep, previous,
+        [&](OpBuilder &b, Location loc, ValueRange ivs, ValueRange carry) {
+      Value k = ivs.front();
+      SmallVector<Value> right, next;
+      for (int64_t v = 0; v < vectors; ++v) {
+        if (packed) {
+          Value offset = constIdx(b, loc, width * group * v);
+          auto element = usesVnni ? Type(b.getI8Type()) : b.getBF16Type();
+          Value value = readLanes(b, loc, element, width * group, panelViews[1], {k, offset}, {nr, 1});
+          if (usesBf16Dot)
+            value = b.create<vector::ShapeCastOp>(loc, VectorType::get({width, group}, element), value);
+          right.push_back(value);
+        } else {
+          Value column = addOffset(b, loc, columnBase, v * width);
+          Value value = readLanes(b, loc, views[1].element, width, panelViews[1], {k, column},
+                                  views[1].strides, views[1].strides[1]);
+          value.getDefiningOp()->setAttr("cpu.extents", b.getDenseI64ArrayAttr({K, N}));
+          value.getDefiningOp()->setAttr("cpu.tile_axes", b.getDenseI64ArrayAttr({0}));
+          value.getDefiningOp()->setAttr("cpu.tile_sizes", b.getDenseI64ArrayAttr({1}));
+          right.push_back(convertMatrixElement(b, loc, value, accumulator));
+        }
+      }
+      Value column;
+      if (!packed && width > 1 && rows >= 2 && llvm::isPowerOf2_64(rows) &&
+          views[0].strides.front() == 1 && rows * vectors + vectors + 2 <= 32) {
+        Value input = readLanes(b, loc, views[0].element, rows, panelViews[0], {rowBase, k},
+                                views[0].strides);
+        column = convertMatrixElement(b, loc, input, VectorType::get({rows}, accElement));
+      }
+      for (int64_t r = 0; r < rows; ++r) {
+        Value left;
+        if (column) {
+          left = b.create<vector::ShuffleOp>(loc, column, column, SmallVector<int64_t>(width, r));
+        } else {
+          Value row = addOffset(b, loc, rowBase, r);
+          auto strides = packed ? packedLhsStrides() : views[0].strides;
+          left = readLanes(b, loc, views[0].element, group, panelViews[0], {row, k}, strides);
+          if (usesVnni) {
+            Value word = b.create<vector::BitCastOp>(loc, VectorType::get({1}, b.getI32Type()), left);
+            word = b.create<vector::ExtractOp>(loc, word, 0);
+            Value mask = b.create<arith::ConstantIntOp>(loc, -2139062144LL, 32);
+            Value shifted = b.create<arith::XOrIOp>(loc, word, mask);
+            Value repeated = b.create<vector::BroadcastOp>(loc, accumulator, shifted);
+            left = b.create<vector::BitCastOp>(loc, VectorType::get({64}, b.getIntegerType(8, false)), repeated);
+          } else if (!packed) {
+            Value scalar = b.create<vector::ExtractOp>(loc, left, 0);
+            left = b.create<vector::BroadcastOp>(loc, accumulator, convertMatrixElement(b, loc, scalar, accElement));
+          }
+        }
+        for (auto [v, rhs] : llvm::enumerate(right))
+          next.push_back(update(b, left, rhs, carry[r * vectors + v]));
+      }
+      return next;
+    }).results;
+  };
+  auto results = packed || K <= depth ? reduce(b, zero, end, init) :
+      scf::buildLoopNest(b, loc, zero, end, step, init,
+          [&](OpBuilder &b, Location loc, ValueRange ivs, ValueRange carry) {
+        Value upper = b.create<arith::AddIOp>(loc, ivs.front(), step);
+        if (K % depth)
+          upper = b.create<arith::MinSIOp>(loc, upper, end);
+        return reduce(b, ivs.front(), upper, carry);
+      }).results;
+  publishGrid(results, accumulator, rows, vectors, rowBase, columnBase);
+}
+
+void LanePanel::packedDot() {
+  auto &full = appendFullTile(b, loc, argR, argC, mr, nr, false);
+  contractGrid(16, mr, nr / 16, constIdx(b, loc, 0));
+  enterRemainder(b, full);
+  Value zero = constIdx(b, loc, 0), one = constIdx(b, loc, 1);
+  Value rows = b.create<arith::IndexCastOp>(loc, b.getIndexType(), argR);
+  auto loop = b.create<scf::ForOp>(loc, zero, rows, one);
+  b.setInsertionPoint(loop.getBody()->getTerminator());
+  contractGrid(16, 1, nr / 16, loop.getInductionVar());
 }
 
 void LanePanel::simdFma() {
-  // Native SIMD FMA path
-  bool isInt = views[0].element.isSignlessInteger(8);
-  Type accType = isInt ? Type(b.getI32Type()) : Type(b.getF32Type());
-  auto emitSimdBody = [&](int64_t w, int64_t rows, int64_t vectors,
-                          Value rBase, Value cBase, Block *targetBb) {
-    b.setInsertionPoint(targetBb->getTerminator());
-    auto accVecTy = VectorType::get({w}, accType);
-    Value zero = b.create<arith::ConstantOp>(loc, accVecTy, b.getZeroAttr(accVecTy));
-    SmallVector<Value> accs(rows * vectors, zero);
-
-    Value c0 = constIdx(b, loc, 0), kTotal = constIdx(b, loc, K),
-          kStep = constIdx(b, loc, depth), c1 = constIdx(b, loc, 1);
-    scf::ForOp blockLoop;
-    Value kLb = c0, kUb = kTotal;
-    ValueRange initial(accs);
-    if (K > depth) {
-      blockLoop = reductionLoop(c0, kTotal, kStep, initial);
-      b.setInsertionPoint(blockLoop.getBody()->getTerminator());
-      kLb = blockLoop.getInductionVar();
-      kUb = b.create<arith::AddIOp>(loc, kLb, kStep);
-      if (K % depth)
-        kUb = b.create<arith::MinSIOp>(loc, kUb, kTotal);
-      initial = blockLoop.getRegionIterArgs();
-    }
-    auto kLoop = reductionLoop(kLb, kUb, c1, initial);
-    Value kIv = kLoop.getInductionVar();
-    b.setInsertionPoint(kLoop.getBody()->getTerminator());
-    SmallVector<Value> next(accs.size());
-
-    SmallVector<Value> bVecs(vectors);
-    for (int64_t v = 0; v < vectors; ++v) {
-      Value cCoord = addOffset(b, loc, cBase, v * w);
-      Value raw = readLanes(
-          b, loc, views[1].element, w, panelViews[1], {kIv, cCoord},
-          views[1].strides, views[1].strides[1]);
-      raw.getDefiningOp()->setAttr("cpu.extents", b.getDenseI64ArrayAttr({K, N}));
-      raw.getDefiningOp()->setAttr("cpu.tile_axes", b.getDenseI64ArrayAttr({0}));
-      raw.getDefiningOp()->setAttr("cpu.tile_sizes", b.getDenseI64ArrayAttr({1}));
-      bVecs[v] = convertMatrixElement(b, loc, raw, accVecTy);
-    }
-    bool contigLhsRows = w > 1 && rows >= 2 && (rows & (rows - 1)) == 0 &&
-                         views[0].strides[0] == 1 &&
-                         (rows * vectors + vectors + 2 <= 32);
-    Value aColVec;
-    if (contigLhsRows) {
-      Value aRawCol = readLanes(b, loc, views[0].element, rows, panelViews[0],
-                                {rBase, kIv}, views[0].strides);
-      aColVec = convertMatrixElement(b, loc, aRawCol, VectorType::get({rows}, accType));
-    }
-    for (int64_t r = 0; r < rows; ++r) {
-      Value aVec;
-      if (contigLhsRows) {
-        aVec = b.create<vector::ShuffleOp>(loc, aColVec, aColVec, SmallVector<int64_t>(w, r));
-      } else {
-        Value rCoord = addOffset(b, loc, rBase, r);
-        Value aSca = readLanes(b, loc, views[0].element, 1, panelViews[0],
-                               {rCoord, kIv}, views[0].strides);
-        aVec = b.create<vector::BroadcastOp>(loc, accVecTy,
-            convertMatrixElement(b, loc, b.create<vector::ExtractOp>(loc, aSca, 0), accType));
-      }
-      for (int64_t v = 0; v < vectors; ++v) {
-        Value acc = kLoop.getRegionIterArgs()[r * vectors + v];
-        Value sum;
-        if (isInt) {
-          Value mul = b.create<arith::MulIOp>(loc, aVec, bVecs[v]);
-          sum = b.create<arith::AddIOp>(loc, acc, mul);
-        } else {
-          sum = b.create<vector::FMAOp>(loc, aVec, bVecs[v], acc);
-        }
-        sum.getDefiningOp()->setAttr(implNamedAttr.getName(), implAttr);
-        sum.getDefiningOp()->setAttr("cpu.lhs_strides", b.getDenseI64ArrayAttr(views[0].strides));
-        sum.getDefiningOp()->setAttr("cpu.rhs_strides", b.getDenseI64ArrayAttr(views[1].strides));
-        next[r * vectors + v] = sum;
-      }
-    }
-    kLoop.getBody()->getTerminator()->setOperands(next);
-    ValueRange outputs = kLoop.getResults();
-    if (blockLoop) {
-      blockLoop.getBody()->getTerminator()->setOperands(outputs);
-      outputs = blockLoop.getResults();
-      b.setInsertionPointAfter(blockLoop);
-    } else {
-      b.setInsertionPointAfter(kLoop);
-    }
-
-    publishGrid(outputs, accVecTy, rows, vectors, rBase, cBase);
-  };
-
   auto emitPanel = [&](int64_t columns) {
     Block &fBb = appendFullTile(b, loc, argR, argC, mr, columns, true);
     Value z0 = constIdx(b, loc, 0);
@@ -443,7 +378,7 @@ void LanePanel::simdFma() {
     for (int64_t width = lanes; width > 0 && done < columns; width /= 2) {
       int64_t vectors = (columns - done) / width;
       if (vectors) {
-        emitSimdBody(width, mr, vectors, z0, done ? constIdx(b, loc, done) : z0, &fBb);
+        contractGrid(width, mr, vectors, z0, done ? constIdx(b, loc, done) : z0);
         done += width * vectors;
       }
     }
@@ -455,7 +390,7 @@ void LanePanel::simdFma() {
 
   tileLiveLanes(b, loc, argR, argC, lanes,
                 [&](Value row, Value column, int64_t width) {
-    emitSimdBody(width, 1, 1, row, column, b.getInsertionBlock());
+    contractGrid(width, 1, 1, row, column);
   });
 }
 } // namespace
