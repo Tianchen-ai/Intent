@@ -137,7 +137,8 @@ Block *HostBuilder::distributedLoop(Value lb, Value ub, Value step,
   OpBuilder::InsertionGuard guard(b);
   if (workers)
     enter(team(workers, parallelIf, false, false, false, true));
-  auto loop = b.create<scf::ForOp>(loc, lb, ub, step);
+  auto loop = b.create<scf::ForallOp>(loc, ArrayRef<OpFoldResult>{lb},
+      ArrayRef<OpFoldResult>{ub}, ArrayRef<OpFoldResult>{step}, ValueRange{}, std::nullopt);
   loop->setAttr(
       "cpu.host_worksharing",
       HostWorksharingAttr::get(

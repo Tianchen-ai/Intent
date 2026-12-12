@@ -253,12 +253,6 @@ def Cpu_PanelConvert : Inst<"panel_convert", [Pure]> {
   let arguments = (ins AnyType:$input, BoolAttr:$round_bf16);
   let results = (outs AnyType:$result);
 }
-def Cpu_RegisterTile : Inst<"register_tile", [SingleBlock, IsolatedFromAbove]> {
-  let regions = (region AnyRegion:$body);
-}
-def Cpu_RegisterTileYield : Inst<"register_tile_yield", [Pure, Terminator]> {
-  let arguments = (ins Variadic<AnyType>:$row_coordinates_and_values);
-}
 def Cpu_PanelLaneAccess : AttrDef<Cpu_Dialect, "PanelLaneAccess"> {
   let mnemonic = "panel_lane_access";
   let parameters = (ins "::mlir::DenseI64ArrayAttr":$strides, "int64_t":$laneStride,

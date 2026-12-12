@@ -397,7 +397,6 @@ struct Lower : PassWrapper<Lower, OperationPass<ModuleOp>> {
       f.emitError("expected an owner or matrix task for Weft");
       return signalPassFailure();
     }
-    intentdsl::cpu::narrowMaterializedAddresses(m);
   }
 };
 

@@ -215,13 +215,13 @@ struct MatrixPackingTarget {
                                           op.getReduceStatusAttr()).getBody();
   }
   static Region *createWorksharingLoop(
-      ConversionPatternRewriter &rw, scf::ForOp loop,
+      ConversionPatternRewriter &rw, scf::ForallOp loop,
       intentdsl::cpu::HostWorksharingAttr attrs, Value workers, Value) {
     if (workers)
       return nullptr;
     return &rw.create<MojoHostOmpFor>(
-                  loop.getLoc(), loop.getLowerBound(), loop.getUpperBound(),
-                  loop.getStep(), attrs.getNowait(), attrs.getSimd(),
+                  loop.getLoc(), loop.getLowerBound(rw).front(), loop.getUpperBound(rw).front(),
+                  loop.getStep(rw).front(), attrs.getNowait(), attrs.getSimd(),
                   attrs.getSchedule(), attrs.getChunk()).getBody();
   }
   static void replaceAllocation(ConversionPatternRewriter &rw,

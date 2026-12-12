@@ -517,6 +517,7 @@ struct PublishWeftMatrixABI
     auto programs = fn.getOps<MatrixProgramOp>();
     if (programs.empty())
       return;
+    intentdsl::cpu::narrowMaterializedAddresses(m);
     auto prog = *programs.begin();
     OpBuilder b(m.getContext());
     fn->setAttr("weft_host.entry", b.getStringAttr("intent_entry"));

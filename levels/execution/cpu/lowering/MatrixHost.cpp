@@ -522,7 +522,6 @@ static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
   Operation &dot = calculation(domain);
   bool wholeTile = kernel == MatrixPanelKernel::WholeTile;
   bool valueProduct = wholeTile && extents[2] && domain.hasAttr("cpu.tile_product");
-  auto registerTile = dyn_cast<RegisterTile>(domain.getNextNode());
   bool vendorFtz = brgemm && brgemmType.isBF16();
   bool allowFtz = kir::permitsBf16Dot(&dot);
   if (vendorFtz && !allowFtz && (!wholeTile || valueProduct)) {
@@ -543,10 +542,8 @@ static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
 
   SmallVector<PanelView> views;
   llvm::append_range(views, taskBody.getOps<PanelView>());
-  if (!extents[2] || (!valueProduct && !registerTile && engine != MatrixEngine::RegisterFma)) {
+  if (!extents[2] || (!valueProduct && engine != MatrixEngine::RegisterFma)) {
     materializeSoftwarePanel(b, loc, body, views, domain);
-    if (registerTile)
-      registerTile.erase();
     return success();
   }
   PanelView left = views.front(), right = views[1], output = views.back();
@@ -568,7 +565,7 @@ static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
         },
         carrier);
   };
-  if (registerTile || engine == MatrixEngine::RegisterFma) {
+  if (engine == MatrixEngine::RegisterFma) {
     int64_t columns = output.getExtents()[1];
     auto sliceLayout = PanelEncodingAttr::get(b.getContext(), b.getDenseI64ArrayAttr({2}), true);
     auto sliceType = RankedTensorType::get({columns}, output.getElementType(), sliceLayout);
@@ -579,25 +576,8 @@ static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
       });
       b.create<PanelWrite>(loc, slice, converted, ValueRange{});
     };
-    if (!registerTile)
-      return tileRegisterContraction(body, parameters[0], parameters[1],
-          domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile")[2], publishRow);
-
-    // A checkpoint can already contain the selected register computation.
-    // Move its SSA body into the bound panel, preserving all yielded rows.
-    auto &source = registerTile.getBody().front();
-    source.getArgument(0).replaceAllUsesWith(parameters[0]);
-    source.getArgument(1).replaceAllUsesWith(parameters[1]);
-    auto result = source.getTerminator()->getOperands();
-    auto rows = result.size() / 2;
-    source.walk([&](arith::ConstantOp op) { op->setAttr("cpu.register_tile", b.getUnitAttr()); });
-    body.getOperations().splice(body.end(), source.getOperations(),
-                                source.begin(), source.getTerminator()->getIterator());
-    for (auto [row, acc] : llvm::zip_equal(result.take_front(rows), result.drop_front(rows)))
-      publishRow(b, row, acc);
-    registerTile.erase();
-    b.create<BoundPanelYield>(loc, ValueRange{});
-    return success();
+    return tileRegisterContraction(body, parameters[0], parameters[1],
+        domain.getAttrOfType<DenseI64ArrayAttr>("cpu.output_tile")[2], publishRow);
   }
 
   Value a = b.create<PanelRead>(loc, panelCarrier(left, left.getElementType()),

@@ -371,20 +371,6 @@ LogicalResult verifyMatrixBuffers(func::FuncOp fn, const TargetProfile &p,
       failed(verifyMatrixPartition(fn, region, p)))
     return failure();
   auto *next = region.getNextNode();
-  if (auto tile = dyn_cast<RegisterTile>(next)) {
-    next = next->getNextNode();
-    auto shape = region.getAttrOfType<DenseI64ArrayAttr>("cpu.panel_extents");
-    if (!region.hasAttr("cpu.register_fma") ||
-        !shape || shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0 ||
-        !llvm::hasSingleElement(tile.getBody()))
-      return tile.emitError("register tile requires a complete output panel");
-    auto &block = tile.getBody().front();
-    auto yield = block.empty() ? RegisterTileYield{}
-                               : dyn_cast<RegisterTileYield>(block.back());
-    if (block.getNumArguments() != 2 || !yield ||
-        yield->getNumOperands() != 2 * static_cast<unsigned>(shape[0]))
-      return tile.emitError("register tile requires two views and one result per row");
-  }
   for (; next != &body.back(); next = next->getNextNode())
     if (!isa<PanelView, HostThreadPartition, BoundPanel, RoutedScatter,
              BrgemmPlan, HostSchedule>(next))

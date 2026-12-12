@@ -157,9 +157,9 @@ struct LowerHostTeam : mlir::OpConversionPattern<HostTeam> {
       mlir::ConversionPatternRewriter &rw) const override {
     if (op.getCombined()) {
       auto &body = op.getBody().front();
-      auto loop = mlir::dyn_cast<mlir::scf::ForOp>(body.front());
+      auto loop = mlir::dyn_cast<mlir::scf::ForallOp>(body.front());
       if (!loop || loop->getNextNode() != body.getTerminator() ||
-          loop.getNumResults())
+          loop.getNumResults() || loop.getRank() != 1)
         return rw.notifyMatchFailure(op, "combined team expects one worksharing loop");
       auto sharing = loop->template getAttrOfType<HostWorksharingAttr>(
           "cpu.host_worksharing");
@@ -180,14 +180,14 @@ struct LowerHostTeam : mlir::OpConversionPattern<HostTeam> {
 };
 
 template <typename Target>
-struct LowerDistributedLoop : mlir::OpConversionPattern<mlir::scf::ForOp> {
+struct LowerDistributedLoop : mlir::OpConversionPattern<mlir::scf::ForallOp> {
   using OpConversionPattern::OpConversionPattern;
   mlir::LogicalResult matchAndRewrite(
-      mlir::scf::ForOp op, OpAdaptor,
+      mlir::scf::ForallOp op, OpAdaptor,
       mlir::ConversionPatternRewriter &rw) const override {
     auto sharing = op->template getAttrOfType<HostWorksharingAttr>(
         "cpu.host_worksharing");
-    if (!sharing || op.getNumResults())
+    if (!sharing || op.getNumResults() || op.getRank() != 1)
       return mlir::failure();
     if (auto team = op->template getParentOfType<HostTeam>();
         team && team.getCombined() && op->getParentOp() == team.getOperation())
@@ -245,6 +245,7 @@ template <typename Target>
 void registerHostWorksharing(compilerinfra::Unit &unit, compilerinfra::DialectGate &gate,
                               llvm::StringRef boundary) {
   gate.illegalOps.insert(HostThreadInfo::getOperationName().str());
+  gate.illegalOps.insert(mlir::scf::ForallOp::getOperationName().str());
   gate.illegalOps.insert(HostTeam::getOperationName().str());
   compilerinfra::PatternContribution pattern;
   pattern.name = "host-worksharing";

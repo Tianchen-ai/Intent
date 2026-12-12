@@ -45,7 +45,7 @@ struct MatrixPackingTarget {
         .getBody();
   }
   static Region *createWorksharingLoop(
-      ConversionPatternRewriter &rw, scf::ForOp loop,
+      ConversionPatternRewriter &rw, scf::ForallOp loop,
       intentdsl::cpu::HostWorksharingAttr attrs, Value workers, Value condition) {
     SmallVector<Value, 2> controls;
     if (workers)
@@ -53,8 +53,8 @@ struct MatrixPackingTarget {
     auto combined = rw.getBoolAttr(bool(workers));
     auto nowait = attrs.getNowait().getValue() ? attrs.getNowait() : BoolAttr{};
     return &rw.create<HostOmpForOp>(
-                  loop.getLoc(), loop.getLowerBound(), loop.getUpperBound(),
-                  loop.getStep(), controls, combined, attrs.getSimd(),
+                  loop.getLoc(), loop.getLowerBound(rw).front(), loop.getUpperBound(rw).front(),
+                  loop.getStep(rw).front(), controls, combined, attrs.getSimd(),
                   attrs.getX86Simd(), attrs.getSchedule(), attrs.getChunk(),
                   combined, combined, rw.getBoolAttr(false), nowait,
                   DenseI64ArrayAttr{})
