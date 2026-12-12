@@ -34,7 +34,7 @@ bool hasIndependentView(func::FuncOp fn, BlockArgument base) {
   return true;
 }
 
-// A participant can retain a row that several sibling member loops read.
+// A participant can retain a row across indexed reads and sibling sweeps.
 // Keep the buffers scoped to that row so each iteration of the outer sweep
 // replaces them before use.
 struct StageRepeatedRowRead : OpRewritePattern<memref::LoadOp> {
@@ -61,46 +61,52 @@ struct StageRepeatedRowRead : OpRewritePattern<memref::LoadOp> {
     auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(arg, "block.shape");
     auto rank = read.getIndices().size();
     if (!layout || !shape || layout.size() != rank || shape.size() != rank ||
-        layout[rank - 1] != 1 || shape[rank - 1] < 256 ||
+        layout[rank - 1] != 1 || shape[rank - 1] <= 0 ||
         !hasIndependentView(fn, base))
       return failure();
     int64_t width = shape[rank - 1];
     int64_t bytesPerElement = read.getType().getIntOrFloatBitWidth() / 8;
     if (bytesPerElement == 0 || width > remaining / bytesPerElement)
       return failure();
+    if (width * bytesPerElement < alignment)
+      return failure();
     int64_t bytes = llvm::alignTo(width * bytesPerElement, alignment);
     if (bytes > remaining)
       return failure();
 
     auto prefix = read.getIndices().drop_back();
-    auto sameStrip = [&](memref::LoadOp other) {
+    // A nonempty loop with an unconditional load proves the prefix is
+    // live. Copy the declared row and retain the original lane expressions.
+    auto accesses = [&](memref::LoadOp other) -> int64_t {
       auto member = dyn_cast<scf::ForOp>(other->getParentOp());
-      return member && member->getBlock() == loop->getBlock() &&
-             other.getIndices().back() == member.getInductionVar() &&
-             other.getIndices().drop_back() == prefix &&
-             llvm::all_of(prefix, [&](Value v) { return member.isDefinedOutsideOfLoop(v); }) &&
-             matchPattern(member.getLowerBound(), m_Zero()) &&
-             matchPattern(member.getStep(), m_One()) &&
-             getConstantIntValue(member.getUpperBound()) == width;
+      if (!member || member->getBlock() != loop->getBlock() ||
+          other.getIndices().drop_back() != prefix ||
+          !llvm::all_of(prefix, [&](Value v) { return member.isDefinedOutsideOfLoop(v); }) ||
+          !matchPattern(member.getStep(), m_One()))
+        return 0;
+      auto lo = getConstantIntValue(member.getLowerBound());
+      auto hi = getConstantIntValue(member.getUpperBound());
+      return lo && hi && *lo >= 0 && *hi > *lo ? *hi - *lo : 0;
     };
-    if (!sameStrip(read))
+    if (!accesses(read))
       return failure();
     SmallVector<memref::LoadOp> uses;
     scf::ForOp first = loop;
-    bool repeated = false;
+    int64_t uncovered = width;
     for (Operation *user : base.getUsers()) {
       auto load = dyn_cast<memref::LoadOp>(user);
       if (!load)
         return failure();
-      if (!sameStrip(load))
+      int64_t count = accesses(load);
+      if (!count)
         continue;
       auto member = cast<scf::ForOp>(load->getParentOp());
-      repeated |= member != loop;
+      uncovered -= std::min(count, uncovered);
       if (member->isBeforeInBlock(first))
         first = member;
       uses.push_back(load);
     }
-    if (!repeated && bound != owners)
+    if (uncovered || (uses.size() == 1 && bound != owners))
       return failure();
 
     remaining -= bytes;
