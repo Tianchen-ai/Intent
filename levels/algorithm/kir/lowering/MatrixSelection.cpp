@@ -233,7 +233,7 @@ bool selectWindow(func::FuncOp fn, const CallFacts *facts) {
       auto code = op->getAttrOfType<StringAttr>("opcode").getValue();
       if ((code != "cast" && code != "add" && code != "sub" && code != "mul" &&
            code != "exp" && code != "minimum") || op->hasAttr("saturate") ||
-          op->hasAttr("fastmath") || op->hasAttr("denormal-fp-math"))
+          op->hasAttr("denormal-fp-math"))
         return false;
       if (code != "cast" && !getElementTypeOrSelf(v).isF32()) return false;
       for (auto operand : op->getOperands()) {
@@ -323,6 +323,8 @@ bool selectWindow(func::FuncOp fn, const CallFacts *facts) {
       values[v] = b.create<arith::ExtFOp>(loc, type, first);
     else
       values[v] = b.create<arith::TruncFOp>(loc, type, first);
+    if (auto flags = op->getAttrOfType<arith::FastMathFlagsAttr>("fastmath"))
+      values[v].getDefiningOp()->setAttr("fastmath", flags);
   }
   b.create<MatrixPanelValue>(dot->getLoc(), values.at(rhs));
   b.setInsertionPointAfter(contract);
