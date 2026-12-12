@@ -12,18 +12,17 @@ namespace {
 LogicalResult bindHostPreparations(
     OpBuilder &b, HostBuilder &host, const MatrixBuffers &buffers,
     MatrixWorkspace &workspace, Block *team, ValueRange hostArgs,
-    ValueRange dimensions, int64_t depth, int64_t tileColumns,
-    bool explicitTeam, bool fusedTeam) {
+    ValueRange dimensions, bool explicitTeam, bool fusedTeam) {
   Value zero = dimensions[0], one = dimensions[1], workers = dimensions[8];
   for (auto [i, operation] : llvm::enumerate(buffers.preparations)) {
     auto prep = cast<PreparePanels>(operation);
     OpBuilder::InsertionGuard guard(b);
     host.enter(team);
     Value dest = workspace.binding.lookup(prep->getOperands().back());
+    SmallVector<Value> sources;
+    for (Value source : prep->getOperands().drop_back())
+      sources.push_back(hostArgs[cast<BlockArgument>(source).getArgNumber()]);
     if (auto region = prep.getHostRegion()) {
-      SmallVector<Value> sources;
-      for (Value source : prep->getOperands().drop_back())
-        sources.push_back(hostArgs[cast<BlockArgument>(source).getArgNumber()]);
       if (failed(inlinePanelLoop(b, *prep, sources, dest, dimensions, *region)))
         return failure();
       continue;
@@ -31,24 +30,36 @@ LogicalResult bindHostPreparations(
     if (!hasPanelLoop(prep.getKind()))
       return prep.emitOpError("missing materialized host preparation");
     bool more = i + 1 < buffers.preparations.size();
-    PanelHost panel{host, b, *prep, hostArgs, dest, zero, one, dimensions[2],
-                    dimensions[3], dimensions[4], dimensions[5],
-                    dimensions[6], depth, tileColumns};
-    if (failed(panel.pack([&](llvm::function_ref<Value()> count, bool vnni,
-                              bool separateTeam) {
-          if (!explicitTeam)
-            return host.distributedLoop(zero, count(), one,
-                                         !vnni && !separateTeam && more);
-          Value predicate;
-          if (separateTeam)
-            predicate = host.cmp(arith::CmpIPredicate::sgt, count(), one);
-          else if (!fusedTeam)
-            predicate = b.create<arith::ConstantIntOp>(
-                prep.getLoc(), prep->hasAttr("cpu.parallel_pack"), 1);
-          return host.distributedLoop(
-              zero, count(), one, more && fusedTeam, false, "static", 0,
-              false, fusedTeam ? Value{} : workers, predicate);
-        })))
+    bool separate = prep->hasAttr("cpu.pack_separate_team");
+    Value count;
+    if (prep.getKind() == "decode-quant-block-rhs")
+      count = dimensions[6];
+    else if (separate || prep.getKind() == "decode-quant-block-lhs")
+      count = dimensions[2];
+    else
+      count = host.index(prep->getAttrOfType<IntegerAttr>("cpu.pack_iterations").getInt());
+    bool ownTeam = explicitTeam && !fusedTeam;
+    Value predicate;
+    if (ownTeam)
+      predicate = separate ? host.cmp(arith::CmpIPredicate::sgt, count, one)
+                           : host.boolean(prep->hasAttr("cpu.parallel_pack"));
+    bool nowait = more && (explicitTeam ? fusedTeam : !separate && prep.getKind() != "pack-vnni");
+    Block *loop = host.distributedLoop(zero, count, one, nowait, false, "static", 0,
+                                       false, ownTeam ? workers : Value{}, predicate);
+    host.enter(loop);
+    SmallVector<Value> bounds{loop->getArgument(0)};
+    llvm::append_range(bounds, dimensions.take_front(7));
+    // Older buffer checkpoints passed the padded, complete and group depths
+    // as additional region arguments. New packs derive these from the tensor.
+    if (prep.getKind() == "pack-vnni" && prep->getRegion(0).front().getNumArguments() == 11) {
+      int64_t word = prep->getAttrOfType<IntegerAttr>("k_block").getInt();
+      Value size = host.index(word);
+      Value depth = dimensions[4];
+      bounds.push_back(host.mul(host.div(host.add(depth, host.index(word - 1)), size), size));
+      bounds.push_back(host.mul(host.div(depth, size), size));
+      bounds.push_back(size);
+    }
+    if (failed(inlinePanelLoop(b, *prep, sources, dest, bounds)))
       return failure();
   }
   return success();
@@ -57,7 +68,7 @@ LogicalResult bindHostPreparations(
 // A group of column panels lives across all row tiles on its owning worker.
 struct StreamedTile {
   Value left, right;
-  Value rowOrdinal, columnBegin, columnOrdinal, row, liveRows;
+  Value columnBegin, columnOrdinal, row;
 };
 
 struct StreamPanelBounds {
@@ -131,8 +142,7 @@ FailureOr<StreamedTile> streamPanelTiles(
   Block *columns = host.loop(begin, end, one);
   host.enter(columns);
   skipFailed();
-  return StreamedTile{left, right, ri, begin,
-                      columns->getArgument(0), row, liveRows};
+  return StreamedTile{left, right, begin, columns->getArgument(0), row};
 }
 } // namespace
 
@@ -367,7 +377,7 @@ LogicalResult MatrixHostSchedule::build(bool independentPacking,
     return bindHostPreparations(
         b, host, buffers, workspace, team, hostArgs,
         {z0, c1, M_v, N_v, K_v, nr_v, nc_v, G_v, workersVal},
-        K, nr, independentPacking, fuseHostParallel);
+        independentPacking, fuseHostParallel);
   };
   if (!useTlsPanelStream && independentPacking && failed(pack(teamRootBb)))
     return failure();
@@ -439,7 +449,7 @@ void MatrixHostSchedule::emitOwnedTiles(const std::optional<StreamedTile> &strea
   Value tlsATileBuf, tlsBGrpBuf;
   Value vG, vC, vR, vCiLocal, vEnd;
   if (streamed) {
-    auto [aTile, bGroup, riIv, cbIv, ciIv, row, liveRows] = *streamed;
+    auto [aTile, bGroup, cbIv, ciIv, row] = *streamed;
     tlsATileBuf = aTile;
     tlsBGrpBuf = bGroup;
     vG = z0;
@@ -546,7 +556,11 @@ void MatrixHostSchedule::emitOwnedTiles(const std::optional<StreamedTile> &strea
     SmallVector<Value> args(slotPtrs.begin(), slotPtrs.end());
     if (lhs)
       args[0] = lhs;
-    invokePanel(b, loc, args, rows, vCols, flatStrides, handle, brgScratch);
+    args.append({rows, vCols});
+    if (handle)
+      args.append({handle, brgScratch});
+    b.create<PanelInvoke>(loc, args, b.getI64IntegerAttr(views.size()),
+                          b.getDenseI64ArrayAttr(flatStrides), b.getBoolAttr(bool(handle)));
   };
   if (routedTailBuffer) {
     Block *dispatch = b.getInsertionBlock();
@@ -576,14 +590,7 @@ void MatrixHostSchedule::emitOwnedTiles(const std::optional<StreamedTile> &strea
 
 LogicalResult materializeMatrixHostSchedule(func::FuncOp fn, bool independentPacking,
                                                MatrixPanelKernel kernel, ArrayRef<PanelParameter> views) {
-  auto *task = findMatrixTask(fn);
-  if (!task)
-    return success();
-  Block &body = task->getRegion(0).front();
-  if (!body.front().hasAttr("cpu.implementation") ||
-      !body.getOps<HostSchedule>().empty())
-    return success();
-  MatrixHostSchedule schedule(fn, task, views);
+  MatrixHostSchedule schedule(fn, findMatrixTask(fn), views);
   return schedule.build(independentPacking, kernel);
 }
 

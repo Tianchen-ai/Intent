@@ -407,7 +407,7 @@ void materializeLanePanel(OpBuilder &b, Operation &domain,
   else
     panel.simdFma();
   b.setInsertionPointToEnd(&body);
-  b.create<BoundPanelYield>(panel.loc, ValueRange{});
+  b.create<end>(panel.loc);
 }
 
 } // namespace intentdsl::cpu

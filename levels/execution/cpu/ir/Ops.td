@@ -4,7 +4,8 @@ include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 def Cpu_Dialect : Dialect {
   let name = "cpu";
-  let dependentDialects = ["::mlir::linalg::LinalgDialect", "::mlir::affine::AffineDialect",
+  let dependentDialects = ["::mlir::bufferization::BufferizationDialect", "::mlir::tensor::TensorDialect",
+                           "::mlir::linalg::LinalgDialect", "::mlir::affine::AffineDialect",
                            "::mlir::LLVM::LLVMDialect", "::mlir::emitc::EmitCDialect"];
   let cppNamespace = "::intentdsl::cpu";
   let useDefaultAttributePrinterParser = 1;
@@ -44,6 +45,7 @@ def CPU_LaneVectorOp : Inst<"lane_vector", [Pure]> {
   let hasVerifier = 1;
 }
 def PanelProgram : Op<Cpu_Dialect, "panel_program", [SingleBlock, RecursiveMemoryEffects]> {
+  let description = [{Groups author matrix domains before the CPU engine and its panel layout are selected.}];
   let regions = (region SizedRegion<1>:$body);
 }
 def Cpu_end : Inst<"end", [Pure, Terminator]> {
@@ -110,7 +112,6 @@ def Cpu_HostContinueIf : Inst<"host_continue_if"> {
   let arguments = (ins I1:$condition);
 }
 def Cpu_PanelWorkspaceAcquire : Inst<"panel_workspace_acquire"> {
-  let description = [{Acquires a reusable host workspace slot and carries the cleanup contract for failed allocations.}];
   let description = [{The host runtime leases a numbered workspace per call or
     per worker. If allocation fails it releases the earlier leases in cleanup order.}];
   let arguments = (ins Index:$count, Variadic<AnyTypeOf<[AnyMemRef, Index]>>:$cleanup, TypeAttr:$element,
@@ -158,6 +159,7 @@ def Cpu_PackDot4Quad : Inst<"pack_dot4_quad"> {
                        DenseI64ArrayAttr:$strides);
 }
 def Cpu_PanelEncoding : AttrDef<Cpu_Dialect, "PanelEncoding"> {
+  let description = [{Preserves the logical owner axes of dynamic row and column values across tensor operations.}];
   let mnemonic = "panel_encoding";
   let parameters = (ins "::mlir::DenseI64ArrayAttr":$axes);
   let assemblyFormat = "`<` struct(params) `>`";
@@ -197,9 +199,6 @@ def Cpu_BoundPanel : Inst<"bound_panel", [SingleBlock, IsolatedFromAbove]> {
   let description = [{Binds engine parameters and logical axes for the separately compiled panel entry point.}];
   let arguments = (ins ArrayAttr:$axes);
   let regions = (region SizedRegion<1>:$body);
-}
-def Cpu_BoundPanelYield : Inst<"bound_panel_yield", [Pure, Terminator]> {
-  let arguments = (ins Variadic<AnyType>:$results);
 }
 def Cpu_MatrixExecutable : Inst<"matrix_executable", [SingleBlock]> {
   let arguments = (ins DenseI64ArrayAttr:$extents, DenseI64ArrayAttr:$tile,

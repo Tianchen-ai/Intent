@@ -41,7 +41,7 @@ struct PackingLoop : mlir::OpConversionPattern<mlir::scf::ForOp> {
   mlir::LogicalResult matchAndRewrite(
       mlir::scf::ForOp op, OpAdaptor args,
       mlir::ConversionPatternRewriter &rw) const override {
-    if (!op->hasAttr("cpu.host_packing"))
+    if (!op->template getParentOfType<typename Target::Host>())
       return mlir::failure();
     if (!op.getInitArgs().empty())
       return rw.notifyMatchFailure(op, "packing loop has iteration arguments");
@@ -58,7 +58,7 @@ struct PackingGuard : mlir::OpConversionPattern<mlir::scf::IfOp> {
   mlir::LogicalResult matchAndRewrite(
       mlir::scf::IfOp op, OpAdaptor args,
       mlir::ConversionPatternRewriter &rw) const override {
-    if (!op->hasAttr("cpu.host_packing"))
+    if (!op->template getParentOfType<typename Target::Host>())
       return mlir::failure();
     if (!op.getElseRegion().empty() || op.getNumResults())
       return rw.notifyMatchFailure(op, "packing guard has an else arm or results");

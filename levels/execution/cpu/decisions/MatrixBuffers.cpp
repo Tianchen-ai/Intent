@@ -162,8 +162,6 @@ void PanelPacking::emitPrep(ValueRange operands, StringRef prepKind,
                 1310720 / std::max<int64_t>(1, clampCount(K, nr, 4)), 1, 4)));
     }
   }
-  if (hasPanelLoop(prepKind))
-    buildPanelLoop(prep, M, K, nr, tiles);
   rw.create<join>(loc, prep.getCompletion());
 }
 

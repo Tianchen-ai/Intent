@@ -76,13 +76,11 @@ void HostBuilder::enter(Block *bb) { b.setInsertionPoint(bb->getTerminator()); }
 
 Block *HostBuilder::guard(Value cond) {
   auto branch = b.create<scf::IfOp>(loc, cond, /*withElseRegion=*/false);
-  branch->setAttr("cpu.host_packing", b.getUnitAttr());
   return &branch.getThenRegion().front();
 }
 
 Block *HostBuilder::loop(Value lb, Value ub, Value step) {
   auto loop = b.create<scf::ForOp>(loc, lb, ub, step);
-  loop->setAttr("cpu.host_packing", b.getUnitAttr());
   return loop.getBody();
 }
 

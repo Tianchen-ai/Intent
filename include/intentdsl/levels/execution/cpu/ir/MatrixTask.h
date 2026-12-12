@@ -113,7 +113,7 @@ struct MatrixMachine {
 };
 MatrixPanelKernel bindMatrixPanelKernel(mlir::Operation &domain, const MatrixMachine *);
 void schedulePanelMaps(mlir::func::FuncOp fn);
-void materializePanelPreparations(mlir::func::FuncOp fn, bool zeroTailSpan);
+mlir::LogicalResult materializePanelPreparations(mlir::func::FuncOp fn, bool zeroTailSpan);
 llvm::SmallVector<mlir::Value> panelMapCut(mlir::Operation &prep);
 mlir::Operation *findMatrixTask(mlir::func::FuncOp);
 bool matrixTask(mlir::func::FuncOp);

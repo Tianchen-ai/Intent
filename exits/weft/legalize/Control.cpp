@@ -23,7 +23,7 @@ struct For : OpConversionPattern<scf::ForOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(scf::ForOp op, OpAdaptor a,
                                 ConversionPatternRewriter &rw) const override {
-    if (op->hasAttr("cpu.host_packing") || op->hasAttr("cpu.host_worksharing"))
+    if (op->getParentOfType<HostFnOp>() || op->hasAttr("cpu.host_worksharing"))
       return failure();
     auto kernel = op->getParentOfType<TaskKernelOp>();
     bool matrix = kernel && kernel.getSourceKind() == static_cast<uint32_t>(TaskSource::MatrixPanel);
@@ -61,7 +61,7 @@ struct If : OpConversionPattern<scf::IfOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(scf::IfOp op, OpAdaptor a,
                                 ConversionPatternRewriter &rw) const override {
-    if (op->hasAttr("cpu.host_packing"))
+    if (op->getParentOfType<HostFnOp>())
       return failure();
     auto branch = rw.create<TaskIfOp>(op.getLoc(), op.getResultTypes(),
                                       a.getCondition());

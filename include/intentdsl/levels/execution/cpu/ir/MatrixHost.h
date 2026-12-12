@@ -50,10 +50,7 @@ mlir::Value convertMatrixElement(mlir::OpBuilder &, mlir::Location, mlir::Value,
 void materializeLanePanel(mlir::OpBuilder &, mlir::Operation &domain,
                           llvm::ArrayRef<PanelParameter>, mlir::Block &body);
 void bindMatrixBody(mlir::OpBuilder &, mlir::Region &, mlir::ValueRange args);
-void invokePanel(mlir::OpBuilder &, mlir::Location, mlir::ValueRange views,
-                 mlir::Value rows, mlir::Value columns,
-                 llvm::ArrayRef<int64_t> strides = {},
-                 mlir::Value brgemm = {}, mlir::Value scratch = {});
+
 mlir::LogicalResult materializeMatrixHostSchedule(mlir::func::FuncOp,
                                                    bool independentPacking,
                                                    MatrixPanelKernel, llvm::ArrayRef<PanelParameter>);
@@ -153,9 +150,6 @@ struct PanelHost {
   void decodeMx8(bool standaloneTeam, bool more, mlir::Value workers,
                  int64_t m, int64_t n);
   void packSignedDot4(mlir::Operation &domain);
-  mlir::LogicalResult pack(
-      llvm::function_ref<
-          mlir::Block *(llvm::function_ref<mlir::Value()>, bool, bool)> outer);
 
 private:
   mlir::Value input(unsigned i) const;

@@ -35,10 +35,7 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 using namespace mlir;
 using intentdsl::wefthost::formatWeftAbiDtype;
-using intentdsl::wefthost::formatWeftCarrier;
-using intentdsl::wefthost::makeWeftConstAttr;
 using intentdsl::wefthost::MatrixProgramOp;
-using intentdsl::wefthost::parseWeftScalar;
 using intentdsl::wefthost::TaskAssumeOp;
 using intentdsl::wefthost::TaskBinaryOp;
 using intentdsl::wefthost::TaskCastOp;
@@ -46,7 +43,6 @@ using intentdsl::wefthost::TaskCommitOp;
 using intentdsl::wefthost::TaskCompareOp;
 using intentdsl::wefthost::TaskConstOp;
 using intentdsl::wefthost::TaskNewOp;
-using intentdsl::wefthost::TaskSliceOp;
 using intentdsl::wefthost::TaskSource;
 using intentdsl::wefthost::WeftType;
 using intentdsl::wefthost::WeftTypeKind;

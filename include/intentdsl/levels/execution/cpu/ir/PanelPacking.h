@@ -5,8 +5,6 @@
 namespace intentdsl::cpu {
 void materializeHostPreparations(mlir::func::FuncOp, bool standaloneTeam);
 bool hasPanelLoop(llvm::StringRef kind);
-void buildPanelLoop(mlir::Operation *prep, int64_t m, int64_t k,
-                    int64_t panelColumns, int64_t columnPanels);
 
 mlir::LogicalResult inlinePanelLoop(mlir::OpBuilder &, mlir::Operation &prep,
                                     mlir::ValueRange sources, mlir::Value dest,

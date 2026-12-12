@@ -74,7 +74,7 @@ LogicalResult tileRegisterContraction(
         loc, rowType, out, ValueRange{row, first}, zero, ArrayRef<bool>{true});
     publishRow(rw, row, value);
   }
-  rw.create<BoundPanelYield>(loc, ValueRange{});
+  rw.create<end>(loc);
 
   rw.setInsertionPoint(dot);
   // No data is placed between complete K blocks. Tile their joint interval

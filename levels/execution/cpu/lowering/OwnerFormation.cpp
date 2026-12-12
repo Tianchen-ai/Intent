@@ -1,3 +1,4 @@
+#include "mlir/Dialect/Tensor/IR/TensorTilingInterfaceImpl.h"
 #include "compilerinfra/Assembly.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/Dialect.h"
@@ -63,6 +64,7 @@ compilerinfra::DialectGate registerPanelFormation(compilerinfra::Unit &unit) {
   unit.dialects = [registerCpu = std::move(unit.dialects)](mlir::DialectRegistry &r) {
     registerCpu(r);
     mlir::linalg::registerTilingInterfaceExternalModels(r);
+    mlir::tensor::registerTilingInterfaceExternalModelsForPackUnPackOps(r);
   };
   auto gate = registerFormation<
       FormOwnerOp<kir::PanelProgram, cpu::PanelProgram>,

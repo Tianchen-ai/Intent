@@ -486,7 +486,7 @@ void materializeSoftwarePanel(OpBuilder &b, Location loc, Block &body,
     for (auto [r, acc] : llvm::zip_equal(rowCoordinates, reduction.results))
       write(b, acc, r, {});
   });
-  b.create<BoundPanelYield>(loc, ValueRange{});
+  b.create<end>(loc);
 }
 } // namespace
 
@@ -591,7 +591,7 @@ static LogicalResult materializeMatrixPanelEngines(func::FuncOp fn,
     return panelCarrier(output, element);
   });
   b.create<bufferization::MaterializeInDestinationOp>(loc, Type{}, converted, parameters.back(), false, true);
-  b.create<BoundPanelYield>(loc, ValueRange{});
+  b.create<end>(loc);
   return success();
 }
 
@@ -599,8 +599,7 @@ void bindMatrixBody(
     OpBuilder &b, Region &region, ValueRange arguments) {
   Block &body = region.front();
   IRMapping mapping;
-  for (auto [parameter, actual] : llvm::zip_equal(body.getArguments(), arguments))
-    mapping.map(parameter, actual);
+  mapping.map(body.getArguments(), arguments);
   for (Operation &op : body.without_terminator()) {
     b.clone(op, mapping);
   }
@@ -618,7 +617,8 @@ LogicalResult materializeMatrixSchedule(func::FuncOp fn, const MatrixMachine *ma
   OpBuilder builder(taskBody.getTerminator());
   PanelViews views{fn, domain, builder};
   bool independentPacking = matrix && matrix->independentPackingTeams;
-  materializePanelPreparations(fn, matrix && matrix->useStreamTailSpan);
+  if (failed(materializePanelPreparations(fn, matrix && matrix->useStreamTailSpan)))
+    return failure();
   materializeHostPreparations(fn, independentPacking);
   if (failed(views.plan(kernel)) ||
       failed(materializeMatrixPanelEngines(fn, kernel, views.params)))
@@ -671,17 +671,6 @@ void addMatrixHostRequirements(OperationState &state, MatrixExecutable executabl
                          "uses_u16_pack_transpose", "uses_minimumf", "quant_formats"})
     if (Attribute attr = executable->getAttr(name))
       state.addAttribute(name, attr);
-}
-
-void invokePanel(OpBuilder &b, Location loc, ValueRange views, Value rows,
-                 Value columns, ArrayRef<int64_t> strides, Value brgemm,
-                 Value scratch) {
-  SmallVector<Value> args(views);
-  args.append({rows, columns});
-  if (brgemm)
-    args.append({brgemm, scratch});
-  b.create<PanelInvoke>(loc, args, b.getI64IntegerAttr(views.size()),
-                         b.getDenseI64ArrayAttr(strides), b.getBoolAttr(bool(brgemm)));
 }
 
 Value PanelAddressBindings::bind(OpBuilder &b, const PanelParameter &view, unsigned slot) const {
@@ -1094,34 +1083,5 @@ void PanelHost::mappedWindow(Block *group, DenseI64ArrayAttr outputShape,
   auto element = cast<MemRefType>(dest.getType()).getElementType();
   Value value = convertMatrixElement(b, loc, mapping.lookup(term->getOperand(0)), element);
   b.create<memref::StoreOp>(loc, value, dest, ValueRange{offset});
-}
-LogicalResult PanelHost::pack(
-    llvm::function_ref<Block *(llvm::function_ref<Value()>, bool, bool)> outer) {
-  auto kind = prep.getAttrOfType<StringAttr>("kind").getValue();
-  bool vnni = kind == "pack-vnni";
-  SmallVector<Value> bounds = {Value{}, zero,  one,         rows,
-                               columns, depth, tileColumns, columnTiles};
-  if (vnni) {
-    auto word = prep.getAttrOfType<IntegerAttr>("k_block").getInt();
-    bounds.push_back(host.index(llvm::alignTo(k, word)));
-    bounds.push_back(host.index(k / word * word));
-    bounds.push_back(host.index(word));
-  }
-  bool separateTeam = prep.hasAttr("cpu.pack_separate_team");
-  auto count = [&]() {
-    if (kind == "decode-quant-block-rhs")
-      return columnTiles;
-    if (kind == "decode-quant-block-lhs" || separateTeam)
-      return rows;
-    return host.index(
-        prep.getAttrOfType<IntegerAttr>("cpu.pack_iterations").getInt());
-  };
-  auto *block = outer(count, vnni, separateTeam);
-  host.enter(block);
-  bounds[0] = block->getArgument(0);
-  SmallVector<Value> sources;
-  for (unsigned i = 0; i + 1 < prep.getNumOperands(); ++i)
-    sources.push_back(input(i));
-  return inlinePanelLoop(b, prep, sources, dest, bounds);
 }
 } // namespace intentdsl::cpu

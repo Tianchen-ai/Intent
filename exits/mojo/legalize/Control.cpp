@@ -14,7 +14,7 @@ struct Conditional : OpConversionPattern<scf::IfOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(scf::IfOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
-    if (op->hasAttr("cpu.host_packing"))
+    if (op->getParentOfType<MojoHostFn>())
       return failure();
     auto loc = op.getLoc();
     SmallVector<Value> slots;
@@ -55,7 +55,7 @@ struct ForRange : OpConversionPattern<scf::ForOp> {
 
   LogicalResult matchAndRewrite(scf::ForOp op, OpAdaptor a,
                                 ConversionPatternRewriter &rw) const override {
-    if (op->hasAttr("cpu.host_packing") || op->hasAttr("cpu.host_worksharing"))
+    if (op->getParentOfType<MojoHostFn>() || op->hasAttr("cpu.host_worksharing"))
       return failure();
     auto loc = op.getLoc();
     SmallVector<Value> slots;

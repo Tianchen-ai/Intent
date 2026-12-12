@@ -6,7 +6,12 @@
 #include "intentdsl/levels/execution/cpu/ir/Ops.h"
 #include "intentdsl/levels/algorithm/kir/ir/Storage.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Interfaces/TilingInterface.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
@@ -55,27 +60,16 @@ struct PackingLoop {
     return fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(), "cpu.strides");
   }
 
-  Block *makeFor(Value lo, Value hi, Value step, bool simd = false) {
-    auto loop = b.create<scf::ForOp>(loc, lo, hi, step);
-    if (simd)
-      loop->setAttr("cpu.vectorize", b.getUnitAttr());
-    return loop.getBody();
-  }
-
-  Block *makeIf(Value condition) {
-    return &b.create<scf::IfOp>(loc, condition, false).getThenRegion().front();
-  }
-
-  void build();
+  LogicalResult build();
   void decode();
   void gatherRows();
   void copyLine(Value dst, Value src, Value count, int64_t stride, Type output);
   void widenRows();
   void packColumns();
-  void interleaveColumns();
+  LogicalResult interleaveColumns();
 };
 
-void PackingLoop::build() {
+LogicalResult PackingLoop::build() {
   if (!stream) {
     auto banks = pop->getAttrOfType<IntegerAttr>("cpu.banks");
     int64_t iterations = indexed ? (decodeRight ? ncStatic : M)
@@ -92,7 +86,7 @@ void PackingLoop::build() {
       pop->setAttr("cpu.parallel_pack", b.getUnitAttr());
   }
   // The caller supplies invariant bounds and its worksharing ordinal.
-  for (unsigned i = 0; i < (kind == "pack-vnni" ? 11u : 8u); ++i)
+  for (unsigned i = 0; i < 8; ++i)
     body.addArgument(b.getIndexType(), loc);
   b.setInsertionPointToEnd(&body);
   b.create<end>(loc);
@@ -105,18 +99,24 @@ void PackingLoop::build() {
   K_v = body.getArgument(5);
   nr_v = body.getArgument(6);
   nc_v = body.getArgument(7);
-  if (decodeLeft || decodeRight)
-    return decode();
-  if (gather)
-    return gatherRows();
+  if (gather) {
+    gatherRows();
+    return success();
+  }
+  if (decodeLeft || decodeRight) {
+    decode();
+    return success();
+  }
   kAxis = pop->getAttrOfType<IntegerAttr>(lhs ? "lhs_k" : "rhs_k").getInt();
   batchAxis = pop->getAttrOfType<IntegerAttr>(lhs ? "lhs_batch" : "rhs_batch").getInt();
   freeAxis = pop->getAttrOfType<IntegerAttr>("cpu.free_axis").getInt();
-  if (lhs)
-    return widenRows();
   if (kind == "pack-vnni")
     return interleaveColumns();
-  packColumns();
+  if (lhs)
+    widenRows();
+  else
+    packColumns();
+  return success();
 }
 
 void PackingLoop::decode() {
@@ -168,7 +168,7 @@ void PackingLoop::gatherRows() {
   if (wide) {
     Value src = host.address(u16Ty, true, source, host.mul(row, host.index(st[1 - ak])));
     Value dst = host.address(f32Ty, false, dstBuf, host.mul(ordinal, K_v));
-    auto *loop = makeFor(z0, K_v, c1);
+    auto *loop = host.loop(z0, K_v, c1);
     host.enter(loop);
     Value k = loop->getArgument(0);
     host.element(f32Ty, dst, k,
@@ -181,7 +181,7 @@ void PackingLoop::gatherRows() {
     if (st[ak] == 1) {
       host.span("memcpy", {dst, src, K_v}, bytes);
     } else {
-      auto *loop = makeFor(z0, K_v, c1);
+      auto *loop = host.loop(z0, K_v, c1);
       host.enter(loop);
       Value k = loop->getArgument(0);
       host.call("memcpy", {host.cPointer(host.address(u8Ty, false, dst, host.mul(k, host.index(bytes)))),
@@ -200,7 +200,7 @@ void PackingLoop::copyLine(Value dst, Value src, Value count, int64_t stride, Ty
     return;
   }
   OpBuilder::InsertionGuard guard(b);
-  auto *loop = makeFor(z0, count, c1);
+  auto *loop = host.loop(z0, count, c1);
   host.enter(loop);
   Value lane = loop->getArgument(0);
   host.element(output, dst, lane, elem, src, host.mul(lane, host.index(stride)));
@@ -210,7 +210,7 @@ void PackingLoop::widenRows() {
   Value row, out, batch = z0;
   if (stream) {
     // The stream covers [ordinal, ordinal + M_v) in the source.
-    auto *loop = makeFor(z0, M_v, c1);
+    auto *loop = host.loop(z0, M_v, c1);
     host.enter(loop);
     out = loop->getArgument(0);
     row = host.add(ordinal, out);
@@ -230,7 +230,7 @@ void PackingLoop::packColumns() {
   Value local = ordinal, tile = z0;
   Value batch = z0;
   if (stream) {
-    auto *loop = makeFor(ordinal, M_v, c1);
+    auto *loop = host.loop(ordinal, M_v, c1);
     host.enter(loop);
     tile = loop->getArgument(0);
     local = host.sub(tile, ordinal);
@@ -256,119 +256,125 @@ void PackingLoop::packColumns() {
     host.span(callee, {dst, src, K_v, valid, nr_v, host.index(columnStride)}, bytes);
     return;
   }
-  auto *depth = makeFor(z0, K_v, c1);
+  auto *depth = host.loop(z0, K_v, c1);
   host.enter(depth);
   Value k = depth->getArgument(0);
   Value src = host.address(elem, true, source, host.add(origin, host.mul(k, host.index(depthStride))));
   Value row = host.address(output, false, dst, host.mul(k, nr_v));
   copyLine(row, src, valid, columnStride, output);
   if (stream && !zeroTailSpan) {
-    auto *padding = makeFor(valid, nr_v, c1);
+    auto *padding = host.loop(valid, nr_v, c1);
     host.enter(padding);
     Value at = host.address(output, false, row, padding->getArgument(0));
     b.create<LLVM::StoreOp>(loc, host.zeroF32(), at);
   } else {
-    host.enter(makeIf(host.cmp(arith::CmpIPredicate::slt, valid, nr_v)));
+    host.enter(host.guard(host.cmp(arith::CmpIPredicate::slt, valid, nr_v)));
     Value tail = host.address(output, false, row, valid);
     host.span("memset", {tail, host.sub(nr_v, valid)}, output.getIntOrFloatBitWidth() / 8);
   }
 }
 
-void PackingLoop::interleaveColumns() {
-  int64_t bk = kAxis, bn = freeAxis, bb = batchAxis;
-  Type packElemTy = bytes == 1 ? u8Ty : u16Ty;
-  int64_t kBlk = pop->getAttrOfType<IntegerAttr>("k_block").getInt();
-  int64_t kPad = llvm::alignTo(K, kBlk);
-  Value kPadV = body.getArgument(8), kFullV = body.getArgument(9),
-        kBlkV = body.getArgument(10);
-  Value pIv = ordinal;
-  Value gV = ncStatic ? host.div(pIv, nc_v) : z0;
-  Value cV = ncStatic ? host.mul(host.rem(pIv, nc_v), nr_v) : z0;
-  Value validV = host.min(host.sub(N_v, cV), nr_v);
-  Value outPtr =
-      host.address(packElemTy, false, dstBuf, host.mul(pIv, host.index(kPad * nr)));
-  {
-    Block *zIf = makeIf(host.bitOr(host.cmp(arith::CmpIPredicate::slt, validV, nr_v),
-                            host.cmp(arith::CmpIPredicate::sgt, kPadV, K_v)));
-    host.enter(zIf);
-    host.span("memset", {outPtr, host.index(kPad * nr)}, bytes);
-  }
+LogicalResult PackingLoop::interleaveColumns() {
+  auto groupSize = pop->getAttrOfType<IntegerAttr>("k_block");
+  if (!groupSize || groupSize.getInt() <= 0 || groupSize.getInt() * bytes != 4)
+    return pop->emitOpError("expected a four-byte VNNI reduction group");
+  int64_t word = groupSize.getInt();
+  int64_t groups = llvm::divideCeil(K, word), pitch = groups * word * nr;
+  Type storage = bytes == 1 ? u8Ty : u16Ty;
+  Value bank = ncStatic ? host.div(ordinal, nc_v) : z0;
+  Value first = ncStatic ? host.mul(host.rem(ordinal, nc_v), nr_v) : z0;
+  Value columns = host.min(host.sub(N_v, first), nr_v);
+  Value srcOffset = host.add(host.mul(bank, host.index(batchAxis < 0 ? 0 : st[batchAxis])),
+                             host.mul(first, host.index(st[freeAxis])));
+  Value dst = host.address(storage, false, dstBuf, host.mul(ordinal, host.index(pitch)));
+  Value pad = K % word ? host.boolean(true) : host.cmp(arith::CmpIPredicate::slt, columns, nr_v);
+  host.enter(host.guard(pad));
+  host.span("memset", {dst, host.index(pitch)}, bytes);
   host.enter(&body);
-  if (auto srcTile = pop->getAttrOfType<IntegerAttr>("source_k_tile");
-      srcTile && srcTile.getInt() > 0) {
-    int64_t tWidth = srcTile.getInt();
-    Value srcPtr = host.address(packElemTy, true, source,
-                           host.add(host.mul(gV, host.index(bb < 0 ? 0 : st[bb])),
-                                host.mul(cV, host.index(st[bn]))));
-    Block *ktBb = makeFor(z0, kFullV, host.index(tWidth));
-    host.enter(ktBb);
-    Value ktIv = ktBb->getArgument(0);
-    Block *jBb = makeFor(z0, validV, c1);
-    host.enter(jBb);
-    Value jIv = jBb->getArgument(0);
-    Block *kBb =
-        makeFor(ktIv, host.min(kFullV, host.add(ktIv, host.index(tWidth))), kBlkV);
-    host.enter(kBb);
-    Value kIv = kBb->getArgument(0);
-    Value dstOff = host.mul(host.add(host.mul(host.div(kIv, kBlkV), nr_v), jIv), kBlkV);
-    Value srcOff = host.add(host.mul(jIv, host.index(st[bn])), kIv);
-    host.call("memcpy", {host.cPointer(host.address(packElemTy, false, outPtr, dstOff)),
-                         host.cPointer(host.address(packElemTy, true, srcPtr, srcOff)), host.index(4)});
+
+  // Pack [K, live columns] into [K group, live columns, word]. The
+  // allocated destination has a full panel pitch even at the last column.
+  auto sourceView = b.create<memref::ReinterpretCastOp>(
+      loc, source, OpFoldResult(srcOffset), ArrayRef<OpFoldResult>{b.getIndexAttr(K), columns},
+      ArrayRef<OpFoldResult>{b.getIndexAttr(st[kAxis]), b.getIndexAttr(st[freeAxis])});
+  auto sourceType = RankedTensorType::get({K, ShapedType::kDynamic}, elem);
+  auto tensor = b.create<bufferization::ToTensorOp>(loc, sourceType, sourceView);
+  auto layout = tensor::PackOp::createDestinationTensor(b, loc, tensor, {b.getIndexAttr(word)}, {0}, {});
+  Value zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(elem));
+  auto pack = b.create<tensor::PackOp>(loc, tensor, layout, ArrayRef<int64_t>{0},
+                                       ArrayRef<OpFoldResult>{b.getIndexAttr(word)}, zero);
+  auto interface = cast<TilingInterface>(pack.getOperation());
+  auto point = [&](Value group, Value col, bool contiguous, bool partial) -> LogicalResult {
+    auto tile = interface.getTiledImplementation(b, {group, col},
+                                                 {b.getIndexAttr(1), b.getIndexAttr(1)});
+    if (failed(tile))
+      return pack.emitOpError("cannot project a packed reduction group");
+    auto slice = cast<tensor::PackOp>(tile->tiledOps.front());
+    auto in = slice.getSource().getDefiningOp<tensor::ExtractSliceOp>();
+    auto out = slice.getDest().getDefiningOp<tensor::ExtractSliceOp>();
+    auto index = [&](OpFoldResult v) { return getValueOrCreateConstantIndexOp(b, loc, v); };
+    auto x = in.getMixedOffsets(), y = out.getMixedOffsets();
+    Value srcIndex = host.add(srcOffset, host.add(host.mul(index(x[0]), host.index(st[kAxis])),
+                                                   host.mul(index(x[1]), host.index(st[freeAxis]))));
+    Value dstIndex = host.mul(host.add(host.mul(index(y[0]), nr_v), index(y[1])), host.index(word));
+    Value src = host.address(storage, true, source, srcIndex);
+    Value target = host.address(storage, false, dst, dstIndex);
+    if (contiguous) {
+      host.span("memcpy", {target, src, host.index(word)}, bytes);
+    } else {
+      Value count = partial ? index(in.getMixedSizes()[0]) : host.index(word);
+      host.enter(host.loop(z0, count, c1));
+      Value lane = b.getInsertionBlock()->getArgument(0);
+      host.element(storage, target, lane, storage, src, host.mul(lane, host.index(st[kAxis])));
+    }
+    return success();
+  };
+  Value groupCount = host.index(K / word);
+  if (auto selected = pop->getAttrOfType<IntegerAttr>("source_k_tile");
+      selected && selected.getInt() > 0) {
+    if (st[kAxis] != 1 || selected.getInt() % word)
+      return pop->emitOpError("a source tile must contain whole contiguous reduction groups");
+    int64_t block = selected.getInt() / word;
+    host.enter(host.loop(z0, groupCount, host.index(block)));
+    Value start = b.getInsertionBlock()->getArgument(0);
+    host.enter(host.loop(z0, columns, c1));
+    Value col = b.getInsertionBlock()->getArgument(0);
+    host.enter(host.loop(start, host.min(groupCount, host.add(start, host.index(block))), c1));
+    if (failed(point(b.getInsertionBlock()->getArgument(0), col, true, false)))
+      return failure();
   } else {
-    Block *kbBb = makeFor(z0, kFullV, kBlkV);
-    host.enter(kbBb);
-    Value kbIv = kbBb->getArgument(0);
-    Value basePtr = host.address(packElemTy, true, source,
-                            host.add(host.add(host.mul(gV, host.index(bb < 0 ? 0 : st[bb])),
-                                      host.mul(cV, host.index(st[bn]))),
-                                 host.mul(kbIv, host.index(st[bk]))));
-    Value dstKPtr = host.address(packElemTy, false, outPtr,
-                            host.mul(host.div(kbIv, kBlkV), host.index(nr * kBlk)));
-    Block *jBb = makeFor(z0, validV, c1, true);
-    host.enter(jBb);
-    Value jIv = jBb->getArgument(0);
-    Block *lBb = makeFor(z0, kBlkV, c1);
-    host.enter(lBb);
-    Value laneIv = lBb->getArgument(0);
-    host.element(packElemTy, dstKPtr, host.add(host.mul(jIv, kBlkV), laneIv),
-                 packElemTy, basePtr, host.add(host.mul(jIv, host.index(st[bn])), host.mul(laneIv, host.index(st[bk]))));
+    host.enter(host.loop(z0, groupCount, c1));
+    Value group = b.getInsertionBlock()->getArgument(0);
+    Block *loop = host.loop(z0, columns, c1);
+    loop->getParentOp()->setAttr("cpu.vectorize", b.getUnitAttr());
+    host.enter(loop);
+    if (failed(point(group, b.getInsertionBlock()->getArgument(0), false, false)))
+      return failure();
   }
-  host.enter(&body);
-  {
-    Block *kbTail = makeFor(kFullV, K_v, kBlkV);
-    host.enter(kbTail);
-    Value kbIv = kbTail->getArgument(0);
-    Value basePtr = host.address(packElemTy, true, source,
-                            host.add(host.add(host.mul(gV, host.index(bb < 0 ? 0 : st[bb])),
-                                      host.mul(cV, host.index(st[bn]))),
-                                 host.mul(kbIv, host.index(st[bk]))));
-    Block *jBb = makeFor(z0, validV, c1);
-    host.enter(jBb);
-    Value jIv = jBb->getArgument(0);
-    Block *lBb = makeFor(z0, kBlkV, c1);
-    host.enter(lBb);
-    Value laneIv = lBb->getArgument(0);
-    Block *inIf =
-        makeIf(host.cmp(arith::CmpIPredicate::slt, host.add(kbIv, laneIv), K_v));
-    host.enter(inIf);
-    Value dstIdx = host.add(
-        host.add(host.mul(host.div(kbIv, kBlkV), host.index(nr * kBlk)), host.mul(jIv, kBlkV)),
-        laneIv);
-    host.element(packElemTy, outPtr, dstIdx,
-                 packElemTy, basePtr, host.add(host.mul(jIv, host.index(st[bn])), host.mul(laneIv, host.index(st[bk]))));
+  if (K % word) {
+    host.enter(&body);
+    host.enter(host.loop(z0, columns, c1));
+    if (failed(point(groupCount, b.getInsertionBlock()->getArgument(0), false, true)))
+      return failure();
   }
+  // This region captures source buffers. Keep newly materialized constants
+  // inside it when lowering the affine offsets returned by tensor.pack.
+  RewritePatternSet patterns(b.getContext());
+  populateAffineToStdConversionPatterns(patterns);
+  tensor::DimOp::getCanonicalizationPatterns(patterns, b.getContext());
+  GreedyRewriteConfig config;
+  config.cseConstants = false;
+  config.fold = false;
+  SmallVector<Operation *> ops;
+  body.walk([&](Operation *op) { ops.push_back(op); });
+  return applyOpPatternsGreedily(ops, std::move(patterns), config);
 }
 } // namespace
 
-void buildPanelLoop(Operation *prep, int64_t m, int64_t k, int64_t nr,
-                    int64_t columnPanels) {
-  PackingLoop{prep, m, k, nr, columnPanels, false, false}.build();
-}
-
-void materializePanelPreparations(func::FuncOp fn, bool zeroTailSpan) {
+LogicalResult materializePanelPreparations(func::FuncOp fn, bool zeroTailSpan) {
   auto *task = findMatrixTask(fn);
   if (!task)
-    return;
+    return success();
   auto &domain = task->getRegion(0).front().front();
   bool streamed = domain.hasAttr("cpu.stream_panel_group");
   if (llvm::any_of(fn.getOps<AllocBuffer>(),
@@ -395,12 +401,14 @@ void materializePanelPreparations(func::FuncOp fn, bool zeroTailSpan) {
       prep.erase();
       prep = prepared;
     }
-    if (prep->getRegion(0).empty())
-      buildPanelLoop(prep, extents[0], extents[2], nr, columnPanels);
-    if (stream && prep->getRegion(1).empty())
-      PackingLoop{prep, extents[0], extents[2], nr, columnPanels,
-                  true, zeroTailSpan}.build();
+    for (unsigned i = 0; i < requiredRegions; ++i) {
+      if (prep->getRegion(i).empty() &&
+          failed(PackingLoop{prep, extents[0], extents[2], nr, columnPanels,
+                             i == 1, zeroTailSpan}.build()))
+        return failure();
+    }
   }
+  return success();
 }
 
 void PanelHost::decodeMx8(bool standaloneTeam, bool more, Value workers,
@@ -708,14 +716,8 @@ LogicalResult inlinePanelLoop(OpBuilder &b, Operation &prep, ValueRange sources,
     return prep.emitError("capture is outside the CPU panel inputs");
   Block &body = region.front();
   map.map(body.getArguments(), indices);
-  for (auto &op : body.without_terminator()) {
-    auto *copy = b.clone(op, map);
-    copy->walk([&](Operation *nested) {
-      if (isa<scf::ForOp, scf::IfOp>(nested) &&
-          !nested->hasAttr("cpu.host_worksharing"))
-        nested->setAttr("cpu.host_packing", b.getUnitAttr());
-    });
-  }
+  for (auto &op : body.without_terminator())
+    b.clone(op, map);
   return success();
 }
 } // namespace intentdsl::cpu
