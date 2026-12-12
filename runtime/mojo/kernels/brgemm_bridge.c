@@ -234,7 +234,7 @@ const void *intent_brgemm_get_ex(int64_t M, int64_t N, int64_t K, int64_t lda,
   }
   entry->key = key;
   entry->scratch_bytes = 64;
-  int64_t rows = M % 14 == 0 ? 14 : 8;
+  int64_t rows = M % 14 == 0 ? 14 : 12;
   int blocked = a_dt == 0 && b_dt == 0 && c_dt == 0 && !add_c &&
                 M > rows && M % rows == 0 && N > f32_columns &&
                 N % f32_columns == 0 && K > f32_depth && K % f32_depth == 0;

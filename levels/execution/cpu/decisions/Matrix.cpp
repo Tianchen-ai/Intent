@@ -166,6 +166,10 @@ static llvm::Error checkContractPreconditions(Operation &region,
   if (isBrgemm && g->k <= 0)
     return llvm::createStringError(
         "oneDNN BRGeMM microkernel requires positive reduction extent K > 0");
+  if (impl.densePanelBudget &&
+      (g->grouped || g->routed || g->k <= impl.densePanelBudget / (impl.cols * 4)))
+    return llvm::createStringError(
+        "cache blocking requires a dense F32 panel larger than the private cache budget");
   if (impl.kAlign > 1 && g->k % impl.kAlign != 0)
     return llvm::createStringError(
         "reduction extent K is not a multiple of microkernel K alignment");
