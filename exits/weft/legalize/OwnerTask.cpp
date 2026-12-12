@@ -259,9 +259,9 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
       if (ia != sliceSource.end() && ib != sliceSource.end())
         unionIntDim(ia->second, ib->second);
       else if (ia != sliceSource.end())
-        sliceSource[b] = ia->second;
+        sliceSource.insert({b, ia->second});
       else if (ib != sliceSource.end())
-        sliceSource[a] = ib->second;
+        sliceSource.insert({a, ib->second});
     };
     for (int pass = 0; pass < 2; ++pass) {
       space.walk<WalkOrder::PreOrder>([&](Operation *op) {
