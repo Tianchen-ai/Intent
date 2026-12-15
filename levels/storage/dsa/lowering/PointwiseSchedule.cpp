@@ -1,12 +1,16 @@
 #include "compilerinfra/Contract.h"
 #include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
+#include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/Matchers.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/Support/MathExtras.h"
 #include <numeric>
 
 #include "Dialect.h.inc"
@@ -94,9 +98,597 @@ int64_t f32ScratchTilesFor(Operation &op, const LocalSupply &caps,
   }
   return 0;
 }
-} // namespace
 
-LogicalResult materializePointwiseOwnerSchedule(
+std::pair<Value, Value> divModConst(OpBuilder &at, Location loc, Value x,
+                                    int64_t d) {
+  Value zero = at.create<arith::ConstantIntOp>(loc, 0, 64);
+  if (d <= 1)
+    return {x, zero};
+  if (llvm::isPowerOf2_64(uint64_t(d))) {
+    Value shift =
+        at.create<arith::ConstantIntOp>(loc, llvm::Log2_64(uint64_t(d)), 64);
+    Value mask = at.create<arith::ConstantIntOp>(loc, d - 1, 64);
+    return {at.create<arith::ShRUIOp>(loc, x, shift),
+            at.create<arith::AndIOp>(loc, x, mask)};
+  }
+  Value div = at.create<arith::ConstantIntOp>(loc, d, 64);
+  return {at.create<arith::DivUIOp>(loc, x, div),
+          at.create<arith::RemUIOp>(loc, x, div)};
+}
+
+LogicalResult materializeTransposeSchedule(
+    func::FuncOp fn, const compilerinfra::TargetProfile &profile,
+    RewriterBase &b) {
+  auto &space = fn.front().front();
+  if (space.hasAttr("dsa.product_tile") || space.hasAttr("dsa.key_group") ||
+      space.hasAttr("dsa.cached_row"))
+    return success();
+  auto &owner = space.getRegion(0).front();
+  auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  auto *caps = profile.services.get<LocalSupply>();
+  if (!caps || caps->alignment <= 0 || caps->consumers <= 0 || !axes ||
+      axes.empty() || owner.getNumArguments() != axes.size() ||
+      !llvm::all_of(llvm::enumerate(axes.asArrayRef()),
+                    [](auto e) { return int64_t(e.index()) == e.value(); }))
+    return success();
+
+  scf::ForOp strip;
+  for (Operation &op : owner.without_terminator()) {
+    if (isa<arith::ConstantOp>(op))
+      continue;
+    if (strip || !isa<scf::ForOp>(op))
+      return success();
+    strip = cast<scf::ForOp>(op);
+  }
+  auto nOpt = strip ? getConstantIntValue(strip.getUpperBound()) : std::nullopt;
+  if (!strip || strip.getNumResults() != 0 ||
+      !matchPattern(strip.getLowerBound(), m_Zero()) ||
+      !matchPattern(strip.getStep(), m_One()) || !nOpt || *nOpt <= 1)
+    return success();
+  int64_t n = *nOpt;
+
+  memref::LoadOp read;
+  memref::StoreOp write;
+  for (Operation &op : strip.getBody()->without_terminator()) {
+    if (isa<arith::ConstantOp>(op))
+      continue;
+    if (auto ld = dyn_cast<memref::LoadOp>(op); ld && !read) {
+      read = ld;
+    } else if (auto st = dyn_cast<memref::StoreOp>(op); st && !write) {
+      write = st;
+    } else {
+      return success();
+    }
+  }
+  if (!read || !write || write.getValue() != read.getResult())
+    return success();
+
+  auto srcArg = dyn_cast<BlockArgument>(read.getMemRef());
+  auto dstArg = dyn_cast<BlockArgument>(write.getMemRef());
+  if (!srcArg || !dstArg || srcArg.getOwner() != &fn.front() ||
+      dstArg.getOwner() != &fn.front() || srcArg == dstArg)
+    return success();
+  auto srcGroup = fn.getArgAttrOfType<IntegerAttr>(srcArg.getArgNumber(),
+                                                   "block.alias_group");
+  auto dstGroup = fn.getArgAttrOfType<IntegerAttr>(dstArg.getArgNumber(),
+                                                   "block.alias_group");
+  if (!srcGroup || !dstGroup || srcGroup.getInt() < 0 ||
+      dstGroup.getInt() < 0 || srcGroup == dstGroup)
+    return success();
+
+  size_t k = axes.size(), rank = k + 1;
+  auto srcShape =
+      fn.getArgAttrOfType<DenseI64ArrayAttr>(srcArg.getArgNumber(), "block.shape");
+  auto srcStrides = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+      srcArg.getArgNumber(), "block.strides");
+  auto dstShape =
+      fn.getArgAttrOfType<DenseI64ArrayAttr>(dstArg.getArgNumber(), "block.shape");
+  auto dstStrides = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+      dstArg.getArgNumber(), "block.strides");
+  if (!srcShape || !srcStrides || !dstShape || !dstStrides ||
+      srcShape.size() != rank || srcStrides.size() != rank ||
+      dstShape.size() != rank || dstStrides.size() != rank ||
+      llvm::any_of(srcShape.asArrayRef(), [](int64_t d) { return d <= 0; }) ||
+      llvm::any_of(srcStrides.asArrayRef(), [](int64_t s) { return s <= 0; }) ||
+      llvm::any_of(dstStrides.asArrayRef(), [](int64_t s) { return s <= 0; }))
+    return success();
+  for (size_t d = 0; d + 1 < k; ++d)
+    if (dstShape[d] != srcShape[d])
+      return success();
+  int64_t m = srcShape[k - 1];
+  if (m <= 1 || srcShape[k] != n || dstShape[k - 1] != n || dstShape[k] != m ||
+      srcStrides[k] != 1 || srcStrides[k - 1] < n || dstStrides[k] != 1 ||
+      dstStrides[k - 1] < m ||
+      !hasDisjointOwnerOffsets(dstShape.asArrayRef(), dstStrides.asArrayRef()))
+    return success();
+
+  if (read.getIndices().size() != rank || write.getIndices().size() != rank ||
+      !llvm::equal(read.getIndices().drop_back(), owner.getArguments()) ||
+      read.getIndices().back() != strip.getInductionVar() ||
+      !llvm::equal(write.getIndices().drop_back(2),
+                   owner.getArguments().drop_back()) ||
+      write.getIndices()[k - 1] != strip.getInductionVar() ||
+      write.getIndices()[k] != owner.getArguments().back())
+    return success();
+
+  Type elem = read.getType();
+  if (!elem.isIntOrFloat())
+    return success();
+  unsigned bits = elem.getIntOrFloatBitWidth();
+  if (bits != 8 && bits != 16 && bits != 32)
+    return success();
+  int64_t elemBytes = bits / 8;
+  if (uint64_t(srcStrides[k - 1]) > uint64_t(INT32_MAX) / uint64_t(elemBytes) ||
+      uint64_t(dstStrides[k - 1]) > uint64_t(INT32_MAX) / uint64_t(elemBytes))
+    return success();
+
+  int64_t limit = std::min(caps->capacity, caps->budget);
+  int64_t tile = 64;
+  if (2 * llvm::alignTo(tile * tile * elemBytes, caps->alignment) > limit) {
+    if ((32 * elemBytes) % 64 == 0)
+      tile = 32;
+  }
+  if (2 * llvm::alignTo(tile * tile * elemBytes, caps->alignment) > limit)
+    return success();
+
+  int64_t outerCount = 1;
+  for (size_t d = 0; d + 1 < k; ++d)
+    if (llvm::MulOverflow(outerCount, srcShape[d], outerCount))
+      return success();
+  int64_t rowTiles = llvm::divideCeil(m, tile);
+  int64_t colTiles = llvm::divideCeil(n, tile);
+  int64_t totalJobs = 0;
+  if (llvm::MulOverflow(outerCount, rowTiles, totalJobs) ||
+      llvm::MulOverflow(totalJobs, colTiles, totalJobs) || totalJobs <= 0)
+    return success();
+
+  LocalMemory plan(fn);
+  Location loc = space.getLoc();
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPoint(&space);
+  auto schedule =
+      b.create<OwnerScheduleOp>(loc, totalJobs, 1, caps->consumers, 0, 0);
+  b.createBlock(&schedule.getBody());
+  Type i64 = b.getI64Type();
+  auto range = b.create<ParticipantRangeOp>(loc, i64, i64, i64, false);
+  int64_t tileElems = tile * tile;
+  auto alloc = [&](StringRef name) -> Value {
+    plan.privateBuffer(name, elem, tileElems);
+    auto type =
+        MemRefType::get({tileElems}, elem, AffineMap{}, b.getStringAttr("private"));
+    return b.create<LocalAllocOp>(loc, type, tileElems);
+  };
+  Value srcBuf = alloc("transpose_src");
+  Value dstBuf = alloc("transpose_dst");
+  if ((m % tile) != 0 || (n % tile) != 0) {
+    Value zeroElem = b.create<arith::ConstantOp>(loc, b.getZeroAttr(elem));
+    Value count = b.create<arith::ConstantIntOp>(loc, tileElems, 64);
+    b.create<LocalFillOp>(loc, srcBuf, count, zeroElem);
+    b.create<FenceOp>(loc, FenceScope::Compute);
+  }
+
+  Value lb = b.create<arith::IndexCastOp>(loc, b.getIndexType(), range.getId());
+  Value ub =
+      b.create<arith::IndexCastOp>(loc, b.getIndexType(), range.getLimit());
+  Value step =
+      b.create<arith::IndexCastOp>(loc, b.getIndexType(), range.getStride());
+  auto extType =
+      MemRefType::get({ShapedType::kDynamic}, elem, AffineMap{},
+                      b.getStringAttr("external"));
+  b.create<scf::ForOp>(
+      loc, lb, ub, step, ValueRange{},
+      [&](OpBuilder &at, Location loc, Value iv, ValueRange) {
+        auto number = [&](int64_t v) -> Value {
+          return at.create<arith::ConstantIntOp>(loc, v, 64);
+        };
+        Value job = at.create<arith::IndexCastOp>(loc, i64, iv);
+        auto [rem0, colTile] = divModConst(at, loc, job, colTiles);
+        Value outerIdx = number(0), rowTile = rem0;
+        if (k > 1)
+          std::tie(outerIdx, rowTile) = divModConst(at, loc, rem0, rowTiles);
+        SmallVector<Value> prefixCoords(k - 1);
+        Value remOuter = outerIdx;
+        for (size_t axis = k - 1; axis > 0; --axis) {
+          if (axis == 1) {
+            prefixCoords[0] = remOuter;
+          } else {
+            auto [q, r] = divModConst(at, loc, remOuter, srcShape[axis - 1]);
+            prefixCoords[axis - 1] = r;
+            remOuter = q;
+          }
+        }
+
+        Value tileVal = number(tile), one = number(1);
+        Value r0 = at.create<arith::MulIOp>(loc, rowTile, tileVal);
+        Value c0 = at.create<arith::MulIOp>(loc, colTile, tileVal);
+        Value mr = (m % tile) == 0
+                       ? tileVal
+                       : at.create<arith::MinUIOp>(
+                             loc, at.create<arith::SubIOp>(loc, number(m), r0),
+                             tileVal);
+        Value nc = (n % tile) == 0
+                       ? tileVal
+                       : at.create<arith::MinUIOp>(
+                             loc, at.create<arith::SubIOp>(loc, number(n), c0),
+                             tileVal);
+
+        SmallVector<Value> srcCoords(prefixCoords.begin(), prefixCoords.end());
+        srcCoords.push_back(r0);
+        srcCoords.push_back(c0);
+        SmallVector<Value> srcPitchVals;
+        for (int64_t s : srcStrides.asArrayRef())
+          srcPitchVals.push_back(number(s));
+        Value srcGlobal = at.create<LinearAddressOp>(loc, extType, srcArg,
+                                                     srcCoords, srcPitchVals);
+        at.create<StridedTransferOp>(
+            loc, srcBuf, srcGlobal, nc, tileVal, number(srcStrides[k - 1]),
+            at.create<arith::SubIOp>(loc, mr, one), false);
+        at.create<FenceOp>(loc, FenceScope::Transfer);
+
+        at.create<TransposePanelOp>(loc, dstBuf, srcBuf, tileVal, tileVal);
+        at.create<FenceOp>(loc, FenceScope::Compute);
+
+        SmallVector<Value> dstCoords(prefixCoords.begin(), prefixCoords.end());
+        dstCoords.push_back(c0);
+        dstCoords.push_back(r0);
+        SmallVector<Value> dstPitchVals;
+        for (int64_t s : dstStrides.asArrayRef())
+          dstPitchVals.push_back(number(s));
+        Value dstGlobal = at.create<LinearAddressOp>(loc, extType, dstArg,
+                                                     dstCoords, dstPitchVals);
+        at.create<StridedTransferOp>(
+            loc, dstGlobal, dstBuf, mr, number(dstStrides[k - 1]), tileVal,
+            at.create<arith::SubIOp>(loc, nc, one), false);
+        at.create<FenceOp>(loc, FenceScope::Transfer);
+        at.create<scf::YieldOp>(loc);
+      });
+  b.eraseOp(&space);
+  return plan.bind(fn, true);
+}
+
+LogicalResult materializeIndexedGatherSchedule(
+    func::FuncOp fn, const compilerinfra::TargetProfile &profile,
+    RewriterBase &b) {
+  auto &space = fn.front().front();
+  if (space.hasAttr("dsa.product_tile") || space.hasAttr("dsa.key_group") ||
+      space.hasAttr("dsa.cached_row"))
+    return success();
+  auto &owner = space.getRegion(0).front();
+  auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  auto *caps = profile.services.get<LocalSupply>();
+  if (!caps || caps->alignment <= 0 || caps->consumers <= 0 || !axes ||
+      axes.empty() || owner.getNumArguments() != axes.size() ||
+      !llvm::all_of(llvm::enumerate(axes.asArrayRef()),
+                    [](auto e) { return int64_t(e.index()) == e.value(); }))
+    return success();
+
+  llvm::DenseSet<Value> knownScalars;
+  for (BlockArgument arg : fn.getArguments())
+    if (arg.getType().isIntOrIndex())
+      knownScalars.insert(arg);
+  for (BlockArgument arg : owner.getArguments())
+    knownScalars.insert(arg);
+
+  memref::LoadOp idLoad;
+  SmallVector<Operation *> scalarOps;
+  scf::ForOp strip;
+  for (Operation &op : owner.without_terminator()) {
+    if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      if (strip)
+        return success();
+      strip = loop;
+      continue;
+    }
+    if (strip) {
+      if (!isa<arith::ConstantOp>(op))
+        return success();
+      continue;
+    }
+    if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+      if (idLoad)
+        return success();
+      idLoad = ld;
+      knownScalars.insert(ld.getResult());
+      continue;
+    }
+    if (!isa<arith::ArithDialect>(op.getDialect()) ||
+        !isMemoryEffectFree(&op) || op.getNumResults() != 1 ||
+        !op.getResult(0).getType().isIntOrIndex() ||
+        llvm::any_of(op.getOperands(),
+                     [&](Value v) { return !knownScalars.contains(v); }))
+      return success();
+    knownScalars.insert(op.getResult(0));
+    scalarOps.push_back(&op);
+  }
+  auto widthOpt =
+      strip ? getConstantIntValue(strip.getUpperBound()) : std::nullopt;
+  if (!idLoad || !strip || strip.getNumResults() != 0 ||
+      !matchPattern(strip.getLowerBound(), m_Zero()) ||
+      !matchPattern(strip.getStep(), m_One()) || !widthOpt || *widthOpt < 1)
+    return success();
+  int64_t width = *widthOpt;
+  Type idType = idLoad.getType();
+  if ((!idType.isInteger(32) && !idType.isInteger(64)) ||
+      !llvm::equal(idLoad.getIndices(), owner.getArguments()))
+    return success();
+
+  memref::LoadOp tableLoad;
+  memref::StoreOp outStore;
+  for (Operation &op : strip.getBody()->without_terminator()) {
+    if (isa<arith::ConstantOp>(op))
+      continue;
+    if (auto ld = dyn_cast<memref::LoadOp>(op); ld && !tableLoad) {
+      tableLoad = ld;
+    } else if (auto st = dyn_cast<memref::StoreOp>(op); st && !outStore) {
+      outStore = st;
+    } else {
+      return success();
+    }
+  }
+  if (!tableLoad || !outStore || outStore.getValue() != tableLoad.getResult() ||
+      tableLoad.getIndices().size() != 2 ||
+      tableLoad.getIndices()[1] != strip.getInductionVar() ||
+      !knownScalars.contains(tableLoad.getIndices()[0]))
+    return success();
+  Value rowIndex = tableLoad.getIndices()[0];
+  size_t k = axes.size();
+  if (outStore.getIndices().size() != k + 1 ||
+      !llvm::equal(outStore.getIndices().drop_back(), owner.getArguments()) ||
+      outStore.getIndices().back() != strip.getInductionVar())
+    return success();
+
+  auto idsArg = dyn_cast<BlockArgument>(idLoad.getMemRef());
+  auto tableArg = dyn_cast<BlockArgument>(tableLoad.getMemRef());
+  auto outArg = dyn_cast<BlockArgument>(outStore.getMemRef());
+  if (!idsArg || !tableArg || !outArg || idsArg.getOwner() != &fn.front() ||
+      tableArg.getOwner() != &fn.front() || outArg.getOwner() != &fn.front() ||
+      outArg == idsArg || outArg == tableArg)
+    return success();
+  auto aliasOf = [&](BlockArgument arg) -> std::optional<int64_t> {
+    auto attr = fn.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(),
+                                                 "block.alias_group");
+    if (!attr || attr.getInt() < 0)
+      return {};
+    return attr.getInt();
+  };
+  auto idsGroup = aliasOf(idsArg), tableGroup = aliasOf(tableArg),
+       outGroup = aliasOf(outArg);
+  if (!idsGroup || !tableGroup || !outGroup || *outGroup == *idsGroup ||
+      *outGroup == *tableGroup)
+    return success();
+
+  auto idsShape =
+      fn.getArgAttrOfType<DenseI64ArrayAttr>(idsArg.getArgNumber(), "block.shape");
+  auto idsStrides = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+      idsArg.getArgNumber(), "block.strides");
+  auto tableShape = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+      tableArg.getArgNumber(), "block.shape");
+  auto tableStrides = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+      tableArg.getArgNumber(), "block.strides");
+  auto outShape =
+      fn.getArgAttrOfType<DenseI64ArrayAttr>(outArg.getArgNumber(), "block.shape");
+  auto outStrides = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+      outArg.getArgNumber(), "block.strides");
+  if (!idsShape || !idsStrides || !tableShape || !tableStrides || !outShape ||
+      !outStrides || idsShape.size() != k || idsStrides.size() != k ||
+      tableShape.size() != 2 || tableStrides.size() != 2 ||
+      outShape.size() != k + 1 || outStrides.size() != k + 1 ||
+      llvm::any_of(idsShape.asArrayRef(), [](int64_t d) { return d <= 0; }) ||
+      llvm::any_of(idsStrides.asArrayRef(), [](int64_t s) { return s <= 0; }) ||
+      llvm::any_of(outStrides.asArrayRef(), [](int64_t s) { return s <= 0; }) ||
+      idsStrides[k - 1] != 1 || tableShape[0] <= 0 || tableShape[1] != width ||
+      tableStrides[1] != 1 || tableStrides[0] < width || outShape[k] != width ||
+      outStrides[k] != 1 || outStrides[k - 1] < width ||
+      !hasDisjointOwnerOffsets(outShape.asArrayRef(), outStrides.asArrayRef()))
+    return success();
+  for (size_t d = 0; d < k; ++d)
+    if (outShape[d] != idsShape[d])
+      return success();
+
+  Type elem = tableLoad.getType();
+  if (!elem.isIntOrFloat())
+    return success();
+  unsigned bits = elem.getIntOrFloatBitWidth();
+  if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
+    return success();
+  int64_t elemBytes = bits / 8;
+  if (outStrides[k - 1] != width &&
+      uint64_t(outStrides[k - 1]) > uint64_t(INT32_MAX) / uint64_t(elemBytes))
+    return success();
+
+  int64_t outerCount = 1;
+  for (size_t d = 0; d + 1 < k; ++d)
+    if (llvm::MulOverflow(outerCount, idsShape[d], outerCount))
+      return success();
+  int64_t innerOwners = idsShape[k - 1];
+  int64_t totalOwners = 0;
+  if (llvm::MulOverflow(outerCount, innerOwners, totalOwners) ||
+      totalOwners <= caps->consumers || innerOwners < 2)
+    return success();
+
+  int64_t jobsPerOuter =
+      std::max<int64_t>(1, llvm::divideCeil(caps->consumers, outerCount));
+  int64_t maxParallelBatch = llvm::divideCeil(innerOwners, jobsPerOuter);
+  int64_t limit = std::min(caps->capacity, caps->budget);
+  int64_t rowBytes = 0;
+  if (llvm::MulOverflow(width, elemBytes, rowBytes) || rowBytes <= 0 ||
+      limit <= 2 * caps->alignment)
+    return success();
+  int64_t idxBytes = idType.getIntOrFloatBitWidth() / 8;
+  int64_t maxMemBatch = (limit - 2 * caps->alignment) / (rowBytes + idxBytes);
+  int64_t rawBatch =
+      std::min<int64_t>({innerOwners, maxParallelBatch, maxMemBatch, 256});
+  if (rawBatch < 2)
+    return success();
+  int64_t innerTiles = llvm::divideCeil(innerOwners, rawBatch);
+  int64_t batchRows = llvm::divideCeil(innerOwners, innerTiles);
+  int64_t totalBufBytes =
+      llvm::alignTo(batchRows * idxBytes, caps->alignment) +
+      llvm::alignTo(batchRows * rowBytes, caps->alignment);
+  if (batchRows < 2 || totalBufBytes > limit)
+    return success();
+
+  int64_t totalJobs = 0, scheduledOwners = 0;
+  if (llvm::MulOverflow(outerCount, innerTiles, totalJobs) ||
+      llvm::MulOverflow(totalJobs, batchRows, scheduledOwners) ||
+      totalJobs <= 0)
+    return success();
+
+  LocalMemory plan(fn);
+  Location loc = space.getLoc();
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPoint(&space);
+  auto schedule = b.create<OwnerScheduleOp>(loc, scheduledOwners, batchRows,
+                                            caps->consumers, 0, 0);
+  b.createBlock(&schedule.getBody());
+  Type i64 = b.getI64Type();
+  auto range = b.create<ParticipantRangeOp>(loc, i64, i64, i64, false);
+
+  plan.privateBuffer("gather_ids", idType, batchRows);
+  Value idsBuf = b.create<LocalAllocOp>(
+      loc,
+      MemRefType::get({batchRows}, idType, AffineMap{},
+                      b.getStringAttr("private")),
+      batchRows);
+  int64_t rowsElems = batchRows * width;
+  plan.privateBuffer("gather_rows", elem, rowsElems);
+  Value rowsBuf = b.create<LocalAllocOp>(
+      loc,
+      MemRefType::get({rowsElems}, elem, AffineMap{},
+                      b.getStringAttr("private")),
+      rowsElems);
+
+  Value lb = b.create<arith::IndexCastOp>(loc, b.getIndexType(), range.getId());
+  Value ub =
+      b.create<arith::IndexCastOp>(loc, b.getIndexType(), range.getLimit());
+  Value step =
+      b.create<arith::IndexCastOp>(loc, b.getIndexType(), range.getStride());
+  auto idsExtType = MemRefType::get({ShapedType::kDynamic}, idType, AffineMap{},
+                                    b.getStringAttr("external"));
+  auto elemExtType = MemRefType::get({ShapedType::kDynamic}, elem, AffineMap{},
+                                     b.getStringAttr("external"));
+  auto elemPrivType = MemRefType::get({ShapedType::kDynamic}, elem, AffineMap{},
+                                      b.getStringAttr("private"));
+  bool asyncGather = caps->asynchronous;
+
+  b.create<scf::ForOp>(
+      loc, lb, ub, step, ValueRange{},
+      [&](OpBuilder &at, Location loc, Value iv, ValueRange) {
+        auto number = [&](int64_t v) -> Value {
+          return at.create<arith::ConstantIntOp>(loc, v, 64);
+        };
+        Value job = at.create<arith::IndexCastOp>(loc, i64, iv);
+        Value outerIdx = number(0), tileIdx = job;
+        if (k > 1)
+          std::tie(outerIdx, tileIdx) = divModConst(at, loc, job, innerTiles);
+        SmallVector<Value> prefixCoords(k - 1);
+        Value remOuter = outerIdx;
+        for (size_t axis = k - 1; axis > 0; --axis) {
+          if (axis == 1) {
+            prefixCoords[0] = remOuter;
+          } else {
+            auto [q, r] = divModConst(at, loc, remOuter, idsShape[axis - 1]);
+            prefixCoords[axis - 1] = r;
+            remOuter = q;
+          }
+        }
+
+        Value batchVal = number(batchRows), widthVal = number(width),
+              zero = number(0), one = number(1);
+        Value baseInner = at.create<arith::MulIOp>(loc, tileIdx, batchVal);
+        Value live = (innerOwners % batchRows) == 0
+                         ? batchVal
+                         : at.create<arith::MinUIOp>(
+                               loc,
+                               at.create<arith::SubIOp>(
+                                   loc, number(innerOwners), baseInner),
+                               batchVal);
+
+        SmallVector<Value> idsCoords(prefixCoords.begin(), prefixCoords.end());
+        idsCoords.push_back(baseInner);
+        SmallVector<Value> idsPitches;
+        for (int64_t s : idsStrides.asArrayRef())
+          idsPitches.push_back(number(s));
+        Value idsGlobal = at.create<LinearAddressOp>(loc, idsExtType, idsArg,
+                                                     idsCoords, idsPitches);
+        at.create<TransferOp>(loc, idsBuf, idsGlobal, live, false);
+        at.create<FenceOp>(loc, FenceScope::Transfer);
+
+        SmallVector<Value> prefixIdx;
+        for (Value c : prefixCoords)
+          prefixIdx.push_back(
+              at.create<arith::IndexCastOp>(loc, at.getIndexType(), c));
+        Value liveIdx =
+            at.create<arith::IndexCastOp>(loc, at.getIndexType(), live);
+        Value tablePitch = number(tableStrides[0]);
+        at.create<scf::ForOp>(
+            loc, at.create<arith::ConstantIndexOp>(loc, 0), liveIdx,
+            at.create<arith::ConstantIndexOp>(loc, 1), ValueRange{},
+            [&](OpBuilder &inner, Location loc, Value rIdx, ValueRange) {
+              Value r64 = inner.create<arith::IndexCastOp>(loc, i64, rIdx);
+              Value idVal = inner.create<LoadElementOp>(loc, idType, idsBuf, r64);
+              Value curInner = inner.create<arith::AddIOp>(loc, baseInner, r64);
+              Value curInnerIdx = inner.create<arith::IndexCastOp>(
+                  loc, inner.getIndexType(), curInner);
+
+              IRMapping map;
+              for (BlockArgument arg : fn.getArguments())
+                if (arg.getType().isIntOrIndex())
+                  map.map(arg, arg);
+              for (size_t d = 0; d + 1 < k; ++d)
+                map.map(owner.getArgument(d), prefixIdx[d]);
+              map.map(owner.getArgument(k - 1), curInnerIdx);
+              map.map(idLoad.getResult(), idVal);
+              for (Operation *op : scalarOps)
+                inner.clone(*op, map);
+
+              Value mappedRow = map.lookup(rowIndex);
+              Value row64 = mappedRow.getType().isIndex()
+                                ? inner.create<arith::IndexCastOp>(loc, i64,
+                                                                   mappedRow)
+                                      .getResult()
+                                : inner.create<arith::ExtSIOp>(loc, i64,
+                                                               mappedRow)
+                                      .getResult();
+              Value srcRow = inner.create<LinearAddressOp>(
+                  loc, elemExtType, tableArg, ValueRange{row64},
+                  ValueRange{tablePitch});
+              Value dstRow = inner.create<LinearAddressOp>(
+                  loc, elemPrivType, rowsBuf, ValueRange{r64},
+                  ValueRange{widthVal});
+              inner.create<TransferOp>(loc, dstRow, srcRow, widthVal,
+                                       asyncGather);
+              if (!asyncGather)
+                inner.create<FenceOp>(loc, FenceScope::Transfer);
+              inner.create<scf::YieldOp>(loc);
+            });
+        if (asyncGather)
+          at.create<FenceOp>(loc, FenceScope::Transfer);
+
+        SmallVector<Value> outCoords(prefixCoords.begin(), prefixCoords.end());
+        outCoords.push_back(baseInner);
+        outCoords.push_back(zero);
+        SmallVector<Value> outPitches;
+        for (int64_t s : outStrides.asArrayRef())
+          outPitches.push_back(number(s));
+        Value outGlobal = at.create<LinearAddressOp>(loc, elemExtType, outArg,
+                                                     outCoords, outPitches);
+        if (outStrides[k - 1] == width) {
+          Value totalElems = at.create<arith::MulIOp>(loc, live, widthVal);
+          at.create<TransferOp>(loc, outGlobal, rowsBuf, totalElems, false);
+        } else {
+          at.create<StridedTransferOp>(
+              loc, outGlobal, rowsBuf, widthVal, number(outStrides[k - 1]),
+              widthVal, at.create<arith::SubIOp>(loc, live, one), false);
+        }
+        at.create<FenceOp>(loc, FenceScope::Transfer);
+        at.create<scf::YieldOp>(loc);
+      });
+  b.eraseOp(&space);
+  return plan.bind(fn, true);
+}
+
+LogicalResult materializeFlatPointwiseSchedule(
     func::FuncOp fn, const compilerinfra::TargetProfile &profile,
     RewriterBase &b) {
   auto &space = fn.front().front();
@@ -557,5 +1149,20 @@ LogicalResult materializePointwiseOwnerSchedule(
       });
   b.eraseOp(&space);
   return plan.bind(fn, true);
+}
+} // namespace
+
+LogicalResult materializePointwiseOwnerSchedule(
+    func::FuncOp fn, const compilerinfra::TargetProfile &profile,
+    RewriterBase &b) {
+  if (failed(materializeFlatPointwiseSchedule(fn, profile, b)))
+    return failure();
+  if (!hasOwnerSchedule(fn) &&
+      failed(materializeTransposeSchedule(fn, profile, b)))
+    return failure();
+  if (!hasOwnerSchedule(fn) &&
+      failed(materializeIndexedGatherSchedule(fn, profile, b)))
+    return failure();
+  return success();
 }
 } // namespace intentdsl::dsa

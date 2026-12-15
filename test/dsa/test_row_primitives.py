@@ -4,7 +4,8 @@ import json
 from compilerinfra import Compiler
 from conftest import resolve_compiler_library
 import intentdsl as I
-from examples.indexing.ops import cumsum, nonzero
+from examples.elementwise.ops import transpose
+from examples.indexing.ops import cumsum, embedding, nonzero
 
 
 @I.kernel
@@ -99,4 +100,44 @@ def test_row_compaction_promotes_to_stable_filter_with_scalar_fallback():
             tiny_pkg = json.loads(tiny_cc.compile(tiny_ir, exit="bangc"))
         assert "dsa.stable_filter" not in tiny_dsa
         assert "=filter_i32(" not in tiny_pkg["source"]
+
+
+def test_tiled_transpose_and_batched_indexed_gather():
+    with Compiler(resolve_compiler_library()) as base:
+        t_ir = I.canonical_ir(transpose, dimensions={"M": 127, "N": 257})
+        t_opts = _mlu370_options([(127, 257), (257, 127)])
+        with base.derive({"exits": {"bangc": {"options": t_opts}}}) as t_cc:
+            t_dsa = t_cc.compile(
+                t_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            t_pkg = json.loads(t_cc.compile(t_ir, exit="bangc"))
+        assert "dsa.transpose_panel" in t_dsa
+        assert t_dsa.count("dsa.strided_transfer") == 2
+        assert "transpose_tile_b16(" in t_pkg["source"]
+        assert t_pkg["grid"] == [10, 1, 1]
+
+        e_ir = I.canonical_ir(
+            embedding, dimensions={"V": 1024, "D": 128, "T": 4096}
+        )
+        e_opts = _mlu370_options([(1024, 128), (4096,), (4096, 128)])
+        with base.derive({"exits": {"bangc": {"options": e_opts}}}) as e_cc:
+            e_dsa = e_cc.compile(
+                e_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            e_pkg = json.loads(e_cc.compile(e_ir, exit="bangc"))
+        assert "gather_ids" in e_dsa and "gather_rows" in e_dsa
+        assert "__memcpy_async(" in e_pkg["source"]
+        assert e_pkg["source"].count("NRAM2GDRAM") == 1
+        assert e_pkg["grid"] == [16, 1, 1]
+
+        small_ir = I.canonical_ir(embedding, dimensions={"V": 9, "D": 3, "T": 7})
+        small_opts = _mlu370_options([(9, 3), (7,), (7, 3)])
+        with base.derive({"exits": {"bangc": {"options": small_opts}}}) as s_cc:
+            s_dsa = s_cc.compile(
+                small_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            s_pkg = json.loads(s_cc.compile(small_ir, exit="bangc"))
+        assert "gather_ids" not in s_dsa
+        assert s_pkg["grid"] == [7, 1, 1]
+
 
