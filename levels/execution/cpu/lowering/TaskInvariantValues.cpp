@@ -11,6 +11,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/OperationSupport.h"
@@ -694,7 +695,261 @@ struct TaskInvariantValues
     }
   }
 };
+std::optional<Value> matchCompleteMux(Value root, ValueRange slots) {
+  int64_t count = slots.size();
+  if (count < 2)
+    return std::nullopt;
+  Value cur = root, indexVal;
+  for (int64_t k = count - 1; k >= 1; --k) {
+    auto sel = cur.getDefiningOp<arith::SelectOp>();
+    if (!sel || sel.getTrueValue() != slots[k])
+      return std::nullopt;
+    auto cmp = sel.getCondition().getDefiningOp<arith::CmpIOp>();
+    if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::eq)
+      return std::nullopt;
+    Value lhs = cmp.getLhs(), rhs = cmp.getRhs();
+    if (getConstantIntValue(lhs))
+      std::swap(lhs, rhs);
+    if (getConstantIntValue(rhs) != k)
+      return std::nullopt;
+    if (auto add = lhs.getDefiningOp<arith::AddIOp>();
+        add && getConstantIntValue(add.getRhs()) == 0)
+      lhs = add.getLhs();
+    if (!lhs.getType().isIndex() || (indexVal && indexVal != lhs))
+      return std::nullopt;
+    indexVal = lhs;
+    cur = sel.getFalseValue();
+  }
+  if (cur != slots[0])
+    return std::nullopt;
+  return indexVal;
+}
+
+bool provenInBoundsIndex(Value idx, int64_t extent) {
+  if (auto c = getConstantIntValue(idx))
+    return *c >= 0 && *c < extent;
+  auto arg = dyn_cast<BlockArgument>(idx);
+  if (!arg)
+    return false;
+  auto loop = dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp());
+  if (!loop || arg != loop.getInductionVar() ||
+      getConstantIntValue(loop.getLowerBound()) != 0 ||
+      getConstantIntValue(loop.getStep()) != 1)
+    return false;
+  auto upper = getConstantIntValue(loop.getUpperBound());
+  return upper && *upper >= 0 && *upper <= extent;
+}
+
+void eraseDeadMuxSlice(ArrayRef<Operation *> roots, RewriterBase &rw) {
+  SmallVector<Operation *> worklist(roots.begin(), roots.end());
+  while (!worklist.empty()) {
+    Operation *op = worklist.pop_back_val();
+    if (!op || !op->use_empty() || !isMemoryEffectFree(op))
+      continue;
+    for (Value operand : op->getOperands())
+      if (Operation *def = operand.getDefiningOp();
+          def && isa<arith::SelectOp, arith::CmpIOp, arith::AddIOp>(def))
+        worklist.push_back(def);
+    rw.eraseOp(op);
+  }
+}
+
+// Promote a large vector of homogeneous loop carries accessed via full
+// index-dispatch mux trees into per-owner private buffer storage. Owner group
+// projection can then interleave slots across SIMD lanes without register spills.
+struct BufferizeMuxedCarries : OpRewritePattern<scf::ForOp> {
+  BufferizeMuxedCarries(MLIRContext *ctx, const RowMachine &machine)
+      : OpRewritePattern(ctx, 2), machine(machine) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &rw) const override {
+    Operation *space = loop->getParentOp();
+    auto fn = loop->getParentOfType<func::FuncOp>();
+    if (!space || space->getName().getStringRef() != "cpu.owner_space" ||
+        !ownerTask(fn) || machine.vectorBits <= 0)
+      return failure();
+    int64_t count = loop.getNumRegionIterArgs();
+    if (count <= machine.vectorBits / 32 || count > 1024)
+      return failure();
+    Type elemTy = loop.getResultTypes().front();
+    if (!elemTy.isF32() ||
+        !llvm::all_of(loop.getResultTypes(),
+                      [&](Type t) { return t == elemTy; }))
+      return failure();
+    int64_t stackBudget =
+        machine.ownerStackBytes > 0 ? machine.ownerStackBytes / 16 : 4096;
+    if (count * int64_t(sizeof(float)) > std::max<int64_t>(4096, stackBudget))
+      return failure();
+
+    auto oldArgs = loop.getRegionIterArgs();
+    bool hasNestedMux = false;
+    loop.getBody()->walk([&](arith::SelectOp sel) {
+      if (sel->getParentOfType<scf::ForOp>() != loop &&
+          matchCompleteMux(sel.getResult(), oldArgs))
+        hasNestedMux = true;
+    });
+    if (!hasNestedMux)
+      return failure();
+
+    Location loc = loop.getLoc();
+    rw.setInsertionPoint(loop);
+    auto buf =
+        rw.create<memref::AllocaOp>(loc, MemRefType::get({count}, elemTy));
+    Value c0 = rw.create<arith::ConstantIndexOp>(loc, 0);
+    Value c1 = rw.create<arith::ConstantIndexOp>(loc, 1);
+    Value cCount = rw.create<arith::ConstantIndexOp>(loc, count);
+
+    SmallVector<Value> slotIndices(count);
+    slotIndices[0] = c0;
+    if (count > 1)
+      slotIndices[1] = c1;
+    auto slotIndex = [&](int64_t k) -> Value {
+      if (!slotIndices[k]) {
+        OpBuilder::InsertionGuard g(rw);
+        rw.setInsertionPoint(buf);
+        slotIndices[k] = rw.create<arith::ConstantIndexOp>(loc, k);
+      }
+      return slotIndices[k];
+    };
+
+    Value firstInit = loop.getInitArgs().front();
+    if (llvm::all_of(loop.getInitArgs(),
+                     [&](Value v) { return v == firstInit; })) {
+      rw.create<scf::ForOp>(
+          loc, c0, cCount, c1, ValueRange{},
+          [&](OpBuilder &b, Location at, Value iv, ValueRange) {
+            b.create<BufferStore>(at, firstInit, buf, ValueRange{iv});
+            b.create<scf::YieldOp>(at);
+          });
+    } else {
+      for (int64_t k = 0; k < count; ++k)
+        rw.create<BufferStore>(loc, loop.getInitArgs()[k], buf,
+                               ValueRange{slotIndex(k)});
+    }
+
+    auto replaceMuxesIn = [&](Operation *scope, ValueRange slots,
+                              SmallVectorImpl<Operation *> &dynamicAnchors) {
+      SmallVector<std::pair<arith::SelectOp, Value>> matches;
+      scope->walk([&](arith::SelectOp sel) {
+        if (auto idx = matchCompleteMux(sel.getResult(), slots))
+          matches.emplace_back(sel, *idx);
+      });
+      SmallVector<Operation *> deadRoots;
+      for (auto [sel, idx] : matches) {
+        OpBuilder::InsertionGuard g(rw);
+        rw.setInsertionPoint(sel);
+        Value safeIdx = idx;
+        if (!provenInBoundsIndex(idx, count)) {
+          Value ok = rw.create<arith::CmpIOp>(sel.getLoc(),
+                                              arith::CmpIPredicate::ult, idx,
+                                              cCount);
+          safeIdx = rw.create<arith::SelectOp>(sel.getLoc(), ok, idx, c0);
+        }
+        auto ld = rw.create<BufferLoad>(sel.getLoc(), elemTy, buf,
+                                        ValueRange{safeIdx});
+        rw.replaceAllUsesWith(sel.getResult(), ld.getResult());
+        deadRoots.push_back(sel.getOperation());
+        dynamicAnchors.push_back(ld.getOperation());
+      }
+      eraseDeadMuxSlice(deadRoots, rw);
+    };
+
+    auto newLoop = rw.create<scf::ForOp>(loc, loop.getLowerBound(),
+                                         loop.getUpperBound(), loop.getStep());
+    newLoop->setAttrs(loop->getAttrs());
+    Block &newBody = *newLoop.getBody();
+    rw.eraseOp(newBody.getTerminator());
+
+    Block &oldBody = *loop.getBody();
+    SmallVector<Value> yielded(oldBody.getTerminator()->getOperands());
+    rw.eraseOp(oldBody.getTerminator());
+    oldBody.getArgument(0).replaceAllUsesWith(newBody.getArgument(0));
+    newBody.getOperations().splice(newBody.end(), oldBody.getOperations());
+
+    auto topInNewBody = [&](Operation *op) -> Operation * {
+      while (op && op->getBlock() != &newBody)
+        op = op->getParentOp();
+      return op;
+    };
+
+    SmallVector<Operation *> dynamicReads;
+    replaceMuxesIn(newLoop.getOperation(), oldArgs, dynamicReads);
+
+    Operation *lastDynamicTop = nullptr;
+    for (Operation *rd : dynamicReads) {
+      if (Operation *top = topInNewBody(rd))
+        if (!lastDynamicTop || lastDynamicTop->isBeforeInBlock(top))
+          lastDynamicTop = top;
+    }
+
+    SmallVector<Operation *> slotLoadTop(count, nullptr);
+    for (int64_t k = 0; k < count; ++k) {
+      Value arg = oldArgs[k];
+      if (arg.use_empty())
+        continue;
+      Operation *earliest = nullptr;
+      for (Operation *user : arg.getUsers()) {
+        Operation *top = topInNewBody(user);
+        if (top && (!earliest || top->isBeforeInBlock(earliest)))
+          earliest = top;
+      }
+      OpBuilder::InsertionGuard g(rw);
+      if (earliest)
+        rw.setInsertionPoint(earliest);
+      else
+        rw.setInsertionPointToStart(&newBody);
+      auto ld = rw.create<BufferLoad>(loc, elemTy, buf,
+                                      ValueRange{slotIndex(k)});
+      rw.replaceAllUsesWith(arg, ld.getResult());
+      slotLoadTop[k] = ld.getOperation();
+    }
+
+    rw.setInsertionPointToEnd(&newBody);
+    auto term = rw.create<scf::YieldOp>(loc);
+
+    for (int64_t k = 0; k < count; ++k) {
+      Value nextVal = yielded[k];
+      Operation *anchor = lastDynamicTop;
+      if (Operation *ld = slotLoadTop[k])
+        if (!anchor || anchor->isBeforeInBlock(ld))
+          anchor = ld;
+      if (Operation *def = nextVal.getDefiningOp()) {
+        if (Operation *top = topInNewBody(def))
+          if (!anchor || anchor->isBeforeInBlock(top))
+            anchor = top;
+      }
+      OpBuilder::InsertionGuard g(rw);
+      if (anchor)
+        rw.setInsertionPointAfter(anchor);
+      else
+        rw.setInsertionPoint(term);
+      rw.create<BufferStore>(loc, nextVal, buf, ValueRange{slotIndex(k)});
+    }
+
+    SmallVector<Operation *> postReads;
+    replaceMuxesIn(space, loop.getResults(), postReads);
+
+    rw.setInsertionPointAfter(newLoop);
+    for (int64_t k = 0; k < count; ++k) {
+      if (loop.getResult(k).use_empty())
+        continue;
+      auto ld = rw.create<BufferLoad>(loc, elemTy, buf,
+                                      ValueRange{slotIndex(k)});
+      rw.replaceAllUsesWith(loop.getResult(k), ld.getResult());
+    }
+    rw.eraseOp(loop);
+    return success();
+  }
+
+  const RowMachine &machine;
+};
 } // namespace
+
+void addMuxedCarryBufferizePattern(RewritePatternSet &patterns,
+                                   const compilerinfra::TargetProfile &profile) {
+  if (auto *machine = profile.services.get<RowMachine>())
+    patterns.add<BufferizeMuxedCarries>(patterns.getContext(), *machine);
+}
 
 void addGrowingPrefixPattern(RewritePatternSet &patterns,
                              const compilerinfra::TargetProfile &profile) {

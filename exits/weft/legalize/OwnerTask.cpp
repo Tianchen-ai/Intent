@@ -535,6 +535,11 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
     lowerer.values[op.getResult(0)] = {storage, formatWeftType(type)};
   }
   for (auto alloc : srcBb.getOps<memref::AllocaOp>()) {
+    if (!hasLocalBuffer) {
+      hasLocalBuffer = true;
+      lowerer.scoreZero = lowerer.lit("0.0", "f32");
+      lowerer.scoreMask = lowerer.lit("true", "i1");
+    }
     auto ty = alloc.getType();
     std::string ptr = "!weft_kernel.pointer<" + lowerer.scalarType(ty.getElementType()) + ">";
     Value buf = makeOp(b, loc, "task_local_alloc", {}, {b.getIndexType()},

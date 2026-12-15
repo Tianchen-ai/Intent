@@ -30,6 +30,7 @@ void addOwnerCanonicalizePass(OpPassManager &);
 void materializeMemberProjection(OpPassManager &, const TargetProfile &);
 void addTaskInvariantValuesPass(OpPassManager &, const TargetProfile &);
 void addGrowingPrefixPattern(RewritePatternSet &, const TargetProfile &);
+void addMuxedCarryBufferizePattern(RewritePatternSet &, const TargetProfile &);
 void addGuardedReplayRanges(OpPassManager &, const TargetProfile &);
 void addInvariantRowsPass(OpPassManager &, const CallFacts *, const RowMachine *);
 void addFoldInterchangePass(OpPassManager &, const CallFacts *, const RowMachine *);
@@ -625,6 +626,14 @@ void bind(Unit &u) {
     intentdsl::cpu::addGrowingPrefixPattern(patterns, p);
   };
   u.patterns.push_back({std::move(prefix), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution muxedCarries;
+  muxedCarries.name = "bufferize-muxed-carries";
+  muxedCarries.at = "cpu@buffers";
+  muxedCarries.kind = PatternKind::Rewrite;
+  muxedCarries.populate = [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
+    intentdsl::cpu::addMuxedCarryBufferizePattern(patterns, p);
+  };
+  u.patterns.push_back({std::move(muxedCarries), COMPILERINFRA_SOURCE});
   compilerinfra::PatternContribution memberVectorsPattern;
   memberVectorsPattern.name = "member-vectors";
   memberVectorsPattern.at = "cpu@vectorized";

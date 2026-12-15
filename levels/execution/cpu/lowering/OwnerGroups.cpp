@@ -421,7 +421,7 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
           alloc.getType().getDimSize(0) > INT64_MAX / lanes ||
           // Leave small private arrays available for scalar replacement.
           alloc.getType().getDimSize(0) <=
-              machine.ownerRegisters * machine.vectorBits / (32 * lanes) ||
+              (machine.ownerRegisters / 2) * machine.vectorBits / (32 * lanes) ||
           !llvm::all_of(alloc->getUsers(), [&](Operation *user) {
             if (auto load = dyn_cast<BufferLoad>(user))
               return load.getBuffer() == alloc.getResult() && load.getIndices().size() == 1;

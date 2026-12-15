@@ -608,21 +608,32 @@ struct Transfer : OpRewritePattern<Op> {
       return failure();
     Value view = binding.getInputs().front();
     auto viewType = dyn_cast<WeftType>(view.getType());
+    auto storage = cast<MemRefType>(op.getSource().getType());
     if (viewType && viewType.getKind() == WeftTypeKind::Pointer &&
-        op.getIndices().size() == 1) {
+        (op.getIndices().size() == 1 ||
+         (storage.hasStaticShape() && storage.getLayout().isIdentity() &&
+          op.getIndices().size() == size_t(storage.getRank())))) {
       auto vectorType = memberVectorType(type);
       Value lanes = iota(rw, loc, type.getNumElements());
       auto indexType = cast<WeftType>(lanes.getType());
+      Value base = op.getIndices().front();
+      for (size_t d = 1; d < op.getIndices().size(); ++d)
+        base = binary(rw, loc, "add",
+                      binary(rw, loc, "mul", base,
+                             constant(rw, loc, storage.getDimSize(d))),
+                      op.getIndices()[d]);
       Value offsets = binary(rw, loc, "add", lanes,
-          splat(rw, loc, indexType, op.getIndices().front()));
+          splat(rw, loc, indexType, base));
       auto maskType = WeftType::getValue(rw.getContext(), rw.getI1Type(),
                                         vectorType.getDims(), vectorType.getAxes());
       Value mask = op.getMask() ? native(rw, loc, op.getMask()) : Value{};
       if (!op.isDimInBounds(0)) {
-        auto storage = cast<MemRefType>(op.getSource().getType());
-        Value valid = compare(rw, loc, "lt", offsets,
-            splat(rw, loc, indexType, constant(rw, loc, storage.getDimSize(0))));
-        Value nonnegative = compare(rw, loc, "ge", offsets,
+        Value laneOffsets = binary(rw, loc, "add", lanes,
+            splat(rw, loc, indexType, op.getIndices().back()));
+        Value valid = compare(rw, loc, "lt", laneOffsets,
+            splat(rw, loc, indexType,
+                  constant(rw, loc, storage.getDimSize(storage.getRank() - 1))));
+        Value nonnegative = compare(rw, loc, "ge", laneOffsets,
             splat(rw, loc, indexType, constant(rw, loc, 0)));
         valid = binary(rw, loc, "and", valid, nonnegative);
         mask = mask ? binary(rw, loc, "and", mask, valid) : valid;
@@ -896,6 +907,32 @@ struct MemberExtract : OpRewritePattern<vector::ExtractOp> {
                          ? constant(rw, loc, op.getStaticPosition().front())
                          : op.getDynamicPosition().front();
     rw.replaceOp(op, extract(rw, loc, native(rw, loc, op.getVector()), position));
+    return success();
+  }
+};
+
+struct MemberFromElements : OpRewritePattern<vector::FromElementsOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(vector::FromElementsOp op,
+                                PatternRewriter &rw) const override {
+    auto type = op.getType();
+    if (type.isScalable() || type.getRank() != 1 || op.getElements().empty())
+      return failure();
+    auto loc = op.getLoc();
+    auto vectorType = memberVectorType(type);
+    int64_t width = type.getNumElements();
+    Value lanes = iota(rw, loc, width);
+    auto laneType = cast<WeftType>(lanes.getType());
+    Value acc =
+        splat(rw, loc, vectorType, native(rw, loc, op.getElements().front()));
+    for (int64_t i = 1; i < width; ++i) {
+      Value isLane = compare(
+          rw, loc, "eq", lanes, splat(rw, loc, laneType, constant(rw, loc, i)));
+      Value elem =
+          splat(rw, loc, vectorType, native(rw, loc, op.getElements()[i]));
+      acc = rw.create<TaskSelectOp>(loc, vectorType, isLane, elem, acc);
+    }
+    rw.replaceOp(op, castBetween(rw, loc, type, acc));
     return success();
   }
 };
@@ -1447,6 +1484,7 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
             InWeftProgram<vector::ShuffleOp, MemberShift>,
             InWeftProgram<vector::ShuffleOp, PanelShuffle>,
             InWeftProgram<vector::ExtractOp, MemberExtract>,
+            InWeftProgram<vector::FromElementsOp, MemberFromElements>,
             InWeftProgram<UnrealizedConversionCastOp, Reconcile>>(
                 patterns.getContext());
         auto *record = profile.services.get<RecordFields>();

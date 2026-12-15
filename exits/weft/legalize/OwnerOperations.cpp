@@ -250,7 +250,13 @@ LogicalResult OrderedLowerer::lowerOp(Operation &op) {
   }
   if (name == "cpu.buffer_store") {
     TaskTerm val = values.at(op.getOperand(0));
-    TaskTerm off = castOp(values.at(op.getOperand(2)), "si64");
+    TaskTerm coord = values.at(op.getOperand(2));
+    if (op.getNumOperands() == 4) {
+      auto ty = cast<MemRefType>(op.getOperand(1).getType());
+      coord = bin("add", bin("mul", coord, idx(ty.getDimSize(1)), "index"),
+                  values.at(op.getOperand(3)), "index");
+    }
+    TaskTerm off = castOp(coord, "si64");
     TaskTerm ptr = values.at(op.getOperand(1));
     makeOp(b, loc, "task_ptr_store", {ptr.v, off.v, scoreMask.v, val.v}, {},
            {b.getNamedAttr("ptr_type", b.getStringAttr(ptr.type)),
@@ -258,7 +264,13 @@ LogicalResult OrderedLowerer::lowerOp(Operation &op) {
     return success();
   }
   if (name == "cpu.buffer_load") {
-    TaskTerm off = castOp(values.at(op.getOperand(1)), "si64");
+    TaskTerm coord = values.at(op.getOperand(1));
+    if (op.getNumOperands() == 3) {
+      auto ty = cast<MemRefType>(op.getOperand(0).getType());
+      coord = bin("add", bin("mul", coord, idx(ty.getDimSize(1)), "index"),
+                  values.at(op.getOperand(2)), "index");
+    }
+    TaskTerm off = castOp(coord, "si64");
     TaskTerm ptr = values.at(op.getOperand(0));
     Value ld = makeOp(b, loc, "task_ptr_load",
         {ptr.v, off.v, scoreMask.v, scoreZero.v}, {b.getIndexType()},
