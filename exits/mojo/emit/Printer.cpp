@@ -20,7 +20,7 @@ TerminalPrinter mojoTerminalPrinter() {
        {arith::AddFOp::getOperationName(), arith::SubFOp::getOperationName(), arith::MulFOp::getOperationName(), arith::DivFOp::getOperationName(), arith::NegFOp::getOperationName(),
         arith::MaximumFOp::getOperationName(), arith::MinimumFOp::getOperationName(), arith::MaxNumFOp::getOperationName(), arith::MinNumFOp::getOperationName(),
         arith::ExtFOp::getOperationName(), arith::TruncFOp::getOperationName(), math::FmaOp::getOperationName(), math::ExpOp::getOperationName(), math::Exp2Op::getOperationName(),
-        math::LogOp::getOperationName(), math::SqrtOp::getOperationName(), math::RsqrtOp::getOperationName(), MojoExpU10::getOperationName()})
+        math::LogOp::getOperationName(), math::SqrtOp::getOperationName(), math::RsqrtOp::getOperationName(), MojoExpU10::getOperationName(), MojoExp2U10::getOperationName()})
     p.allowEnumStringAttr(arithOp, "denormal-fp-math", denormalModes);
   p.allowEnumStringAttr(math::AbsFOp::getOperationName(), "denormal-fp-math", denormalModes);
   p.allowEnumStringAttr(math::RoundEvenOp::getOperationName(), "denormal-fp-math", denormalModes);

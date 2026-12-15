@@ -24,11 +24,13 @@ template <typename V, typename Literal, typename Binary, typename Fma,
           typename Compare, typename Select, typename Floor, typename Convert,
           typename IsNaN>
 V reducedWeightExp(V x, Literal lit, Binary bin, Fma fma, Compare cmp,
-                   Select sel, Floor floor, Convert convert, IsNaN isNaN) {
+                   Select sel, Floor floor, Convert convert, IsNaN isNaN,
+                   bool base2 = false) {
   V zero = lit(0.f);
-  V tiny = cmp("lt", x, lit(-87.3365478515625f));
-  V overflow = cmp("gt", x, lit(88.72283935546875f));
-  V y = bin("mul", x, lit(1.4426950408889634f));
+  V tiny = cmp("lt", x, lit(base2 ? -126.f : -87.3365478515625f));
+  V overflow =
+      cmp(base2 ? "ge" : "gt", x, lit(base2 ? 128.f : 88.72283935546875f));
+  V y = base2 ? x : bin("mul", x, lit(1.4426950408889634f));
   V frac = bin("sub", y, floor(y));
   V poly = fma(frac, lit(-0.079204240219773236f), lit(-0.22433836478672356f));
   poly = fma(frac, poly, lit(0.30354260500649682f));

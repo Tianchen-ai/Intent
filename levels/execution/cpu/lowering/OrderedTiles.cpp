@@ -34,10 +34,12 @@ bool isStripPointwise(Operation *op) {
   if (auto cmp = dyn_cast<arith::CmpIOp>(op))
     return !arith::stringifyCmpIPredicate(cmp.getPredicate()).starts_with("u");
   return isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::AndIOp,
-             arith::OrIOp, arith::AddFOp, arith::SubFOp, arith::MulFOp,
-             arith::DivFOp, arith::ExtFOp, arith::TruncFOp, arith::SelectOp,
-             arith::CmpFOp, arith::MaxNumFOp, arith::IndexCastOp, arith::SIToFPOp,
-             math::ExpOp, math::Exp2Op>(op);
+             arith::OrIOp, arith::XOrIOp, arith::TruncIOp, arith::ExtSIOp,
+             arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
+             arith::ExtFOp, arith::TruncFOp, arith::SelectOp, arith::CmpFOp,
+             arith::MaxNumFOp, arith::IndexCastOp, arith::SIToFPOp,
+             arith::FPToSIOp, arith::BitcastOp, math::ExpOp, math::Exp2Op,
+             math::FloorOp, math::FmaOp>(op);
 }
 
 struct PointStrip {
@@ -116,8 +118,16 @@ struct PointStrip {
       SmallVector<Value> args;
       for (Value input : op->getOperands())
         args.push_back(vectorize(b, input, terms, lane));
-      if (isa<arith::IndexCastOp>(op) && args.front().getType() == type) {
-        terms[old] = args.front();
+      if (isa<arith::IndexCastOp>(op)) {
+        Type srcElem = cast<VectorType>(args.front().getType()).getElementType();
+        if (srcElem == elem) {
+          terms[old] = args.front();
+        } else if (srcElem.getIntOrFloatBitWidth() >
+                   elem.getIntOrFloatBitWidth()) {
+          terms[old] = b.create<arith::TruncIOp>(loc, type, args.front());
+        } else {
+          terms[old] = b.create<arith::ExtSIOp>(loc, type, args.front());
+        }
         continue;
       }
       OperationState state(loc, op->getName());
@@ -1482,6 +1492,53 @@ struct OnlineTiles {
         }).getResult(0);
   }
 
+  void hoistInvariantBroadcasts(
+      OpBuilder &b, scf::ForOp source, ArrayRef<IRMapping> members,
+      ArrayRef<ArrayRef<Operation *>> slices, ValueRange roots,
+      SmallVectorImpl<DenseMap<Value, Value>> &rowTerms,
+      DenseMap<Value, Value> &uniformTerms) const {
+    rowTerms.resize(members.size());
+    if (members.empty())
+      return;
+    PointStrip point{tokens};
+    const auto &first = members.front();
+    auto maybeHoist = [&](Value v) {
+      if (!v || !source.isDefinedOutsideOfLoop(v) ||
+          !v.getType().isIntOrIndexOrFloat() || rowTerms.front().contains(v))
+        return;
+      bool uniform = llvm::all_of(llvm::drop_begin(members), [&](const auto &m) {
+        return m.lookupOrDefault(v) == first.lookupOrDefault(v);
+      });
+      if (uniform) {
+        Value shared = point.vectorize(b, v, uniformTerms, first);
+        for (auto &rt : rowTerms)
+          rt[v] = shared;
+      } else {
+        for (auto [r, m] : llvm::enumerate(members))
+          point.vectorize(b, v, rowTerms[r], m);
+      }
+    };
+    for (ArrayRef<Operation *> slice : slices)
+      for (Operation *op : slice)
+        for (Value in : op->getOperands())
+          maybeHoist(in);
+    for (Value root : roots)
+      maybeHoist(root);
+  }
+
+  void vectorizeUniformOps(OpBuilder &body, ArrayRef<Operation *> producers,
+                           DenseMap<Value, Value> &commonTerms,
+                           const IRMapping &first) const {
+    PointStrip point{tokens};
+    for (Operation *op : producers) {
+      if (commonTerms.contains(op->getResult(0)) || !isStripPointwise(op))
+        continue;
+      if (llvm::all_of(op->getOperands(),
+                       [&](Value in) { return commonTerms.contains(in); }))
+        point.vectorize(body, ArrayRef<Operation *>{op}, commonTerms, first);
+    }
+  }
+
   void emitScores(OpBuilder &b, scf::ForOp source,
                   MutableArrayRef<IRMapping> members) const {
     auto loc = source.getLoc();
@@ -1490,6 +1547,13 @@ struct OnlineTiles {
     auto [end, exact] = stripEnd(b, source, first, tokens);
     Value q = hoistQuery(tile, first);
     Value packedKeys = packKeys ? tile.scratch(tokens * depth, "packed_keys") : Value();
+    SmallVector<DenseMap<Value, Value>> rowInvariant;
+    DenseMap<Value, Value> uniformInvariant;
+    ArrayRef<Operation *> scoreSlice(retained->scoreOps);
+    hoistInvariantBroadcasts(
+        b, source, members, {scoreSlice},
+        ValueRange{retained->record, retained->peak}, rowInvariant,
+        uniformInvariant);
     auto init = llvm::map_to_vector(members, [&](IRMapping &member) {
       return member.lookupOrDefault(source.getInitArgs()[0]);
     });
@@ -1499,13 +1563,18 @@ struct OnlineTiles {
           Value scores = scorePanel(body, at, first, key, q, packedKeys);
           PointStrip point{tokens};
           Value indices = point.points(body, at, key);
+          DenseMap<Value, Value> commonTerms = uniformInvariant;
+          commonTerms[source.getInductionVar()] = indices;
+          vectorizeUniformOps(body, retained->scoreOps, commonTerms, first);
           Value offset = body.create<arith::SubIOp>(
               at, key, first.lookupOrDefault(source.getLowerBound()));
           SmallVector<Value> next;
           for (auto [row, member] : llvm::enumerate(members)) {
             Value score = body.create<vector::ExtractOp>(at, scores, row);
-            DenseMap<Value, Value> terms{{dot.dot->getResult(0), score},
-                                         {source.getInductionVar(), indices}};
+            DenseMap<Value, Value> terms = rowInvariant[row];
+            for (auto [k, val] : commonTerms)
+              terms[k] = val;
+            terms[dot.dot->getResult(0)] = score;
             point.vectorize(body, retained->scoreOps, terms, member);
             StripBuilder{body, at}.store(point.vectorize(body, retained->record, terms, member), member.lookup(retained->storage), offset);
             Value maximum = body.create<vector::ReductionOp>(
@@ -1590,15 +1659,36 @@ struct OnlineTiles {
                         double(rows) * (dot.tokens + online.columns) * sizeof(float) <=
                             privateCacheBytes &&
                         1 + online.columns / columns < 2 * online.columns / tokens;
+    bool matrixCarry = retained && !bufferOutput && !stageWeights;
+    auto valueTile = VectorType::get({rows, columns}, b.getF32Type());
+    unsigned rowStride = matrixCarry ? (args.size() - 1) : args.size();
+    auto slotOf = [&](int64_t row, unsigned i) -> unsigned {
+      unsigned adj = (matrixCarry && i > outIndex) ? (i - 1) : i;
+      return row * rowStride + adj;
+    };
     SmallVector<Value> init;
     for (auto &lane : lanes) {
       for (auto [i, v] : llvm::enumerate(source.getInitArgs())) {
-        if (i == outIndex)
-          init.push_back(b.create<vector::BroadcastOp>(
-              loc, rowType, lane.lookupOrDefault(initialOutput.getScalar())));
-        else
+        if (i == outIndex) {
+          if (!matrixCarry)
+            init.push_back(b.create<vector::BroadcastOp>(
+                loc, rowType, lane.lookupOrDefault(initialOutput.getScalar())));
+        } else {
           init.push_back(lane.lookupOrDefault(v));
+        }
       }
+    }
+    if (matrixCarry) {
+      Value initAcc = tile.zero(valueTile);
+      if (!matchPattern(initialOutput.getScalar(), m_PosZeroFloat())) {
+        for (int64_t row = 0; row < rows; ++row) {
+          Value rowInit = b.create<vector::BroadcastOp>(
+              loc, rowType,
+              lanes[row].lookupOrDefault(initialOutput.getScalar()));
+          initAcc = b.create<vector::InsertOp>(loc, rowInit, initAcc, row);
+        }
+      }
+      init.push_back(initAcc);
     }
     Value storage;
     if (bufferOutput) {
@@ -1611,6 +1701,23 @@ struct OnlineTiles {
     Value packedKeys = !retained && packKeys
                            ? tile.scratch(tokens * depth, "packed_keys") : Value();
     Value queries = retained ? Value() : hoistQuery(tile, lanes.front());
+    SmallVector<DenseMap<Value, Value>> rowInvariant;
+    DenseMap<Value, Value> uniformInvariant;
+    SmallVector<ArrayRef<Operation *>, 2> slices{
+        ArrayRef<Operation *>(online.weights)};
+    SmallVector<Value, 4> roots{online.mass};
+    Value weightRoot = nativeValue
+                           ? online.weight.getDefiningOp<arith::TruncFOp>().getIn()
+                           : online.weight;
+    roots.push_back(weightRoot);
+    if (online.seen)
+      roots.push_back(online.seen);
+    if (!retained) {
+      slices.push_back(ArrayRef<Operation *>(online.scores));
+      roots.push_back(online.score);
+    }
+    hoistInvariantBroadcasts(b, source, lanes, slices, roots, rowInvariant,
+                             uniformInvariant);
     auto strips = b.create<scf::ForOp>(
         loc, first, full, step, init,
         [&](OpBuilder &body, Location at, Value keyStart, ValueRange carry) {
@@ -1619,6 +1726,11 @@ struct OnlineTiles {
               scorePanel(body, at, lanes.front(), keyStart, queries, packedKeys);
           PointStrip point{tokens};
           Value indices = point.points(body, at, keyStart);
+          DenseMap<Value, Value> commonTerms = uniformInvariant;
+          commonTerms[source.getInductionVar()] = indices;
+          if (!retained)
+            vectorizeUniformOps(body, online.scores, commonTerms, lanes.front());
+          vectorizeUniformOps(body, online.weights, commonTerms, lanes.front());
           Value offset;
           if (retained)
             offset = body.create<arith::SubIOp>(at, keyStart, first);
@@ -1628,12 +1740,14 @@ struct OnlineTiles {
           SmallVector<Value> next(carry.size()), alphas;
           for (int64_t row = 0; row < rows; ++row) {
             IRMapping lane = lanes[row];
-            ValueRange state = carry.slice(row * args.size(), args.size());
-            lane.map(args, state);
-            unsigned base = row * args.size();
-            DenseMap<Value, Value> terms{{source.getInductionVar(), indices}};
+            for (unsigned i = 0; i < args.size(); ++i)
+              if (!matrixCarry || i != outIndex)
+                lane.map(args[i], carry[slotOf(row, i)]);
+            DenseMap<Value, Value> terms = rowInvariant[row];
+            for (auto [k, val] : commonTerms)
+              terms[k] = val;
             Value alpha;
-            Value priorMass = state[massIndex];
+            Value priorMass = carry[slotOf(row, massIndex)];
             if (retained) {
               Value pad = body.create<arith::ConstantFloatOp>(at, APFloat(0.0f),
                                                               body.getF32Type());
@@ -1645,12 +1759,13 @@ struct OnlineTiles {
               auto peak = body.create<vector::ReductionOp>(
                   at, vector::CombiningKind::MAXNUMF,
                   point.vectorize(body, online.score, terms, lane));
-              Value center = body.create<arith::MaxNumFOp>(at, state[online.peakSlot], peak);
+              Value center = body.create<arith::MaxNumFOp>(
+                  at, carry[slotOf(row, online.peakSlot)], peak);
               lane.map(online.peak, center);
               for (auto *op : online.scale)
                 body.clone(*op, lane);
               alpha = lane.lookupOrDefault(online.alpha);
-              next[base + online.peakSlot] = center;
+              next[slotOf(row, online.peakSlot)] = center;
               priorMass = body.create<arith::MulFOp>(at, priorMass, alpha);
             }
             point.vectorize(body, online.weights, terms, lane);
@@ -1668,7 +1783,8 @@ struct OnlineTiles {
             Value mass = body.create<vector::ReductionOp>(
                 at, vector::CombiningKind::ADD,
                 point.vectorize(body, online.mass, terms, lane));
-            next[base + massIndex] = body.create<arith::AddFOp>(at, priorMass, mass);
+            next[slotOf(row, massIndex)] =
+                body.create<arith::AddFOp>(at, priorMass, mass);
             if (online.seen) {
               auto bytes = VectorType::get({tokens}, body.getI8Type());
               Value bits = body.create<arith::ExtUIOp>(
@@ -1678,10 +1794,12 @@ struct OnlineTiles {
               Value zero = body.create<arith::ConstantIntOp>(at, 0, 8);
               Value seen = body.create<arith::CmpIOp>(at, arith::CmpIPredicate::ne,
                                                      any, zero);
-              next[base + online.seenSlot] = body.create<arith::OrIOp>(at, state[online.seenSlot], seen);
+              next[slotOf(row, online.seenSlot)] = body.create<arith::OrIOp>(
+                  at, carry[slotOf(row, online.seenSlot)], seen);
             }
             alphas.push_back(alpha);
-            next[base + outIndex] = state[outIndex];
+            if (!matrixCarry)
+              next[slotOf(row, outIndex)] = carry[slotOf(row, outIndex)];
           }
 
           if (stageWeights) {
@@ -1689,7 +1807,6 @@ struct OnlineTiles {
             return;
           }
           auto valueRow = VectorType::get({columns}, body.getF32Type());
-          auto valueTile = VectorType::get({rows, columns}, body.getF32Type());
           if (nativeValue)
             weights = body.create<arith::TruncFOp>(at, weightType, weights);
           if (packedValues)
@@ -1700,19 +1817,23 @@ struct OnlineTiles {
               return valuesBuilder.create<arith::AddIOp>(
                   at, valuesBlock.index(row * online.columns), col);
             };
-            Value acc = valuesBlock.zero(valueTile);
-            for (int64_t row = 0; row < rows; ++row) {
-              Value prior = carry[row * args.size() + outIndex];
-              if (storage) {
-
-                Value pad = valuesBlock.zero(valuesBuilder.getF32Type());
-                prior = valuesBlock.load(valueRow, storage, offset(row), pad);
+            Value acc;
+            if (matrixCarry) {
+              acc = carry.back();
+            } else {
+              acc = valuesBlock.zero(valueTile);
+              for (int64_t row = 0; row < rows; ++row) {
+                Value prior = carry[slotOf(row, outIndex)];
+                if (storage) {
+                  Value pad = valuesBlock.zero(valuesBuilder.getF32Type());
+                  prior = valuesBlock.load(valueRow, storage, offset(row), pad);
+                }
+                if (!retained) {
+                  Value scale = valuesBuilder.create<vector::BroadcastOp>(at, valueRow, alphas[row]);
+                  prior = valuesBuilder.create<arith::MulFOp>(at, prior, scale);
+                }
+                acc = valuesBuilder.create<vector::InsertOp>(at, prior, acc, row);
               }
-              if (!retained) {
-                Value scale = valuesBuilder.create<vector::BroadcastOp>(at, valueRow, alphas[row]);
-                prior = valuesBuilder.create<arith::MulFOp>(at, prior, scale);
-              }
-              acc = valuesBuilder.create<vector::InsertOp>(at, prior, acc, row);
             }
             Value values = valuesBlock.read(online.values, lanes.front(), keyStart,
                                             col, tokens, columns);
@@ -1724,13 +1845,17 @@ struct OnlineTiles {
                                                 !online.weight.getType().isF32(), engine);
             if (engine)
               bindNativePanel(valuesBuilder, pv, online.values, /*transpose=*/false);
-            for (int64_t row = 0; row < rows; ++row) {
-              auto i = row * args.size() + outIndex;
-              Value part = valuesBuilder.create<vector::ExtractOp>(at, pv, row);
-              if (storage)
-                valuesBlock.store(part, storage, offset(row));
-              else
-                next[i] = part;
+            if (matrixCarry) {
+              next.back() = pv;
+            } else {
+              for (int64_t row = 0; row < rows; ++row) {
+                auto i = slotOf(row, outIndex);
+                Value part = valuesBuilder.create<vector::ExtractOp>(at, pv, row);
+                if (storage)
+                  valuesBlock.store(part, storage, offset(row));
+                else
+                  next[i] = part;
+              }
             }
           };
           if (storage)
@@ -1748,7 +1873,14 @@ struct OnlineTiles {
       projectStagedValues(b, loc, lanes.front(), lanes, first, full, storage);
     for (int64_t row = 0; row < rows; ++row) {
       auto &lane = lanes[row];
-      SmallVector<Value> results(strips.getResults().slice(row * args.size(), args.size()));
+      SmallVector<Value> results(args.size());
+      for (unsigned i = 0; i < args.size(); ++i) {
+        if (matrixCarry && i == outIndex)
+          results[i] =
+              b.create<vector::ExtractOp>(loc, strips.getResults().back(), row);
+        else
+          results[i] = strips.getResult(slotOf(row, i));
+      }
       if (storage) {
 
         Value pad = tile.zero(b.getF32Type());

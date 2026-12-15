@@ -675,7 +675,10 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
                               {implementation}});
               // A guarded prefix ends at the owner-group boundary. The
               // native value projection accepts only complete key tiles.
-              if (value && (!ownerPrefix || !tile || batch % tile == 0) &&
+              if (value &&
+                  (!ownerPrefix || !tile || batch % tile == 0 ||
+                   (tile % batch == 0 && selectedPanel->tokens % tile == 0 &&
+                    selectedPanel->element.isBF16())) &&
                   value->supported(p) &&
                   slots >= selectedPanel->tokens) {
                 if (mult <= 4 && slots >= selectedPanel->tokens)

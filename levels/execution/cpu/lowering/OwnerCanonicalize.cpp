@@ -2,12 +2,15 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
+#include <algorithm>
+#include <optional>
 
 namespace intentdsl::cpu {
 using namespace mlir;
@@ -34,11 +37,89 @@ void eraseDeadInBlock(Block &bb, RewriterBase &rw) {
 
 void canonicalizeOwnerSpace(Operation &space) {
   IRRewriter rw(space.getContext());
+  auto fn = space.getParentOfType<func::FuncOp>();
   Block &body = space.getRegion(0).front();
   auto cached = space.getAttrOfType<IntegerAttr>("cpu.score_cache");
   auto window = space.getAttrOfType<IntegerAttr>("cpu.batch_score_window");
   auto batchAttr = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
   auto innerAttr = space.getAttrOfType<IntegerAttr>("cpu.innermost_owner");
+
+  auto staticIntRange =
+      [&](auto &self, Value v,
+          unsigned depth) -> std::optional<std::pair<int64_t, int64_t>> {
+    if (!depth || !v || !v.getType().isIntOrIndex())
+      return std::nullopt;
+    if (auto c = getConstantIntValue(v))
+      return std::pair<int64_t, int64_t>{*c, *c};
+    if (auto ba = dyn_cast<BlockArgument>(v)) {
+      if (ba.getOwner() == &body && fn) {
+        auto axes = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+        if (axes && ba.getArgNumber() < axes.size() &&
+            axes[ba.getArgNumber()] >= 0 &&
+            ba.getArgNumber() < space.getNumOperands()) {
+          if (auto view =
+                  dyn_cast<BlockArgument>(space.getOperand(ba.getArgNumber()));
+              view && view.getOwner() == &fn.front()) {
+            if (auto sh = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+                    view.getArgNumber(), "cpu.shape");
+                sh && size_t(axes[ba.getArgNumber()]) < sh.size()) {
+              int64_t ext = sh[axes[ba.getArgNumber()]];
+              if (innerAttr && int64_t(ba.getArgNumber()) == innerAttr.getInt())
+                if (auto pitch =
+                        space.getAttrOfType<IntegerAttr>("cpu.owner_pitch"))
+                  ext = std::max(ext, pitch.getInt());
+              if (ext > 0)
+                return std::pair<int64_t, int64_t>{0, ext - 1};
+            }
+          }
+        }
+      } else if (auto lp = dyn_cast_or_null<scf::ForOp>(
+                     ba.getOwner() ? ba.getOwner()->getParentOp() : nullptr);
+                 lp && v == lp.getInductionVar()) {
+        auto st = getConstantIntValue(lp.getStep());
+        auto lo = self(self, lp.getLowerBound(), depth - 1);
+        auto hi = self(self, lp.getUpperBound(), depth - 1);
+        if (st && *st > 0 && lo && hi && lo->first <= hi->second)
+          return std::pair<int64_t, int64_t>{
+              lo->first, std::max(lo->first, hi->second - 1)};
+      }
+      return std::nullopt;
+    }
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      return std::nullopt;
+    if (isa<arith::IndexCastOp, arith::ExtSIOp>(def))
+      return self(self, def->getOperand(0), depth - 1);
+    if (auto dim = dyn_cast<memref::DimOp>(def); dim && fn) {
+      if (auto ax = dim.getConstantIndex())
+        if (auto view = dyn_cast<BlockArgument>(dim.getSource());
+            view && view.getOwner() == &fn.front())
+          if (auto sh = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+                  view.getArgNumber(), "cpu.shape");
+              sh && *ax < sh.size())
+            return std::pair<int64_t, int64_t>{sh[*ax], sh[*ax]};
+    }
+    if (auto sel = dyn_cast<arith::SelectOp>(def)) {
+      auto a = self(self, sel.getTrueValue(), depth - 1);
+      auto b = self(self, sel.getFalseValue(), depth - 1);
+      if (a && b)
+        return std::pair<int64_t, int64_t>{std::min(a->first, b->first),
+                                           std::max(a->second, b->second)};
+    }
+    if (auto mn = dyn_cast<arith::MinSIOp>(def)) {
+      auto a = self(self, mn.getLhs(), depth - 1);
+      auto b = self(self, mn.getRhs(), depth - 1);
+      if (a && b)
+        return std::pair<int64_t, int64_t>{std::min(a->first, b->first),
+                                           std::min(a->second, b->second)};
+    }
+    return std::nullopt;
+  };
+  auto fitsExactF32Half = [&](Value v) -> bool {
+    constexpr int64_t kExactHalf = 1LL << 23;
+    auto r = staticIntRange(staticIntRange, v, 6);
+    return r && r->first >= -kExactHalf && r->second <= kExactHalf;
+  };
 
   auto isCommonVal = [&](Value v) -> bool {
     if (!batchAttr || batchAttr.getInt() <= 1)
@@ -374,6 +455,104 @@ void canonicalizeOwnerSpace(Operation &space) {
       }
       rw.replaceOp(ifOp, selects);
     }
+  }
+
+  SmallVector<scf::ForOp, 8> allLoops;
+  space.walk([&](scf::ForOp lp) { allLoops.push_back(lp); });
+  for (scf::ForOp loop : allLoops) {
+    auto castExactF32 = [&](OpBuilder &b, Location loc, Value v) -> Value {
+      bool common = isCommonVal(v);
+      if (auto ic = v.getDefiningOp<arith::IndexCastOp>();
+          ic && loop.isDefinedOutsideOfLoop(ic.getIn()) ==
+                    loop.isDefinedOutsideOfLoop(v)) {
+        v = ic.getIn();
+        common |= isCommonVal(v);
+      }
+      Type ty = v.getType();
+      Value i32Val = v;
+      if (ty.isIndex()) {
+        auto castOp = b.create<arith::IndexCastOp>(loc, b.getI32Type(), v);
+        if (common)
+          castOp->setAttr("cpu.owner_common", b.getUnitAttr());
+        i32Val = castOp.getResult();
+      } else if (ty.isSignlessInteger() && ty.getIntOrFloatBitWidth() > 32) {
+        auto truncOp = b.create<arith::TruncIOp>(loc, b.getI32Type(), v);
+        if (common)
+          truncOp->setAttr("cpu.owner_common", b.getUnitAttr());
+        i32Val = truncOp.getResult();
+      } else if (ty.isSignlessInteger() && ty.getIntOrFloatBitWidth() < 32) {
+        auto extOp = b.create<arith::ExtSIOp>(loc, b.getI32Type(), v);
+        if (common)
+          extOp->setAttr("cpu.owner_common", b.getUnitAttr());
+        i32Val = extOp.getResult();
+      }
+      auto fpOp = b.create<arith::SIToFPOp>(loc, b.getF32Type(), i32Val);
+      if (common)
+        fpOp->setAttr("cpu.owner_common", b.getUnitAttr());
+      return fpOp.getResult();
+    };
+
+    SmallVector<arith::SIToFPOp, 8> casts;
+    for (Operation &op : loop.getBody()->without_terminator())
+      if (auto sfp = dyn_cast<arith::SIToFPOp>(op);
+          sfp && sfp.getType().isF32())
+        casts.push_back(sfp);
+
+    for (arith::SIToFPOp sfp : casts) {
+      Value src = sfp.getIn();
+      if (auto ic = src.getDefiningOp<arith::IndexCastOp>();
+          ic && ic->getBlock() == loop.getBody())
+        src = ic.getIn();
+      Operation *bin = src.getDefiningOp();
+      if (bin && bin->getBlock() == loop.getBody() &&
+          isa<arith::AddIOp, arith::SubIOp>(bin)) {
+        Value lhs = bin->getOperand(0), rhs = bin->getOperand(1);
+        bool lhsOut = loop.isDefinedOutsideOfLoop(lhs);
+        bool rhsOut = loop.isDefinedOutsideOfLoop(rhs);
+        if (lhsOut != rhsOut && fitsExactF32Half(lhs) && fitsExactF32Half(rhs)) {
+          Location loc = sfp.getLoc();
+          auto emitSide = [&](Value side, bool outside) {
+            if (outside)
+              rw.setInsertionPoint(loop);
+            else
+              rw.setInsertionPoint(sfp);
+            return castExactF32(rw, loc, side);
+          };
+          Value lhsF = emitSide(lhs, lhsOut);
+          Value rhsF = emitSide(rhs, rhsOut);
+          rw.setInsertionPoint(sfp);
+          Operation *comb =
+              isa<arith::SubIOp>(bin)
+                  ? rw.create<arith::SubFOp>(loc, lhsF, rhsF).getOperation()
+                  : rw.create<arith::AddFOp>(loc, lhsF, rhsF).getOperation();
+          if (isCommonVal(lhsF) && isCommonVal(rhsF))
+            comb->setAttr("cpu.owner_common", rw.getUnitAttr());
+          rw.replaceOp(sfp, comb->getResults());
+          continue;
+        }
+      }
+      if (auto ic = sfp.getIn().getDefiningOp<arith::IndexCastOp>();
+          ic && ic.getType().isSignlessInteger(64) &&
+          fitsExactF32Half(ic.getIn())) {
+        rw.setInsertionPoint(sfp);
+        Value repl = castExactF32(rw, sfp.getLoc(), ic.getIn());
+        rw.replaceOp(sfp, repl);
+      }
+    }
+
+    for (Operation &op :
+         llvm::make_early_inc_range(loop.getBody()->without_terminator())) {
+      if (!isa<arith::IndexCastOp, arith::SIToFPOp, arith::UIToFPOp,
+               arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::ExtFOp,
+               arith::TruncFOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
+               arith::AddFOp, arith::SubFOp, arith::MulFOp>(op))
+        continue;
+      if (llvm::all_of(op.getOperands(), [&](Value v) {
+            return loop.isDefinedOutsideOfLoop(v);
+          }))
+        op.moveBefore(loop);
+    }
+    eraseDeadInBlock(*loop.getBody(), rw);
   }
 }
 

@@ -159,7 +159,10 @@ struct FromElements : OpConversionPattern<vector::FromElementsOp> {
   LogicalResult matchAndRewrite(vector::FromElementsOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
     auto type = cast<VectorType>(op.getType());
-    if (type.getRank() != 1 || !isa<FloatType>(type.getElementType()))
+    Type elem = type.getElementType();
+    if (type.getRank() != 1 ||
+        !(isa<FloatType>(elem) || elem.isSignlessInteger(1) ||
+          elem.isSignlessInteger(32) || elem.isSignlessInteger(64)))
       return failure();
     rw.replaceOpWithNewOp<MojoPackSimd>(op, type, adaptor.getElements());
     return success();

@@ -147,8 +147,9 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
       return sub && sameBound(sameBound, sub.getLhs(), lhsWant) &&
              sameBound(sameBound, sub.getRhs(), rhsWant);
     };
-    auto isWindowIndexAt = [&](Operation *memOp, Value buf, Value ivWant,
-                               Value loWant, bool isSlice) {
+    auto windowAccessSpan = [&](Operation *memOp, Value buf, Value ivWant,
+                                Value loWant, bool isSlice, int64_t &colOut,
+                                int64_t &widthOut) {
       if (memOp->getNumOperands() < 2 || memOp->getOperand(0) != buf)
         return false;
       Operation *addrOp = memOp->getOperand(1).getDefiningOp();
@@ -157,17 +158,45 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
         return false;
       auto strides = addrOp->getAttrOfType<DenseI64ArrayAttr>("strides");
       if (isSlice) {
-        if (addrOp->getNumOperands() != 2 || !strides || strides.size() != 1 ||
-            strides[0] != batch ||
-            !isSubOf(addrOp->getOperand(1), ivWant, loWant))
-          return false;
+        int64_t width = 0;
         if (memOp->getName().getStringRef() == "mojo_row.load_slice") {
           auto w = memOp->getAttrOfType<IntegerAttr>("width");
-          return w && w.getInt() == batch;
+          if (!w)
+            return false;
+          width = w.getInt();
+        } else {
+          auto st = dyn_cast<ShapedType>(memOp->getOperand(2).getType());
+          if (!st)
+            return false;
+          width = st.getNumElements();
         }
-        auto st = dyn_cast<ShapedType>(memOp->getOperand(2).getType());
-        return st && st.getNumElements() == batch;
+        if (width <= 0 || batch % width != 0)
+          return false;
+        if (addrOp->getNumOperands() == 2 && strides && strides.size() == 1 &&
+            strides[0] == batch &&
+            isSubOf(addrOp->getOperand(1), ivWant, loWant) && width == batch) {
+          colOut = 0;
+          widthOut = batch;
+          return true;
+        }
+        if (addrOp->getNumOperands() == 3 && strides && strides.size() == 2 &&
+            strides[0] == batch && strides[1] == 1 &&
+            isSubOf(addrOp->getOperand(1), ivWant, loWant)) {
+          auto colCst =
+              addrOp->getOperand(2).getDefiningOp<arith::ConstantIndexOp>();
+          if (!colCst)
+            return false;
+          int64_t col = colCst.value();
+          if (col < 0 || col % width != 0 || col + width > batch)
+            return false;
+          colOut = col;
+          widthOut = width;
+          return true;
+        }
+        return false;
       }
+      colOut = 0;
+      widthOut = 1;
       return addrOp->getNumOperands() == 3 && strides && strides.size() == 2 &&
              strides[0] == batch && strides[1] == 1 &&
              isSubOf(addrOp->getOperand(1), ivWant, loWant);
@@ -195,6 +224,8 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
           "Mojo window guard condition must compare (iv - lo) < window_slots");
 
     unsigned guardSliceStores = 0, guardScalarStores = 0;
+    int64_t guardSliceElems = 0;
+    llvm::SmallVector<bool, 32> guardCovered(batch, false);
     bool badLoop1Buf = false;
     llvm::SmallPtrSet<Value, 4> guardWrittenBufs;
     loop1->walk([&](Operation *op) {
@@ -207,12 +238,21 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
             guardWrittenBufs.insert(op->getOperand(0));
         if (op->getOperand(0) == scoreBuf) {
           bool isSlice = (n == "mojo_row.store_slice");
-          if (!inGuard || !isWindowIndexAt(op, scoreBuf, iv1, lo1, isSlice))
+          int64_t col = 0, width = 0;
+          if (!inGuard ||
+              !windowAccessSpan(op, scoreBuf, iv1, lo1, isSlice, col, width)) {
             badLoop1Buf = true;
-          else if (isSlice)
+          } else if (isSlice) {
             ++guardSliceStores;
-          else
+            for (int64_t c = col; c < col + width; ++c) {
+              if (guardCovered[c])
+                badLoop1Buf = true;
+              guardCovered[c] = true;
+            }
+            guardSliceElems += width;
+          } else {
             ++guardScalarStores;
+          }
         }
       } else if ((n == "mojo_row.load_slice" || n == "mojo_row.load_scalar") &&
                  op->getOperand(0) == scoreBuf) {
@@ -222,7 +262,8 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
     bool validGuardStores =
         !badLoop1Buf && guardWrittenBufs.size() == 1 &&
         guardWrittenBufs.contains(scoreBuf) &&
-        ((guardSliceStores == 1 && guardScalarStores == 0) ||
+        ((guardSliceStores > 0 && guardSliceElems == batch &&
+          guardScalarStores == 0) ||
          (guardSliceStores == 0 && guardScalarStores == batch));
     if (!validGuardStores)
       return gIf->emitError(
@@ -264,22 +305,36 @@ LogicalResult verifyMojoOrdered(ModuleOp m, const TargetProfile &p,
     Value thenLo = thenFor->getOperand(0),
           thenIv = thenFor->getRegion(0).front().getArgument(0);
     unsigned thenSliceLoads = 0, thenScalarLoads = 0;
+    int64_t thenSliceElems = 0;
+    llvm::SmallVector<bool, 32> thenCovered(batch, false);
     bool validThenLoadIdx = true;
     thenFor->getRegion(0).walk([&](Operation *op) {
       StringRef n = op->getName().getStringRef();
       if ((n == "mojo_row.load_slice" || n == "mojo_row.load_scalar") &&
           op->getOperand(0) == scoreBuf) {
         bool isSlice = (n == "mojo_row.load_slice");
-        validThenLoadIdx &=
-            isWindowIndexAt(op, scoreBuf, thenIv, thenLo, isSlice);
-        if (isSlice)
+        int64_t col = 0, width = 0;
+        bool ok =
+            windowAccessSpan(op, scoreBuf, thenIv, thenLo, isSlice, col, width);
+        validThenLoadIdx &= ok;
+        if (isSlice) {
           ++thenSliceLoads;
-        else
+          if (ok) {
+            for (int64_t c = col; c < col + width; ++c) {
+              if (thenCovered[c])
+                validThenLoadIdx = false;
+              thenCovered[c] = true;
+            }
+            thenSliceElems += width;
+          }
+        } else {
           ++thenScalarLoads;
+        }
       }
     });
     if (!validThenLoadIdx ||
-        !((thenSliceLoads == 1 && thenScalarLoads == 0) ||
+        !((thenSliceLoads > 0 && thenSliceElems == batch &&
+           thenScalarLoads == 0) ||
           (thenSliceLoads == 0 && thenScalarLoads == batch)))
       return bIf->emitError(
           "Mojo window replay branch must read score_window at (iv - lo)");

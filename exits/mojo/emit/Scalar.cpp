@@ -58,6 +58,8 @@ void addScalarRules(TerminalPrinter &p) {
   rules[math::LogOp::getOperationName().str()] = PrintRule::format("var $r0 = log($0)");
   rules[MojoExpU10::getOperationName().str()] =
       PrintRule::format("var $r0 = intent_expf_u10($0)");
+  rules[MojoExp2U10::getOperationName().str()] =
+      PrintRule::format("var $r0 = intent_exp2f_u10($0)");
   rules[math::SqrtOp::getOperationName().str()] = PrintRule::format("var $r0 = sqrt($0)");
   rules[math::RsqrtOp::getOperationName().str()] = PrintRule::format("var $r0 = rsqrt($0)");
 
@@ -610,6 +612,11 @@ void addScalarRules(TerminalPrinter &p) {
 
   addEnterRule(p, math::Exp2Op::getOperationName(),
              [](const LocalOpView &view, PrintContext &c) -> llvm::Error {
+               if (c.file == "entry.c") {
+                 c.line("const float " + view.result(0).str() + " = exp2f(" +
+                        view.operand(0).str() + ");");
+                 return llvm::Error::success();
+               }
                // std.math.exp2 clamps the exponent, including infinities and
                // values that must round to zero at a later narrowing.
                c.line("var " + view.result(0).str() +

@@ -79,22 +79,61 @@ void projectLaneUses(Operation &clone, int64_t row) {
   });
 }
 
-Value packMembers(OpBuilder &b, Location loc, Value source, OwnerBindings members) {
-  auto type = VectorType::get({int64_t(members.size())}, source.getType());
-  SmallVector<Value> lanes = projectValues(ValueRange{source}, members);
-  if (llvm::all_of(llvm::drop_begin(lanes),
-                   [&](Value lane) { return lane == lanes.front(); }))
-    return b.create<vector::BroadcastOp>(loc, type, lanes.front());
+Value packLanes(OpBuilder &b, Location loc, ArrayRef<Value> lanes, Type elemType) {
+  auto type = VectorType::get({int64_t(lanes.size())}, elemType);
   if (auto first = lanes.front().getDefiningOp<vector::ExtractOp>()) {
     Value packed = first.getVector();
-    if (packed.getType() == type && llvm::all_of(llvm::enumerate(lanes), [&](auto at) {
+    if (packed.getType() == type &&
+        llvm::all_of(llvm::enumerate(lanes), [&](auto at) {
           auto extract = at.value().template getDefiningOp<vector::ExtractOp>();
           return extract && extract.getVector() == packed &&
-                 extract.getStaticPosition() == ArrayRef<int64_t>{int64_t(at.index())};
+                 extract.getStaticPosition() ==
+                     ArrayRef<int64_t>{int64_t(at.index())};
         }))
       return packed;
   }
+  Operation *hoistBefore = nullptr;
+  if (Block *insBlock = b.getInsertionBlock()) {
+    for (Operation *p = insBlock->getParentOp();
+         auto lp = dyn_cast_or_null<scf::ForOp>(p); p = lp->getParentOp()) {
+      if (llvm::all_of(lanes,
+                       [&](Value v) { return lp.isDefinedOutsideOfLoop(v); }))
+        hoistBefore = lp;
+      else
+        break;
+    }
+  }
+  OpBuilder::InsertionGuard guard(b);
+  if (hoistBefore)
+    b.setInsertionPoint(hoistBefore);
+  if (llvm::all_of(llvm::drop_begin(lanes),
+                   [&](Value lane) { return lane == lanes.front(); }))
+    return b.create<vector::BroadcastOp>(loc, type, lanes.front());
   return b.create<vector::FromElementsOp>(loc, type, lanes);
+}
+
+Value packMembers(OpBuilder &b, Location loc, Value source, OwnerBindings members) {
+  SmallVector<Value> lanes = projectValues(ValueRange{source}, members);
+  if (source.getType().isIndex()) {
+    for (Value &lane : lanes) {
+      Operation *hoistBefore = nullptr;
+      if (Block *insBlock = b.getInsertionBlock()) {
+        for (Operation *p = insBlock->getParentOp();
+             auto lp = dyn_cast_or_null<scf::ForOp>(p); p = lp->getParentOp()) {
+          if (lp.isDefinedOutsideOfLoop(lane))
+            hoistBefore = lp;
+          else
+            break;
+        }
+      }
+      OpBuilder::InsertionGuard guard(b);
+      if (hoistBefore)
+        b.setInsertionPoint(hoistBefore);
+      lane = b.create<arith::IndexCastOp>(loc, b.getI64Type(), lane);
+    }
+    return packLanes(b, loc, lanes, b.getI64Type());
+  }
+  return packLanes(b, loc, lanes, source.getType());
 }
 
 bool projectWideDot(OpBuilder &b, Operation *op, OwnerBindings members) {
@@ -178,9 +217,22 @@ bool projectWideDot(OpBuilder &b, Operation *op, OwnerBindings members) {
 
 bool projectScalarVector(OpBuilder &b, Operation *op, OwnerBindings members,
                          size_t width) {
+  auto supportedElem = [](Type t) {
+    return isa<FloatType>(t) || t.isSignlessInteger(1) ||
+           t.isSignlessInteger(32) || t.isSignlessInteger(64);
+  };
+  if (op->getNumResults() != 1 || !supportedElem(op->getResult(0).getType()))
+    return false;
   if (!isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
-           arith::TruncFOp, arith::ExtFOp, math::Exp2Op, math::ExpOp>(op) ||
-      !isa<FloatType>(op->getResult(0).getType()))
+           arith::MaxNumFOp, arith::TruncFOp, arith::ExtFOp, arith::FPToSIOp,
+           arith::SIToFPOp, arith::BitcastOp, arith::CmpFOp, arith::CmpIOp,
+           arith::AndIOp, arith::OrIOp, arith::XOrIOp, arith::SelectOp,
+           math::Exp2Op, math::ExpOp, math::FloorOp, math::FmaOp>(op))
+    return false;
+  bool allowIndexOperands = isa<arith::CmpIOp>(op);
+  if (!llvm::all_of(op->getOperandTypes(), [&](Type t) {
+        return supportedElem(t) || (allowIndexOperands && t.isIndex());
+      }))
     return false;
   Location loc = op->getLoc();
   for (size_t offset = 0; offset < members.size(); offset += width) {
@@ -202,33 +254,70 @@ bool projectScalarVector(OpBuilder &b, Operation *op, OwnerBindings members,
 // The source buffer has no aliases, so only its typed accesses need remapping.
 bool projectPrivateBufferAccess(OpBuilder &b, Operation *op,
                                 OwnerBindings members,
-                                const DenseMap<Value, Value> &buffers) {
+                                const Projection &projection) {
   auto load = dyn_cast<BufferLoad>(op);
   auto store = dyn_cast<BufferStore>(op);
   if (!load && !store)
     return false;
   Value source = load ? load.getBuffer() : store.getBuffer();
-  auto buffer = buffers.lookup(source);
-  if (!buffer)
-    return false;
-  Value row = (load ? load.getIndices() : store.getIndices()).front();
+  ValueRange indices = load ? load.getIndices() : store.getIndices();
+  Value buffer = projection.privateBuffers.lookup(source);
+  if (!buffer) {
+    Operation *def = source.getDefiningOp();
+    if (!def || !projection.sharedOwnerProof || projection.arithmeticLanes <= 1 ||
+        members.size() % projection.arithmeticLanes != 0)
+      return false;
+    bool interleavedWindow =
+        def->hasAttr("cpu.interleaved_score_window") && indices.size() == 1;
+    bool groupBuffer = def->hasAttr("cpu.group_once") && indices.size() == 2 &&
+                       indices[1].getDefiningOp<OwnerLane>();
+    if (!interleavedWindow && !groupBuffer)
+      return false;
+    if (!isShared(indices.front(), members))
+      return false;
+    Value mapped = members.front().lookupOrDefault(source);
+    auto bufTy = dyn_cast<MemRefType>(mapped.getType());
+    if (!bufTy || bufTy.getRank() != 2 || !bufTy.hasStaticShape() ||
+        !bufTy.getLayout().isIdentity() ||
+        bufTy.getDimSize(1) != int64_t(members.size()) ||
+        !(isa<FloatType>(bufTy.getElementType()) ||
+          bufTy.getElementType().isSignlessInteger(32)))
+      return false;
+    buffer = mapped;
+  }
+  Value row = indices.front();
   Location loc = op->getLoc();
   auto element = cast<MemRefType>(buffer.getType()).getElementType();
   if (isShared(row, members)) {
-    auto type = VectorType::get({int64_t(members.size())}, element);
-    Value column = b.create<arith::ConstantIndexOp>(loc, 0);
-    SmallVector<Value, 2> coords{members.front().lookupOrDefault(row), column};
-    if (load) {
-      Value zero = b.create<arith::ConstantOp>(loc, element, b.getZeroAttr(element));
-      Value packet = b.create<vector::TransferReadOp>(
-          loc, type, buffer, coords, zero, ArrayRef<bool>{true});
-      for (auto [lane, member] : llvm::enumerate(members))
-        member.map(load.getValue(),
-                   b.create<vector::ExtractOp>(loc, packet, int64_t(lane)));
-    } else {
-      Value packet = packMembers(b, loc, store.getValue(), members);
-      b.create<vector::TransferWriteOp>(
-          loc, packet, buffer, coords, ArrayRef<bool>{true});
+    size_t step = (projection.arithmeticLanes > 1 &&
+                   members.size() % projection.arithmeticLanes == 0)
+                      ? projection.arithmeticLanes
+                      : members.size();
+    auto type = VectorType::get({int64_t(step)}, element);
+    Value sharedRow = members.front().lookupOrDefault(row);
+    Value zero = load ? b.create<arith::ConstantOp>(loc, element, b.getZeroAttr(element))
+                      : Value{};
+    for (size_t offset = 0; offset < members.size(); offset += step) {
+      auto packetMembers = members.slice(offset, step);
+      Value column = b.create<arith::ConstantIndexOp>(loc, offset);
+      SmallVector<Value, 2> coords{sharedRow, column};
+      if (load) {
+        auto readOp = b.create<vector::TransferReadOp>(
+            loc, type, buffer, coords, zero, ArrayRef<bool>{true});
+        if (offset == 0) {
+          for (StringRef marker : {"cpu.group_score_load", "cpu.score_product"})
+            if (load->hasAttr(marker))
+              readOp->setAttr(marker, b.getUnitAttr());
+        }
+        Value packet = readOp.getResult();
+        for (auto [lane, member] : llvm::enumerate(packetMembers))
+          member.map(load.getValue(),
+                     b.create<vector::ExtractOp>(loc, packet, int64_t(lane)));
+      } else {
+        Value packet = packMembers(b, loc, store.getValue(), packetMembers);
+        b.create<vector::TransferWriteOp>(
+            loc, packet, buffer, coords, ArrayRef<bool>{true});
+      }
     }
   } else {
     for (auto [lane, member] : llvm::enumerate(members)) {
@@ -265,7 +354,7 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
   for (auto *op : ops) {
     if (isa<memref::AllocaOp>(op) && projection.privateBuffers.count(op->getResult(0)))
       continue;
-    if (projectPrivateBufferAccess(b, op, members, projection.privateBuffers))
+    if (projectPrivateBufferAccess(b, op, members, projection))
       continue;
     if (isa<OwnerLane>(op)) {
       for (auto [i, member] : llvm::enumerate(members))

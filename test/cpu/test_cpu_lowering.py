@@ -1593,3 +1593,80 @@ def test_subbyte_record_dot_task_invariant_narrow_cache_and_periodic_unroll():
         I.jit(q6k_gemv, backend="mojo")(rec6, x4, outputs=[out6_m])
         assert torch.allclose(out4_m, ref4, atol=1e-4, rtol=1e-4)
         assert torch.allclose(out6_m, ref6, atol=1e-4, rtol=1e-4)
+
+
+def test_base2_attention_and_grouped_decode_vectorization():
+    """Verify Mojo SLEEF exp2_u10 + vectorized base-2 fexp_u20 and Weft 2D PV carry on alibi_attention."""
+    library, Compiler = _require_compiler()
+    import examples
+
+    q_arg = {"shape": [1, 8, 128, 128], "strides": [131072, 16384, 128, 1], "alias_group": 0}
+    kv_arg = {"shape": [1, 2, 128, 128], "strides": [32768, 16384, 128, 1], "alias_group": 1}
+    v_arg = {"shape": [1, 2, 128, 128], "strides": [32768, 16384, 128, 1], "alias_group": 2}
+    s_arg = {"shape": [8], "strides": [1], "alias_group": 3}
+    o_arg = {"shape": [1, 8, 128, 128], "strides": [131072, 16384, 128, 1], "alias_group": 4}
+    alibi_args = [q_arg, kv_arg, v_arg, s_arg, o_arg, None]
+
+    weft_opts = {
+        "arch": "x86_64",
+        "vector_bits": 512,
+        "vector_registers": 32,
+        "workers": 8,
+        "calibration": "x86",
+        "l1_cache_bytes": 49152,
+        "l2_cache_bytes": 2097152,
+        "amx_bf16": True,
+        "weft_version": "0.2.0",
+        "weft_brgemm_available": True,
+        "weft_brgemm_bf16": True,
+        "weft_brgemm_runtime": "SEQ",
+        "arguments": alibi_args,
+    }
+    mojo_soft_opts = {
+        "arch": "x86_64",
+        "vector_bits": 512,
+        "vector_registers": 32,
+        "workers": 8,
+        "calibration": "x86",
+        "l1_cache_bytes": 49152,
+        "l2_cache_bytes": 2097152,
+        "arguments": alibi_args,
+    }
+    with Compiler(library) as base:
+        alibi_src = I.canonical_ir(examples.alibi_attention)
+        with base.derive({"exits": {"weft": {"options": weft_opts}}}) as cc_w:
+            w_vec = cc_w.compile(alibi_src, exit="weft", through="cpu@vectorized", text=True).decode()
+            assert "math.exp2 " not in w_vec
+            assert "vector<32x128xf32>" in w_vec or "vector<16x128xf32>" in w_vec
+            w_pkg, _ = cc_w.compile_runtime(alibi_src, exit="weft")
+            w_task = json.loads(w_pkg)["task"]
+            assert 'kind="exp2"' not in w_task
+
+        with base.derive({"exits": {"mojo": {"options": mojo_soft_opts}}}) as cc_m:
+            m_pkg, _ = cc_m.compile_runtime(alibi_src, exit="mojo")
+            m_source = json.loads(m_pkg)["source"]
+            assert "intent_exp2f_u10(" in m_source
+            assert "llvm.exp2" not in m_source
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
+    torch.manual_seed(17)
+    q = (torch.randn((1, 8, 128, 128)) * 0.25).bfloat16()
+    k = (torch.randn((1, 2, 128, 128)) * 0.25).bfloat16()
+    v = (torch.randn((1, 2, 128, 128)) * 0.25).bfloat16()
+    slopes = torch.linspace(0.5, 0.0625, 8, dtype=torch.float32)
+    scale = 0.0883883476
+    pos = torch.arange(128, dtype=torch.float32)
+    bias = (pos[None, :] - pos[:, None]) * slopes[:, None, None]
+    k_rep = k.repeat_interleave(4, dim=1).float()
+    v_rep = v.repeat_interleave(4, dim=1).float()
+    scores = (q.float() @ k_rep.transpose(-1, -2)) * scale + bias[None]
+    scores = scores.masked_fill(torch.ones((128, 128), dtype=torch.bool).triu(1), -torch.inf)
+    probs = torch.softmax(scores, dim=-1).bfloat16().float()
+    ref = (probs @ v_rep).bfloat16()
+
+    out_w = I.jit(examples.alibi_attention, backend="weft", library=library).run(q, k, v, slopes, scale)
+    torch.testing.assert_close(out_w.float(), ref.float(), atol=2e-2, rtol=2e-2)
+    if os.environ.get("INTENT_MOJO"):
+        out_m = I.jit(examples.alibi_attention, backend="mojo", library=library).run(q, k, v, slopes, scale)
+        torch.testing.assert_close(out_m.float(), ref.float(), atol=2e-2, rtol=2e-2)

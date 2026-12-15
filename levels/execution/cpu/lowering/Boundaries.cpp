@@ -136,7 +136,8 @@ struct SelectWeightExp : PassWrapper<SelectWeightExp, OperationPass<ModuleOp>> {
   void runOnOperation() final {
     ModuleOp m = getOperation();
     m.walk([&](Operation *op) {
-      if (op->getName().getStringRef() == "math.exp") {
+      StringRef name = op->getName().getStringRef();
+      if (name == "math.exp" || name == "math.exp2" || mapIs(op, "exp2")) {
         if (!op->hasAttr("kir.exp_accuracy") &&
             hasFastMath(op, arith::FastMathFlags::afn) &&
             allowsOutputSubnormalFlush(op, numerical)) {
@@ -167,52 +168,64 @@ struct ExpandWeightExp : PassWrapper<ExpandWeightExp, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExpandWeightExp)
   NumericalOptions numerical;
   explicit ExpandWeightExp(const NumericalOptions &opts) : numerical(opts) {}
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect, math::MathDialect>();
+  }
   void runOnOperation() final {
     getOperation().walk([&](Operation *op) {
       auto impl = op->getAttrOfType<StringAttr>("cpu.weight_exp");
-      if (!mapIs(op, "exp") || !op->getResult(0).getType().isF32() || !impl ||
-          impl != "fexp_u20" || !hasFastMath(op, arith::FastMathFlags::afn) ||
+      bool base2 = mapIs(op, "exp2") || isa<math::Exp2Op>(op);
+      bool natural = mapIs(op, "exp") || isa<math::ExpOp>(op);
+      if ((!base2 && !natural) || op->getNumResults() != 1 ||
+          !op->getResult(0).getType().isF32() || !impl || impl != "fexp_u20" ||
+          !hasFastMath(op, arith::FastMathFlags::afn) ||
           !allowsOutputSubnormalFlush(op, numerical))
         return;
       OpBuilder b(op);
       auto loc = op->getLoc();
-      auto map = [&](StringRef name, ValueRange args, Type result) {
-        OperationState s(loc, "kir.map");
-        s.addOperands(args);
-        s.addTypes(result);
-        s.addAttribute("opcode", b.getStringAttr(name));
-        return b.create(s)->getResult(0);
-      };
+      auto contract = arith::FastMathFlagsAttr::get(
+          b.getContext(), arith::FastMathFlags::contract);
       auto lit = [&](float n) -> Value {
         return b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(n));
       };
-      auto bin = [&](StringRef kind, Value x, Value y) {
-        return map(kind, {x, y}, b.getF32Type());
+      auto bin = [&](StringRef kind, Value x, Value y) -> Value {
+        if (kind == "mul")
+          return b.create<arith::MulFOp>(loc, x, y);
+        return b.create<arith::SubFOp>(loc, x, y);
       };
-      auto cmp = [&](StringRef kind, Value x, Value y) {
-        return map(kind, {x, y}, b.getI1Type());
+      auto fma = [&](Value x, Value y, Value z) -> Value {
+        Value prod = b.create<arith::MulFOp>(loc, x, y, contract);
+        return b.create<arith::AddFOp>(loc, prod, z, contract);
       };
-      auto sel = [&](Value p, Value x, Value y) {
-        return map("select", {p, x, y}, x.getType());
+      auto cmp = [&](StringRef kind, Value x, Value y) -> Value {
+        arith::CmpFPredicate pred =
+            kind == "lt" ? arith::CmpFPredicate::OLT
+                         : (kind == "gt" ? arith::CmpFPredicate::OGT
+                                         : arith::CmpFPredicate::OGE);
+        return b.create<arith::CmpFOp>(loc, pred, x, y);
       };
-      auto convert = [&](Value x, StringRef kind) {
+      auto sel = [&](Value p, Value x, Value y) -> Value {
+        return b.create<arith::SelectOp>(loc, p, x, y);
+      };
+      auto convert = [&](Value x, StringRef kind) -> Value {
         if (kind == "bitcast")
-          return map("bitcast", x, b.getF32Type());
+          return b.create<arith::BitcastOp>(loc, b.getF32Type(), x);
         // fptosi is undefined outside the signed range. Discard exceptional
         // polynomial inputs before conversion, even on an eager SIMD backend.
-        Value usable =
-            map("bit_and",
-                {cmp("ge", x, lit(-0x1p31f)), cmp("lt", x, lit(0x1p31f))},
-                b.getI1Type());
-        return map("cast", sel(usable, x, lit(0)), b.getI32Type());
+        Value usable = b.create<arith::AndIOp>(
+            loc, cmp("ge", x, lit(-0x1p31f)), cmp("lt", x, lit(0x1p31f)));
+        return b.create<arith::FPToSIOp>(loc, b.getI32Type(),
+                                         sel(usable, x, lit(0)));
       };
       Value result = intentdsl::cpu::reducedWeightExp(
-          op->getOperand(0), lit, bin,
-          [&](Value x, Value y, Value z) {
-            return map("fma", {x, y, z}, b.getF32Type());
+          op->getOperand(0), lit, bin, fma, cmp, sel,
+          [&](Value v) -> Value { return b.create<math::FloorOp>(loc, v); },
+          convert,
+          [&](Value v) -> Value {
+            return b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::UNE, v,
+                                           v);
           },
-          cmp, sel, [&](Value v) { return map("floor", v, b.getF32Type()); },
-          convert, [&](Value v) { return map("isnan", v, b.getI1Type()); });
+          base2);
       result.getDefiningOp()->setAttr("cpu.weight_exp",
                                       op->getAttr("cpu.weight_exp"));
       op->getResult(0).replaceAllUsesWith(result);
@@ -239,6 +252,7 @@ struct ScheduleVectorLoops
         signalPassFailure();
         return;
       }
+      fn.walk([](Operation *op) { op->removeAttr("cpu.weight_exp"); });
     }
   }
   const intentdsl::cpu::MatrixMachine *matrix;
@@ -689,9 +703,9 @@ void bind(Unit &u) {
                     machine && machine->integerNarrowCarry,
                     machine ? machine->vectorBits / 32 * machine->ownerRegisters
                             : 0);
-                if (p.features.count("avx512f"))
-                  pm.addPass(std::make_unique<ExpandWeightExp>(p.numerical));
               }
+              if (p.features.count("avx512f"))
+                pm.addPass(std::make_unique<ExpandWeightExp>(p.numerical));
               pm.addPass(std::make_unique<Construct>(
                   phase == "tasked", p.services.get<intentdsl::CallFacts>()));
               if (phase == "formed")

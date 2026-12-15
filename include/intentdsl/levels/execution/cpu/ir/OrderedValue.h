@@ -265,10 +265,11 @@ bindReducedWeightExp(mlir::Operation &space, const OrderedValuePanel &panel,
            !branch.getElseRegion().empty())
     value = fromZeroArm(branch.thenYield().getOperand(0),
                         branch.elseYield().getOperand(0));
-  auto exp = value ? value.getDefiningOp<math::ExpOp>() : math::ExpOp{};
-  if (!exp || (value != weight && !value.hasOneUse()) ||
+  Operation *exp = value ? value.getDefiningOp() : nullptr;
+  if (!exp || !isa<math::ExpOp, math::Exp2Op>(exp) ||
+      (value != weight && !value.hasOneUse()) ||
       exp->hasAttr("kir.exp_accuracy") ||
-      !arith::bitEnumContainsAll(exp.getFastmath(), arith::FastMathFlags::afn))
+      !compilerinfra::hasFastMath(exp, arith::FastMathFlags::afn))
     return llvm::Error::success();
 
   auto isDifference = [&](Value v) {
@@ -276,7 +277,7 @@ bindReducedWeightExp(mlir::Operation &space, const OrderedValuePanel &panel,
     return sub && sub.getLhs() == repeated->replay->getResult(0) &&
            sub.getRhs() == repeated->first.getResult(0);
   };
-  auto input = exp.getOperand();
+  auto input = exp->getOperand(0);
   auto scale = input.getDefiningOp<arith::MulFOp>();
   if (!isDifference(input) && !(scale && (isDifference(scale.getLhs()) ||
                                           isDifference(scale.getRhs()))))

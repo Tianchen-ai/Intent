@@ -13,6 +13,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
+#include <numeric>
 using namespace mlir;
 using namespace compilerinfra;
 namespace intentdsl::cpu {
@@ -521,6 +522,27 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
           Value padded = maybeMarkCommon(rw.create<arith::AddIOp>(loc, exclusive, padding));
           Value trips = maybeMarkCommon(rw.create<arith::DivSIOp>(loc, padded, tile));
           exclusive = maybeMarkCommon(rw.create<arith::MulIOp>(loc, trips, tile));
+        } else if (auto scoreTile =
+                       space.getAttrOfType<IntegerAttr>("cpu.score_tile");
+                   guardedView && scoreTile && machine &&
+                   machine->orderedDotTokens > 0 &&
+                   space.hasAttr("cpu.value_width")) {
+          int64_t step = std::lcm(B, scoreTile.getInt());
+          APInt hiConst;
+          if (step > B && matchPattern(hi0, m_ConstantInt(&hiConst)) &&
+              hiConst.isStrictlyPositive() &&
+              (hiConst.getSExtValue() % step) == 0) {
+            Value tile =
+                maybeMarkCommon(rw.create<arith::ConstantIndexOp>(loc, step));
+            Value padding = maybeMarkCommon(
+                rw.create<arith::ConstantIndexOp>(loc, step - 1));
+            Value padded = maybeMarkCommon(
+                rw.create<arith::AddIOp>(loc, exclusive, padding));
+            Value trips =
+                maybeMarkCommon(rw.create<arith::DivSIOp>(loc, padded, tile));
+            exclusive =
+                maybeMarkCommon(rw.create<arith::MulIOp>(loc, trips, tile));
+          }
         }
         if (guardedView) {
           OperationState check(loc, "cpu.all_finite");
