@@ -126,7 +126,7 @@ capabilities(const llvm::json::Object &opts) {
           true, 16, 12, 8192, "exits/bangc::cnnl-transpose",
           "exits/bangc::cnnl-softmax", "exits/bangc::cnnl-layer-norm",
           "exits/bangc::cnnl-row-cost", "exits/bangc::cnnl-gather-rows",
-          approximateScratch, true, [](mlir::arith::CmpFPredicate pred) {
+          approximateOpScratch, true, [](mlir::arith::CmpFPredicate pred) {
             return streamCmpfPredCode(pred, false) != 0;
           }});
   // MLU370 scheduling policy measured on long scalar folds (8e0c5d62):

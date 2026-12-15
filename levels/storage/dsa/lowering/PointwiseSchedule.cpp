@@ -82,28 +82,14 @@ bool canStepVectorize(Operation &op, const llvm::DenseSet<Value> &scalars) {
   return false;
 }
 
-int64_t f32ScratchTilesFor(Operation &op,
+int64_t f32ScratchTilesFor(Operation &op, const LocalSupply &caps,
                            const compilerinfra::TargetProfile &profile) {
   if (isa<math::ExpOp, math::Exp2Op, math::LogOp, arith::MinimumFOp>(op))
     return 1;
-  if (isa<math::SqrtOp>(op)) {
-    if (compilerinfra::hasFastMath(&op, arith::FastMathFlags::afn,
-                                   profile.numerical) &&
-        compilerinfra::allowsSubnormalFlush(&op, profile.numerical) &&
-        !profile.checkImplementation("exits/bangc::approximate-sqrt"))
-      return 0;
-    return 6;
-  }
-  if (isa<arith::DivFOp>(op)) {
-    if (compilerinfra::hasFastMath(&op, arith::FastMathFlags::arcp,
-                                   profile.numerical)) {
-      if (compilerinfra::allowsSubnormalFlush(&op, profile.numerical) &&
-          !profile.checkImplementation("exits/bangc::reciprocal-product"))
-        return 1;
-      if (!profile.checkImplementation(
-              "exits/bangc::guarded-reciprocal-product"))
-        return 5;
-    }
+  if (isa<math::SqrtOp, arith::DivFOp>(op)) {
+    if (caps.approxScratch)
+      if (auto bytes = caps.approxScratch(&op, profile))
+        return llvm::divideCeil(*bytes, int64_t(sizeof(float)));
     return 6;
   }
   return 0;
@@ -315,7 +301,7 @@ LogicalResult materializePointwiseOwnerSchedule(
 
     for (auto [idx, op] : llvm::enumerate(vectorOps)) {
       f32ScratchTiles =
-          std::max(f32ScratchTiles, f32ScratchTilesFor(*op, profile));
+          std::max(f32ScratchTiles, f32ScratchTilesFor(*op, *caps, profile));
       if (isa<arith::TruncFOp>(*op) && op->getResult(0).getType().isBF16())
         needsBf16Scratch = true;
 
@@ -538,7 +524,7 @@ LogicalResult materializePointwiseOwnerSchedule(
             if (isa<arith::TruncFOp>(*op) &&
                 op->getResult(0).getType().isBF16()) {
               scratch = bf16Scratch;
-            } else if (f32ScratchTilesFor(*op, profile) > 0) {
+            } else if (f32ScratchTilesFor(*op, *caps, profile) > 0) {
               scratch = f32Scratch;
             }
             emitLocalMap(at, *op, slotBuffers[opDstSlot[idx]], count, true,

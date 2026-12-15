@@ -15,7 +15,8 @@ struct LocalSupply {
   std::string libraryEstimator;
   std::string libraryGatherImpl;
   // Scratch bytes per lane for an authorized alternative to certified math.
-  std::optional<int64_t> (*approxScratch)(mlir::Operation *) = nullptr;
+  std::optional<int64_t> (*approxScratch)(
+      mlir::Operation *, const compilerinfra::TargetProfile &) = nullptr;
   bool supportsTicketBatches = false;
   bool (*streamComparison)(mlir::arith::CmpFPredicate) = nullptr;
   int64_t iterationsPerDispatch = 0;
