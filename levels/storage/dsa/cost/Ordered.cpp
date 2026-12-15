@@ -2,6 +2,7 @@
 #include "../decisions/Plan.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 
 namespace CI_UNIT_NAMESPACE {
 using intentdsl::dsa::OwnerChoiceAttr;
@@ -111,8 +112,11 @@ void ownerSupplyCost(compilerinfra::Unit &u) {
             if (sn == "slice_read" || sn == "slice_write")
               ++slices;
             if (auto loop = mlir::dyn_cast<mlir::scf::ForOp>(v)) {
-              if (auto dim = loop.getUpperBound()
-                                 .getDefiningOp<mlir::memref::DimOp>()) {
+              if (auto ub = mlir::getConstantIntValue(loop.getUpperBound());
+                  ub && *ub > 0) {
+                foldSteps = std::max<int64_t>(foldSteps, *ub);
+              } else if (auto dim = loop.getUpperBound()
+                                        .getDefiningOp<mlir::memref::DimOp>()) {
                 if (dim.getConstantIndex())
                   foldSteps = std::max<int64_t>(
                       foldSteps,

@@ -124,7 +124,8 @@ bool ownerValueDependsOn(Value v, Value target) {
 OwnerStreams ownerStreams(func::FuncOp fn,
                           const compilerinfra::TargetProfile &p) {
   auto &space = fn.front().front();
-  if (!fn.getArgAttrOfType<DenseI64ArrayAttr>(0, "block.shape"))
+  if (space.hasAttr("dsa.product_tile") ||
+      !fn.getArgAttrOfType<DenseI64ArrayAttr>(0, "block.shape"))
     return {};
   auto abi = llvm::cantFail(
       llvm::json::parse(fn->getAttrOfType<StringAttr>("kir.abi")));
@@ -144,17 +145,25 @@ OwnerStreams ownerStreams(func::FuncOp fn,
 
   OwnerStreams result;
   for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
-    auto bound = loop.getUpperBound().getDefiningOp<memref::DimOp>();
-    if (!bound || !bound.getConstantIndex() ||
-        !matchPattern(loop.getLowerBound(), m_Zero()) ||
+    if (!matchPattern(loop.getLowerBound(), m_Zero()) ||
         !matchPattern(loop.getStep(), m_One())) {
       continue;
     }
-    auto steps =
-        layout(bound.getSource(), "block.shape")[*bound.getConstantIndex()];
-    if (!steps || steps > INT_MAX) {
+    auto staticSteps = getConstantIntValue(loop.getUpperBound());
+    if (!staticSteps) {
+      auto bound = loop.getUpperBound().getDefiningOp<memref::DimOp>();
+      if (bound && isa<BlockArgument>(bound.getSource()) &&
+          bound.getConstantIndex())
+        staticSteps =
+            layout(bound.getSource(), "block.shape")[*bound.getConstantIndex()];
+    }
+    if (!staticSteps || *staticSteps <= 0 || *staticSteps > INT_MAX) {
       continue;
     }
+    int64_t steps = *staticSteps;
+    int64_t loopBytes = result.bytes;
+    SmallVector<StreamTransfer, 4> loopTransfers;
+    bool hasSliceStream = false;
     for (auto &op : *loop.getBody()) {
       SmallVector<Value> coords;
       Value view;
@@ -199,7 +208,7 @@ OwnerStreams ownerStreams(func::FuncOp fn,
         }
       }
       int64_t width = member >= 0 ? sh[member] : 1, bytes = 0;
-      result.bytes = llvm::alignTo(result.bytes, caps->alignment);
+      loopBytes = llvm::alignTo(loopBytes, caps->alignment);
       if (width <= 0 || __builtin_mul_overflow(width, steps, &bytes) ||
           __builtin_mul_overflow(bytes,
                                  (int64_t)cast<MemRefType>(view.getType())
@@ -207,10 +216,15 @@ OwnerStreams ownerStreams(func::FuncOp fn,
                                      8,
                                  &bytes))
         return {};
-      result.transfers.push_back(
-          {&op, result.bytes, axis, steps, width});
-      if (__builtin_add_overflow(bytes, result.bytes, &result.bytes))
+      loopTransfers.push_back({&op, loopBytes, axis, steps, width});
+      if (member >= 0)
+        hasSliceStream = true;
+      if (__builtin_add_overflow(bytes, loopBytes, &loopBytes))
         return {};
+    }
+    if (hasSliceStream) {
+      llvm::append_range(result.transfers, loopTransfers);
+      result.bytes = loopBytes;
     }
   }
   if (result.bytes > limit)
