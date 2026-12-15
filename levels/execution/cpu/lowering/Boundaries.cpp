@@ -591,13 +591,6 @@ void bind(Unit &u) {
         }},
        COMPILERINFRA_SOURCE});
   u.contributions.push_back(
-      {{"ranked-insertion",
-        "cpu@vectorized",
-        [](OpPassManager &pm, const TargetProfile &p) {
-          intentdsl::cpu::addRankedInsertions(pm, p);
-          return llvm::Error::success();
-        }}, COMPILERINFRA_SOURCE});
-  u.contributions.push_back(
       {{"owner-loop-schedule",
         "cpu@vectorized",
         [](OpPassManager &pm, const TargetProfile &p) {
@@ -652,6 +645,17 @@ void bind(Unit &u) {
         intentdsl::cpu::addIndexedCarryUnroll(patterns, p);
       };
   u.patterns.push_back({std::move(indexedCarryPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution rankedInsertionPattern;
+  rankedInsertionPattern.name = "ranked-insertion";
+  rankedInsertionPattern.at = "cpu@vectorized";
+  rankedInsertionPattern.kind = PatternKind::Rewrite;
+  rankedInsertionPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *, const TargetProfile &p) {
+        intentdsl::cpu::addRankedInsertions(patterns, p);
+      };
+  rankedInsertionPattern.dependentDialects =
+      [](DialectRegistry &registry) { registry.insert<vector::VectorDialect>(); };
+  u.patterns.push_back({std::move(rankedInsertionPattern), COMPILERINFRA_SOURCE});
   auto panelGate = registerPanelFormation(u);
   auto ownerGate = registerOwnerFormation(u);
   for (StringRef phase :
