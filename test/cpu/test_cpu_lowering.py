@@ -1487,3 +1487,109 @@ def test_packed_invariant_column_l1_owner_grouping_and_row_tiling():
         out_mojo = torch.empty((7, 128), dtype=torch.float16)
         I.jit(awq_int4_gemm, backend="mojo")(x, qw, sc, qz, outputs=[out_mojo])
         assert torch.allclose(out_mojo, ref, atol=1e-2, rtol=1e-2)
+
+
+def test_subbyte_record_dot_task_invariant_narrow_cache_and_periodic_unroll():
+    """Fused read-only integer folds cache clamped codes in i8 L1 storage and narrow i16 multiplies."""
+    library, Compiler = _require_compiler()
+    torch = pytest.importorskip("torch")
+    from examples.quantization.ops import q4_projection, q6k_gemv
+    from runtime.cpu.binding.profile import machine_profile
+
+    q4_opts = dict(
+        machine_profile(range(8), 8, 512),
+        calibration="x86",
+        arguments=[
+            {"shape": [64, 4, 144], "strides": [576, 144, 1], "alias_group": 0},
+            {"shape": [4, 256], "strides": [256, 1], "alias_group": 1},
+            {"shape": [64], "strides": [1], "alias_group": 2},
+        ],
+    )
+    q6_opts = dict(
+        machine_profile(range(8), 8, 512),
+        calibration="x86",
+        arguments=[
+            {"shape": [64, 8, 210], "strides": [1680, 210, 1], "alias_group": 0},
+            {"shape": [8, 256], "strides": [256, 1], "alias_group": 1},
+            {"shape": [64], "strides": [1], "alias_group": 2},
+        ],
+    )
+    with Compiler(library) as base, base.derive(
+        {"exits": {"weft": {"options": q4_opts}, "mojo": {"options": q4_opts}}}
+    ) as cc:
+        q4_root = I.canonical_ir(q4_projection)
+        q4_buf = cc.compile(q4_root, exit="weft", through="cpu@buffers", text=True).decode()
+        q4_vec = cc.compile(q4_root, exit="weft", through="cpu@vectorized", text=True).decode()
+        q4_mojo = json.loads(cc.compile_runtime(q4_root, exit="mojo")[0])["source"]
+    assert "cpu.task_setup" in q4_buf
+    assert q4_buf.count("memref<1024xi8>") == 3
+    assert "cpu.owner_batch = 4 : i64" in q4_buf
+    assert q4_vec.count("vector.reduction <add>") == 2
+    # Unrolled periodic strips deduplicate each 32-byte packed pair to 8 vector loads per owner (32 for batch=4).
+    assert sum(
+        1 for line in q4_mojo.splitlines()
+        if "v3.unsafe_offset" in line and "unsafe_load[width=16]" in line
+    ) == 32
+
+    with Compiler(library) as base, base.derive(
+        {"exits": {"weft": {"options": q6_opts}, "mojo": {"options": q6_opts}}}
+    ) as cc:
+        q6_root = I.canonical_ir(q6k_gemv)
+        q6_vec = cc.compile(q6_root, exit="weft", through="cpu@vectorized", text=True).decode()
+    assert "memref<2048xi8>" in q6_vec
+    assert any("arith.muli" in line and "vector<16xi16>" in line for line in q6_vec.splitlines())
+
+    torch.manual_seed(7)
+    rec4 = torch.randint(0, 256, (16, 4, 144), dtype=torch.uint8)
+    rec4[:, :, :4] = (torch.randn((16, 4, 2), dtype=torch.float32) * 0.05).to(torch.float16).view(torch.uint8)
+    x4 = torch.randn((4, 256), dtype=torch.float32)
+
+    abs_x = x4.abs()
+    mag, pos = abs_x.max(dim=1)
+    inv = torch.where(mag > 0, -127.0 / x4[torch.arange(4), pos], torch.zeros_like(mag))
+    scale = torch.where(mag > 0, 1.0 / inv, torch.zeros_like(mag))
+    codes = torch.clamp(torch.round(x4 * inv[:, None]), -128.0, 127.0).to(torch.int32)
+
+    j = torch.arange(256)
+    grp = j // 32
+    low = rec4[:, :, 4 + grp % 4].to(torch.int32)
+    high = rec4[:, :, 8 + grp % 4].to(torch.int32)
+    extra = rec4[:, :, 12 + grp % 4].to(torch.int32)
+    sc = torch.where(grp[None, None, :] < 4, low & 63, ((low >> 6) << 4) | (extra & 15))
+    mn = torch.where(grp[None, None, :] < 4, high & 63, ((high >> 6) << 4) | (extra >> 4))
+    packed = rec4[:, :, 16 + 32 * (j // 64) + j % 32].to(torch.int32)
+    w4 = (packed >> (((grp % 2) * 4)[None, None, :])) & 15
+    d4 = rec4[:, :, 0:2].contiguous().view(torch.float16).squeeze(-1).to(torch.float32)
+    m4 = rec4[:, :, 2:4].contiguous().view(torch.float16).squeeze(-1).to(torch.float32)
+    pos_sum = d4 * (sc * w4 * codes[None, :, :]).sum(dim=-1).to(torch.float32)
+    neg_sum = m4 * (mn * codes[None, :, :]).sum(dim=-1).to(torch.float32)
+    ref4 = (scale[None, :] * (pos_sum - neg_sum)).sum(dim=-1)
+
+    out4_w = torch.empty((16,), dtype=torch.float32)
+    I.jit(q4_projection, backend="weft")(rec4, x4, outputs=[out4_w])
+    assert torch.allclose(out4_w, ref4, atol=1e-4, rtol=1e-4)
+
+    rec6 = torch.randint(0, 256, (16, 4, 210), dtype=torch.uint8)
+    rec6[:, :, 208:210] = (torch.randn((16, 4, 1), dtype=torch.float32) * 0.05).to(torch.float16).view(torch.uint8)
+    half = j // 128
+    quad = (j % 128) // 32
+    lane = j % 32
+    lo6 = rec6[:, :, half * 64 + (quad % 2) * 32 + lane].to(torch.int32)
+    hi6 = rec6[:, :, 128 + half * 32 + lane].to(torch.int32)
+    l6 = (lo6 >> ((4 * (quad // 2))[None, None, :])) & 15
+    h6 = (hi6 >> ((2 * quad)[None, None, :])) & 3
+    sub6 = rec6[:, :, 192 + j // 16].view(torch.int8).to(torch.int32)
+    d6 = rec6[:, :, 208:210].contiguous().view(torch.float16).squeeze(-1).to(torch.float32)
+    tot6 = (((l6 | (h6 << 4)) - 32) * codes[None, :, :] * sub6).sum(dim=-1).to(torch.float32)
+    ref6 = ((d6 * scale[None, :]) * tot6).sum(dim=-1)
+
+    out6_w = torch.empty((16,), dtype=torch.float32)
+    I.jit(q6k_gemv, backend="weft")(rec6, x4, outputs=[out6_w])
+    assert torch.allclose(out6_w, ref6, atol=1e-4, rtol=1e-4)
+    if os.environ.get("INTENT_MOJO"):
+        out4_m = torch.empty((16,), dtype=torch.float32)
+        out6_m = torch.empty((16,), dtype=torch.float32)
+        I.jit(q4_projection, backend="mojo")(rec4, x4, outputs=[out4_m])
+        I.jit(q6k_gemv, backend="mojo")(rec6, x4, outputs=[out6_m])
+        assert torch.allclose(out4_m, ref4, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(out6_m, ref6, atol=1e-4, rtol=1e-4)

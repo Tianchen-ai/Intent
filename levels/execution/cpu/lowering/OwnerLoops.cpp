@@ -42,6 +42,8 @@ bool hasSharedPointWork(scf::ForOp first, scf::ForOp second,
               &peer, &op,
               [&](Value lhs, Value rhs) {
                 return success(common.lookup(rhs) == lhs ||
+                               (!common.contains(rhs) && lhs == rhs &&
+                                first.isDefinedOutsideOfLoop(lhs)) ||
                                (sameCapture && sameCapture(lhs, rhs)));
               },
               nullptr, OperationEquivalence::IgnoreLocations))
@@ -61,8 +63,9 @@ bool hasSharedPointWork(scf::ForOp first, scf::ForOp second,
   return false;
 }
 
-void fuseReadOnlyPointLoops(func::FuncOp fn, Operation &task, Operation &space,
-                            const RowMachine &caps, const CallFacts &facts) {
+} // namespace
+
+void fuseReadOnlyIntegerPointLoops(Operation &space, const RowMachine &caps) {
   IRRewriter rewriter(space.getContext());
   auto ownerBatch = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
   int64_t owners = ownerBatch ? ownerBatch.getInt() : 1;
@@ -75,7 +78,7 @@ void fuseReadOnlyPointLoops(func::FuncOp fn, Operation &task, Operation &space,
                         [](Type type) { return type.isSignlessInteger(); }) &&
            llvm::all_of(loop.getBody()->without_terminator(), [](Operation &op) {
              return isa<memref::LoadOp>(op) ||
-                    (op.getNumRegions() == 0 && isPure(&op));
+                    (op.getNumRegions() == 0 && isMemoryEffectFree(&op));
            });
   };
   space.walk<WalkOrder::PostOrder>([&](Block *body) {
@@ -97,11 +100,36 @@ void fuseReadOnlyPointLoops(func::FuncOp fn, Operation &task, Operation &space,
       if (llvm::any_of(first.getResults(), [&](Value v) { return inputs.contains(v); }) ||
           !hasSharedPointWork(first, second))
         continue;
-      op = fuseIndependentSiblingForLoops(first, second, rewriter);
+      auto fused = fuseIndependentSiblingForLoops(first, second, rewriter);
+      op = fused.getOperation();
+      SmallVector<Operation *> kept;
+      for (Operation &inst :
+           llvm::make_early_inc_range(fused.getBody()->without_terminator())) {
+        Operation *match = nullptr;
+        for (Operation *prev : kept) {
+          if (OperationEquivalence::isEquivalentTo(
+                  prev, &inst, OperationEquivalence::exactValueMatch, nullptr,
+                  OperationEquivalence::IgnoreLocations)) {
+            match = prev;
+            break;
+          }
+        }
+        if (match)
+          rewriter.replaceOp(&inst, match->getResults());
+        else
+          kept.push_back(&inst);
+      }
       DominanceInfo dominance(op);
       eliminateCommonSubExpressions(rewriter, dominance, op);
     }
   });
+}
+
+namespace {
+void fuseReadOnlyPointLoops(func::FuncOp fn, Operation &task, Operation &space,
+                            const RowMachine &caps, const CallFacts &facts) {
+  fuseReadOnlyIntegerPointLoops(space, caps);
+  IRRewriter rewriter(space.getContext());
 
   if (!caps.materializeMatrixScores || !caps.vectorBits)
     return;
@@ -225,6 +253,198 @@ void unrollShortWindow(Operation &space, unsigned budget) {
   }
 }
 
+void simplifyAndDeduplicateReadOnlyBlock(Operation &space, Block &block) {
+  IRRewriter rewriter(space.getContext());
+  Block &topBlock = space.getRegion(0).front();
+  Operation *topAncestor = block.getParentOp();
+  while (topAncestor && topAncestor->getBlock() != &topBlock)
+    topAncestor = topAncestor->getParentOp();
+  SmallVector<arith::ConstantOp> constants;
+  if (&block != &topBlock && topAncestor) {
+    for (Operation &top : topBlock.without_terminator()) {
+      if (&top == topAncestor)
+        break;
+      if (auto cst = dyn_cast<arith::ConstantOp>(top))
+        constants.push_back(cst);
+    }
+  }
+  auto findOrMaterializeConstant = [&](Operation &anchor, Attribute attr,
+                                       Type type) -> Value {
+    auto typedAttr = llvm::dyn_cast_if_present<TypedAttr>(attr);
+    if (!typedAttr)
+      return {};
+    for (auto cst : constants) {
+      if (cst.getValue() == typedAttr && cst.getResult().getType() == type &&
+          (cst->getBlock() != &block || cst->isBeforeInBlock(&anchor))) {
+        if (anchor.hasAttr("cpu.owner_common"))
+          cst->setAttr("cpu.owner_common", rewriter.getUnitAttr());
+        return cst.getResult();
+      }
+    }
+    if (!arith::ConstantOp::isBuildableWith(typedAttr, type))
+      return {};
+    rewriter.setInsertionPoint(&anchor);
+    auto created =
+        rewriter.create<arith::ConstantOp>(anchor.getLoc(), type, typedAttr);
+    if (anchor.hasAttr("cpu.owner_common"))
+      created->setAttr("cpu.owner_common", rewriter.getUnitAttr());
+    constants.push_back(created);
+    return created.getResult();
+  };
+
+  SmallVector<Operation *> keptPure;
+  SmallVector<Operation *> keptReads;
+  SmallVector<Operation *> forwardOps;
+  for (Operation &inst : block.without_terminator())
+    forwardOps.push_back(&inst);
+  for (Operation *opPtr : forwardOps) {
+    Operation &inst = *opPtr;
+    if (auto cst = dyn_cast<arith::ConstantOp>(inst)) {
+      Value existing;
+      for (auto prev : constants) {
+        if (prev != cst && prev.getValue() == cst.getValue() &&
+            prev.getResult().getType() == cst.getResult().getType() &&
+            (prev->getBlock() != &block || prev->isBeforeInBlock(&inst))) {
+          if (inst.hasAttr("cpu.owner_common"))
+            prev->setAttr("cpu.owner_common", rewriter.getUnitAttr());
+          existing = prev.getResult();
+          break;
+        }
+      }
+      if (existing) {
+        rewriter.replaceOp(&inst, existing);
+        continue;
+      }
+      constants.push_back(cst);
+      keptPure.push_back(&inst);
+      continue;
+    }
+    bool isRead = isa<memref::LoadOp, vector::TransferReadOp>(inst);
+    bool isPureOp = inst.getNumRegions() == 0 && isMemoryEffectFree(&inst);
+    if (!isRead && !isPureOp) {
+      keptReads.clear();
+      continue;
+    }
+    if (isPureOp && inst.getNumResults() == 1) {
+      SmallVector<OpFoldResult, 1> folded;
+      if (succeeded(inst.fold(folded)) && folded.size() == 1 && folded[0]) {
+        if (auto val = llvm::dyn_cast_if_present<Value>(folded[0])) {
+          rewriter.replaceOp(&inst, val);
+          continue;
+        }
+        if (auto attr = llvm::dyn_cast_if_present<Attribute>(folded[0])) {
+          if (Value cst = findOrMaterializeConstant(
+                  inst, attr, inst.getResult(0).getType())) {
+            rewriter.replaceOp(&inst, cst);
+            continue;
+          }
+        }
+      }
+    }
+    auto &pool = isRead ? keptReads : keptPure;
+    Operation *match = nullptr;
+    for (Operation *prev : pool) {
+      if (OperationEquivalence::isEquivalentTo(
+              prev, &inst, OperationEquivalence::exactValueMatch, nullptr,
+              OperationEquivalence::IgnoreLocations)) {
+        match = prev;
+        break;
+      }
+    }
+    if (match) {
+      if (inst.hasAttr("cpu.owner_common"))
+        match->setAttr("cpu.owner_common", rewriter.getUnitAttr());
+      rewriter.replaceOp(&inst, match->getResults());
+    } else {
+      pool.push_back(&inst);
+    }
+  }
+  SmallVector<Operation *> cleanupOps;
+  for (Operation &inst : block.without_terminator())
+    cleanupOps.push_back(&inst);
+  for (Operation *inst : llvm::reverse(cleanupOps)) {
+    if (inst->use_empty() &&
+        (isa<memref::LoadOp, vector::TransferReadOp>(inst) ||
+         (inst->getNumRegions() == 0 && isMemoryEffectFree(inst))))
+      rewriter.eraseOp(inst);
+  }
+}
+
+} // namespace
+
+void unrollPeriodicStripLoops(func::FuncOp fn, Operation &space) {
+  SmallVector<scf::ForOp> candidates;
+  space.walk([&](scf::ForOp loop) {
+    if (!loop.getBody()->getOps<scf::ForOp>().empty() ||
+        loop.getNumResults() == 0 ||
+        !llvm::all_of(loop.getResultTypes(),
+                      [](Type t) { return isa<VectorType>(t); }))
+      return;
+    auto lo = staticCpuIndexVal(fn, loop.getLowerBound());
+    auto hi = staticCpuIndexVal(fn, loop.getUpperBound());
+    auto step = staticCpuIndexVal(fn, loop.getStep());
+    if (!lo || !hi || !step || *lo < 0 || *step <= 1 || *hi <= *lo ||
+        (*hi - *lo) % *step != 0)
+      return;
+    int64_t trip = (*hi - *lo) / *step;
+    if (trip < 2 || trip > 16)
+      return;
+    bool hasPeriodicSubblock = false;
+    for (Operation *user : loop.getInductionVar().getUsers()) {
+      if (isa<arith::DivUIOp, arith::DivSIOp, arith::FloorDivSIOp,
+              arith::RemUIOp, arith::RemSIOp>(user) &&
+          user->getOperand(0) == loop.getInductionVar()) {
+        auto div = staticCpuIndexVal(fn, user->getOperand(1));
+        if (div && *div > *step) {
+          hasPeriodicSubblock = true;
+          break;
+        }
+      }
+    }
+    if (!hasPeriodicSubblock)
+      return;
+    unsigned ops = 0;
+    for (Operation &op : loop.getBody()->without_terminator()) {
+      if (!isa<memref::LoadOp, vector::TransferReadOp>(op) &&
+          (op.getNumRegions() != 0 || !isMemoryEffectFree(&op)))
+        return;
+      ++ops;
+    }
+    if (ops * trip <= 1280)
+      candidates.push_back(loop);
+  });
+  IRRewriter rewriter(space.getContext());
+  SmallPtrSet<Block *, 4> blocks;
+  for (scf::ForOp loop : candidates) {
+    int64_t lo = *staticCpuIndexVal(fn, loop.getLowerBound());
+    int64_t hi = *staticCpuIndexVal(fn, loop.getUpperBound());
+    int64_t step = *staticCpuIndexVal(fn, loop.getStep());
+    int64_t trip = (hi - lo) / step;
+    Block *parent = loop->getBlock();
+    rewriter.setInsertionPoint(loop);
+    SmallVector<Value> carries(loop.getInitArgs());
+    for (int64_t t = 0; t < trip; ++t) {
+      IRMapping map;
+      Value iv =
+          rewriter.create<arith::ConstantIndexOp>(loop.getLoc(), lo + t * step);
+      map.map(loop.getInductionVar(), iv);
+      for (auto [arg, carry] :
+           llvm::zip_equal(loop.getRegionIterArgs(), carries))
+        map.map(arg, carry);
+      for (Operation &inst : loop.getBody()->without_terminator())
+        rewriter.clone(inst, map);
+      carries.clear();
+      for (Value yielded : loop.getBody()->getTerminator()->getOperands())
+        carries.push_back(map.lookupOrDefault(yielded));
+    }
+    rewriter.replaceOp(loop, carries);
+    blocks.insert(parent);
+  }
+  for (Block *parent : blocks)
+    simplifyAndDeduplicateReadOnlyBlock(space, *parent);
+}
+
+namespace {
 bool vectorElement(Type t) {
   return t.isF32() || t.isBF16() || t.isF16() || t.isIndex() ||
          t.isInteger(1) || t.isInteger(32) || t.isInteger(64);
@@ -503,6 +723,8 @@ struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
       Operation &space = task.getRegion(0).front().front();
       if (caps.windowUnrollBudget)
         unrollShortWindow(space, caps.windowUnrollBudget);
+      if (caps.vectorBits > 0)
+        unrollPeriodicStripLoops(fn, space);
       if (caps.clampOwnerPrefixes)
         scheduleOwnerPrefixes(fn, space);
       fuseReadOnlyPointLoops(fn, task, space, caps, facts);

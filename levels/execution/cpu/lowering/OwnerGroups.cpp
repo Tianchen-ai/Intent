@@ -534,6 +534,8 @@ struct ProjectOwnerGroups : PassWrapper<ProjectOwnerGroups, OperationPass<Module
       auto &space = fn.front().front().getRegion(0).front().front();
       if (failed(materializeProductFold(space, facts, machine.materializeMatrixScores)))
         return signalPassFailure();
+      if (machine.vectorBits > 0)
+        unrollPeriodicStripLoops(fn, space);
       projectOwnerGroup(fn, space, machine);
     }
   }

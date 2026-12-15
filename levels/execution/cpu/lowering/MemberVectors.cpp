@@ -968,6 +968,180 @@ struct VectorizeMemberStrip : OpRewritePattern<scf::ForOp> {
     if (!plan)
       return failure();
 
+    if (!plan->reductions.empty()) {
+      SmallVector<arith::MulIOp> candidateMuls;
+      for (Operation &op : loop.getBody()->without_terminator())
+        if (auto mul = dyn_cast<arith::MulIOp>(op);
+            mul && mul.getType().isInteger(32) &&
+            plan->lane(mul.getResult()) == Lane::Varying)
+          candidateMuls.push_back(mul);
+      if (!candidateMuls.empty()) {
+        auto intInterval = [](auto &self, Value v,
+                              unsigned depth) -> std::optional<std::pair<int64_t, int64_t>> {
+          if (depth > 12 || !v.getType().isSignlessInteger())
+            return std::nullopt;
+          unsigned bw = v.getType().getIntOrFloatBitWidth();
+          if (bw > 32)
+            return std::nullopt;
+          if (auto cst = v.getDefiningOp<arith::ConstantIntOp>()) {
+            int64_t c = cst.getValue()
+                            ? cast<IntegerAttr>(cst.getValue()).getValue().getSExtValue()
+                            : 0;
+            return std::make_pair(c, c);
+          }
+          Operation *op = v.getDefiningOp();
+          if (!op)
+            return std::nullopt;
+          if (auto ext = dyn_cast<arith::ExtSIOp>(op)) {
+            unsigned sbw = ext.getIn().getType().getIntOrFloatBitWidth();
+            if (sbw >= 1 && sbw <= 16)
+              return std::make_pair(-(int64_t(1) << (sbw - 1)),
+                                    (int64_t(1) << (sbw - 1)) - 1);
+            return std::nullopt;
+          }
+          if (auto ext = dyn_cast<arith::ExtUIOp>(op)) {
+            unsigned sbw = ext.getIn().getType().getIntOrFloatBitWidth();
+            if (sbw >= 1 && sbw <= 16)
+              return std::make_pair(int64_t(0), (int64_t(1) << sbw) - 1);
+            return std::nullopt;
+          }
+          if (auto andOp = dyn_cast<arith::AndIOp>(op)) {
+            auto a = self(self, andOp.getLhs(), depth + 1);
+            auto b = self(self, andOp.getRhs(), depth + 1);
+            if (a && b && a->first >= 0 && b->first >= 0)
+              return std::make_pair(int64_t(0), std::min(a->second, b->second));
+            if (b && b->first >= 0)
+              return std::make_pair(int64_t(0), b->second);
+            if (a && a->first >= 0)
+              return std::make_pair(int64_t(0), a->second);
+            return std::nullopt;
+          }
+          if (auto orOp = dyn_cast<arith::OrIOp>(op)) {
+            auto a = self(self, orOp.getLhs(), depth + 1);
+            auto b = self(self, orOp.getRhs(), depth + 1);
+            if (a && b && a->first >= 0 && b->first >= 0 &&
+                a->second <= 32767 && b->second <= 32767)
+              return std::make_pair(std::max(a->first, b->first),
+                                    a->second + b->second);
+            return std::nullopt;
+          }
+          if (auto shl = dyn_cast<arith::ShLIOp>(op)) {
+            auto a = self(self, shl.getLhs(), depth + 1);
+            auto b = self(self, shl.getRhs(), depth + 1);
+            if (a && b && a->first >= 0 && b->first >= 0 && b->second < 16 &&
+                a->second <= (32767 >> b->second))
+              return std::make_pair(a->first << b->first,
+                                    a->second << b->second);
+            return std::nullopt;
+          }
+          if (auto shr = dyn_cast<arith::ShRUIOp>(op)) {
+            auto a = self(self, shr.getLhs(), depth + 1);
+            auto b = self(self, shr.getRhs(), depth + 1);
+            if (a && b && a->first >= 0 && b->first >= 0 && b->second < 32)
+              return std::make_pair(a->first >> b->second,
+                                    a->second >> b->first);
+            return std::nullopt;
+          }
+          if (auto add = dyn_cast<arith::AddIOp>(op)) {
+            auto a = self(self, add.getLhs(), depth + 1);
+            auto b = self(self, add.getRhs(), depth + 1);
+            if (a && b && std::abs(a->first) <= (1LL << 29) &&
+                std::abs(a->second) <= (1LL << 29) &&
+                std::abs(b->first) <= (1LL << 29) &&
+                std::abs(b->second) <= (1LL << 29))
+              return std::make_pair(a->first + b->first, a->second + b->second);
+            return std::nullopt;
+          }
+          if (auto sub = dyn_cast<arith::SubIOp>(op)) {
+            auto a = self(self, sub.getLhs(), depth + 1);
+            auto b = self(self, sub.getRhs(), depth + 1);
+            if (a && b && std::abs(a->first) <= (1LL << 29) &&
+                std::abs(a->second) <= (1LL << 29) &&
+                std::abs(b->first) <= (1LL << 29) &&
+                std::abs(b->second) <= (1LL << 29))
+              return std::make_pair(a->first - b->second, a->second - b->first);
+            return std::nullopt;
+          }
+          if (auto mul = dyn_cast<arith::MulIOp>(op)) {
+            auto a = self(self, mul.getLhs(), depth + 1);
+            auto b = self(self, mul.getRhs(), depth + 1);
+            if (a && b && std::abs(a->first) <= 65536 &&
+                std::abs(a->second) <= 65536 && std::abs(b->first) <= 65536 &&
+                std::abs(b->second) <= 65536) {
+              int64_t p0 = a->first * b->first, p1 = a->first * b->second;
+              int64_t p2 = a->second * b->first, p3 = a->second * b->second;
+              return std::make_pair(std::min({p0, p1, p2, p3}),
+                                    std::max({p0, p1, p2, p3}));
+            }
+            return std::nullopt;
+          }
+          if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+            auto t = self(self, sel.getTrueValue(), depth + 1);
+            auto f = self(self, sel.getFalseValue(), depth + 1);
+            if (t && f)
+              return std::make_pair(std::min(t->first, f->first),
+                                    std::max(t->second, f->second));
+            return std::nullopt;
+          }
+          return std::nullopt;
+        };
+        auto fitsSignedI16 = [&](Value v) {
+          auto r = intInterval(intInterval, v, 0);
+          return r && r->first >= -32768 && r->second <= 32767;
+        };
+        struct MulNarrow {
+          arith::MulIOp op;
+          bool resultFitsI16;
+        };
+        SmallVector<MulNarrow> toNarrow;
+        for (arith::MulIOp mul : candidateMuls)
+          if (fitsSignedI16(mul.getLhs()) && fitsSignedI16(mul.getRhs()))
+            toNarrow.push_back({mul, fitsSignedI16(mul.getResult())});
+        auto isAlreadyExt16 = [](Value v) {
+          if (auto s = v.getDefiningOp<arith::ExtSIOp>())
+            return s.getIn().getType().getIntOrFloatBitWidth() <= 16;
+          if (auto u = v.getDefiningOp<arith::ExtUIOp>())
+            return u.getIn().getType().getIntOrFloatBitWidth() < 16;
+          return false;
+        };
+        Type i16 = rw.getI16Type();
+        for (auto [mul, resFits] : toNarrow) {
+          OpBuilder::InsertionGuard guard(rw);
+          rw.setInsertionPoint(mul);
+          Location mloc = mul.getLoc();
+          if (resFits) {
+            Value lhs = mul.getLhs(), rhs = mul.getRhs();
+            Lane lhsLane = plan->lane(lhs), rhsLane = plan->lane(rhs);
+            Value lhs16 = rw.create<arith::TruncIOp>(mloc, i16, lhs);
+            Value rhs16 = rw.create<arith::TruncIOp>(mloc, i16, rhs);
+            Value prod16 = rw.create<arith::MulIOp>(mloc, lhs16, rhs16);
+            Value ext = rw.create<arith::ExtSIOp>(mloc, mul.getType(), prod16);
+            plan->lanes[lhs16] = lhsLane;
+            plan->lanes[rhs16] = rhsLane;
+            plan->lanes[prod16] = Lane::Varying;
+            plan->lanes[ext] = Lane::Varying;
+            Value oldRes = mul.getResult();
+            for (auto &red : plan->reductions)
+              if (red.term == oldRes)
+                red.term = ext;
+            rw.replaceOp(mul, ext);
+          } else {
+            for (unsigned idx = 0; idx < 2; ++idx) {
+              Value opnd = mul->getOperand(idx);
+              if (isAlreadyExt16(opnd))
+                continue;
+              Lane opLane = plan->lane(opnd);
+              Value t16 = rw.create<arith::TruncIOp>(mloc, i16, opnd);
+              Value e32 = rw.create<arith::ExtSIOp>(mloc, mul.getType(), t16);
+              plan->lanes[t16] = opLane;
+              plan->lanes[e32] = opLane;
+              rw.modifyOpInPlace(mul, [&] { mul->setOperand(idx, e32); });
+            }
+          }
+        }
+      }
+    }
+
     shared::hoistOwnerScalars(loop, [](Operation *) { return false; });
     Location loc = loop.getLoc();
     auto strip = shared::stripMineOwner(rw, loop, plan->width);

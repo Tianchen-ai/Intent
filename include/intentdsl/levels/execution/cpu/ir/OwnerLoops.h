@@ -9,6 +9,7 @@
 namespace intentdsl {
 struct CallFacts;
 namespace cpu {
+struct RowMachine;
 
 struct OwnerPrefix {
   mlir::Value cmpResult, boundVal;
@@ -18,6 +19,9 @@ std::optional<OwnerPrefix> readOwnerPrefix(mlir::scf::ForOp);
 void scheduleOwnerPrefixes(mlir::func::FuncOp, mlir::Operation &space);
 bool planWideOwnerTile(mlir::func::FuncOp, mlir::Operation &space,
                        int64_t batch);
+void fuseReadOnlyIntegerPointLoops(mlir::Operation &space,
+                                   const RowMachine &caps);
+void unrollPeriodicStripLoops(mlir::func::FuncOp fn, mlir::Operation &space);
 llvm::DenseSet<mlir::Value> immutableOwnerViews(mlir::func::FuncOp,
     mlir::Operation &task, mlir::Operation &space, const CallFacts &);
 void addOwnerLoopSchedule(mlir::OpPassManager &,

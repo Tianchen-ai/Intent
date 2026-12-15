@@ -541,6 +541,8 @@ void ownerCost(Unit &u) {
             double trip = keySpan;
             double stridedBytes = 0.;
             int64_t regCarryFloats = 0;
+            int64_t vecLanes = std::max<int64_t>(1, rm->vectorBits / 32);
+            int64_t innerVecFloats = 0;
             auto evalBound = [&](mlir::Value v) -> std::optional<int64_t> {
               if (auto cOp = v.getDefiningOp<mlir::arith::ConstantIndexOp>())
                 return cOp.value();
@@ -554,10 +556,43 @@ void ownerCost(Unit &u) {
               return std::nullopt;
             };
             for (auto loop : o->getRegion(0).front().getOps<mlir::scf::ForOp>()) {
-              if (together && !panel)
+              if (together && !panel) {
                 stridedBytes += stridedFoldBytes(
                     loop, o->getRegion(0).front().getArgument(shared->axis),
                     *f);
+                loop.walk([&](mlir::scf::ForOp inner) {
+                  if (!inner.getBody()->getOps<mlir::scf::ForOp>().empty() ||
+                      inner.getNumResults() == 0 ||
+                      evalBound(inner.getStep()) != 1)
+                    return;
+                  auto ilb = evalBound(inner.getLowerBound());
+                  auto iub = evalBound(inner.getUpperBound());
+                  if (!ilb || !iub || *iub - *ilb < vecLanes)
+                    return;
+                  bool intCarry = llvm::all_of(
+                      inner.getResultTypes(),
+                      [](mlir::Type t) { return t.isSignlessInteger(); });
+                  bool fpReassoc =
+                      inner->hasAttr("kir.reassociate") &&
+                      llvm::all_of(inner.getResultTypes(), [](mlir::Type t) {
+                        return t.isIntOrFloat();
+                      });
+                  if (!intCarry && !fpReassoc)
+                    return;
+                  int64_t ownerLoads = 0;
+                  for (auto ld : inner.getBody()->getOps<mlir::memref::LoadOp>())
+                    if (llvm::any_of(ld.getIndices(), [&](mlir::Value idx) {
+                          return !intentdsl::cpu::invariantOwnerValue(
+                              idx, *o, *shared);
+                        }))
+                      ++ownerLoads;
+                  if (ownerLoads >= 2)
+                    innerVecFloats = std::max(
+                        innerVecFloats,
+                        (int64_t(inner.getNumResults()) + ownerLoads) *
+                            vecLanes);
+                });
+              }
               if (!panel) {
                 auto lb = evalBound(loop.getLowerBound());
                 auto ub = evalBound(loop.getUpperBound());
@@ -572,6 +607,7 @@ void ownerCost(Unit &u) {
                 }
               }
             }
+            regCarryFloats = std::max(regCarryFloats, innerVecFloats);
             auto bytes = shared->readBytes * trip * n / ownersPerLoad;
             // A fully retained window eliminates the second projection's
             // shared input loads. A partial window still replays them.

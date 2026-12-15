@@ -2,6 +2,7 @@
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
@@ -19,6 +20,8 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/RegionUtils.h"
+#include <cmath>
+#include <limits>
 
 #define GET_OP_CLASSES
 #include "Ops.h.inc"
@@ -491,7 +494,108 @@ struct CachedValue {
   Value value;
   Slice slice;
   Value storage;
+  Type storageType;
+  bool unsignedStorage = false;
 };
+
+std::optional<std::pair<double, double>> floatInterval(Value v,
+                                                       unsigned depth = 0) {
+  if (depth > 8)
+    return std::nullopt;
+  if (auto cst = v.getDefiningOp<arith::ConstantOp>()) {
+    if (auto fa = dyn_cast<FloatAttr>(cst.getValue())) {
+      if (!fa.getValue().isNaN() && !fa.getValue().isInfinity()) {
+        double c = fa.getValue().convertToDouble();
+        return std::make_pair(c, c);
+      }
+    }
+    return std::nullopt;
+  }
+  Operation *op = v.getDefiningOp();
+  if (!op)
+    return std::nullopt;
+  auto isMap = [&](StringRef code) {
+    return op->getName().getStringRef() == "kir.map" &&
+           op->getAttrOfType<StringAttr>("opcode") == code;
+  };
+  if (isa<arith::NegFOp>(op) || isMap("negate")) {
+    if (auto sub = floatInterval(op->getOperand(0), depth + 1))
+      return std::make_pair(-sub->second, -sub->first);
+    return std::nullopt;
+  }
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  if (isa<arith::MaximumFOp, arith::MaxNumFOp>(op) || isMap("maximum")) {
+    auto lhs = floatInterval(op->getOperand(0), depth + 1);
+    auto rhs = floatInterval(op->getOperand(1), depth + 1);
+    if (!lhs && !rhs)
+      return std::nullopt;
+    double lo = (lhs && rhs) ? std::max(lhs->first, rhs->first)
+                             : (lhs ? lhs->first : rhs->first);
+    double hi = (lhs && rhs) ? std::max(lhs->second, rhs->second) : inf;
+    return std::make_pair(lo, hi);
+  }
+  if (isa<arith::MinimumFOp, arith::MinNumFOp>(op) || isMap("minimum")) {
+    auto lhs = floatInterval(op->getOperand(0), depth + 1);
+    auto rhs = floatInterval(op->getOperand(1), depth + 1);
+    if (!lhs && !rhs)
+      return std::nullopt;
+    double lo = (lhs && rhs) ? std::min(lhs->first, rhs->first) : -inf;
+    double hi = (lhs && rhs) ? std::min(lhs->second, rhs->second)
+                             : (lhs ? lhs->second : rhs->second);
+    return std::make_pair(lo, hi);
+  }
+  return std::nullopt;
+}
+
+void inferNarrowStorageType(Value v, Type &storageType, bool &unsignedStorage) {
+  storageType = v.getType();
+  unsignedStorage = false;
+  if (!storageType.isSignlessInteger())
+    return;
+  unsigned bw = storageType.getIntOrFloatBitWidth();
+  if (bw <= 8)
+    return;
+  std::optional<std::pair<int64_t, int64_t>> bounds;
+  Operation *op = v.getDefiningOp();
+  if (isa_and_nonnull<arith::FPToSIOp>(op) ||
+      (op && op->getName().getStringRef() == "kir.map" &&
+       op->getAttrOfType<StringAttr>("opcode") == "cast" &&
+       isa<FloatType>(op->getOperand(0).getType()) &&
+       !op->hasAttr("unsigned"))) {
+    if (auto fb = floatInterval(op->getOperand(0));
+        fb && std::isfinite(fb->first) && std::isfinite(fb->second) &&
+        fb->first >= -32768.0 && fb->second <= 32767.0)
+      bounds = {static_cast<int64_t>(std::trunc(fb->first)),
+                static_cast<int64_t>(std::trunc(fb->second))};
+  } else if (auto ext = dyn_cast_or_null<arith::ExtSIOp>(op)) {
+    unsigned srcBw = ext.getIn().getType().getIntOrFloatBitWidth();
+    if (srcBw == 8)
+      bounds = {-128, 127};
+    else if (srcBw == 16)
+      bounds = {-32768, 32767};
+  } else if (auto ext = dyn_cast_or_null<arith::ExtUIOp>(op)) {
+    unsigned srcBw = ext.getIn().getType().getIntOrFloatBitWidth();
+    if (srcBw == 8)
+      bounds = {0, 255};
+    else if (srcBw == 16)
+      bounds = {0, 65535};
+  }
+  if (!bounds)
+    return;
+  if (bounds->first >= -128 && bounds->second <= 127 && bw > 8) {
+    storageType = IntegerType::get(v.getContext(), 8);
+    unsignedStorage = false;
+  } else if (bounds->first >= 0 && bounds->second <= 255 && bw > 8) {
+    storageType = IntegerType::get(v.getContext(), 8);
+    unsignedStorage = true;
+  } else if (bounds->first >= -32768 && bounds->second <= 32767 && bw > 16) {
+    storageType = IntegerType::get(v.getContext(), 16);
+    unsignedStorage = false;
+  } else if (bounds->first >= 0 && bounds->second <= 65535 && bw > 16) {
+    storageType = IntegerType::get(v.getContext(), 16);
+    unsignedStorage = true;
+  }
+}
 
 SmallVector<CachedValue> findValues(func::FuncOp fn, scf::ForOp group,
                                     scf::ForOp points,
@@ -525,8 +629,13 @@ SmallVector<CachedValue> findValues(func::FuncOp fn, scf::ForOp group,
             return user->getBlock() == &body &&
                    (user->getNumResults() != 1 ||
                     !invariant.contains(user->getResult(0)));
-          }))
-        result.push_back({value, std::move(it->second), {}});
+          })) {
+        Type storageType;
+        bool unsignedStorage = false;
+        inferNarrowStorageType(value, storageType, unsignedStorage);
+        result.push_back(
+            {value, std::move(it->second), {}, storageType, unsignedStorage});
+      }
     }
   return result;
 }
@@ -544,7 +653,7 @@ int64_t cacheGroup(func::FuncOp fn, scf::ForOp group,
                    const DenseSet<Value> &immutable, int64_t registerBytes,
                    int64_t available) {
   int64_t groups = tripCount(fn, group);
-  if (groups <= 0 || groups > available || group.getNumRegionIterArgs())
+  if (groups <= 0 || groups > available)
     return 0;
   struct Panel {
     scf::ForOp loop;
@@ -559,11 +668,15 @@ int64_t cacheGroup(func::FuncOp fn, scf::ForOp group,
       continue;
     Panel panel{loop, points, findValues(fn, group, loop, immutable)};
     llvm::erase_if(panel.values, [&](const CachedValue &value) {
-      int64_t size = groups * points *
-                     llvm::divideCeil(value.value.getType().getIntOrFloatBitWidth(), 8);
-      if (size <= registerBytes || size > available - bytes)
+      int64_t logicalSize =
+          groups * points *
+          llvm::divideCeil(value.value.getType().getIntOrFloatBitWidth(), 8);
+      int64_t storageSize =
+          groups * points *
+          llvm::divideCeil(value.storageType.getIntOrFloatBitWidth(), 8);
+      if (logicalSize <= registerBytes || storageSize > available - bytes)
         return true;
-      bytes += size;
+      bytes += storageSize;
       return false;
     });
     if (!panel.values.empty())
@@ -574,7 +687,7 @@ int64_t cacheGroup(func::FuncOp fn, scf::ForOp group,
   auto scalars = findValues(fn, group, {}, immutable);
   llvm::erase_if(scalars, [&](const CachedValue &value) {
     int64_t size = groups *
-                   llvm::divideCeil(value.value.getType().getIntOrFloatBitWidth(), 8);
+                   llvm::divideCeil(value.storageType.getIntOrFloatBitWidth(), 8);
     if (size > available - bytes)
       return true;
     bytes += size;
@@ -586,7 +699,7 @@ int64_t cacheGroup(func::FuncOp fn, scf::ForOp group,
   auto allocate = [&](MutableArrayRef<CachedValue> values, int64_t elements) {
     for (auto &value : values) {
       auto alloc = b.create<memref::AllocaOp>(
-          loc, MemRefType::get({elements}, value.value.getType()));
+          loc, MemRefType::get({elements}, value.storageType));
       alloc->setAttr("cpu.task_private", b.getUnitAttr());
       value.storage = alloc;
       needed.insert(value.slice.ops.begin(), value.slice.ops.end());
@@ -613,9 +726,12 @@ int64_t cacheGroup(func::FuncOp fn, scf::ForOp group,
   auto store = [&](ArrayRef<CachedValue> values, IRMapping &mapping,
                    Value point, int64_t points) {
     Value index = flatIndex(b, loc, setup.getInductionVar(), point, points);
-    for (auto &value : values)
-      b.create<memref::StoreOp>(loc, mapping.lookup(value.value), value.storage,
-                                ValueRange{index});
+    for (auto &value : values) {
+      Value val = mapping.lookup(value.value);
+      if (val.getType() != value.storageType)
+        val = b.create<arith::TruncIOp>(loc, value.storageType, val);
+      b.create<memref::StoreOp>(loc, val, value.storage, ValueRange{index});
+    }
   };
   b.setInsertionPoint(setup.getBody()->getTerminator());
   for (Operation &op : group.getBody()->without_terminator())
@@ -641,8 +757,19 @@ int64_t cacheGroup(func::FuncOp fn, scf::ForOp group,
       Value index = flatIndex(b, loc, group.getInductionVar(), point, points);
       auto reload = b.create<memref::LoadOp>(loc, value.storage, ValueRange{index});
       reload->setAttr("cpu.owner_common", b.getUnitAttr());
+      Value restored = reload.getResult();
+      if (restored.getType() != value.value.getType()) {
+        Operation *ext =
+            value.unsignedStorage
+                ? b.create<arith::ExtUIOp>(loc, value.value.getType(), restored)
+                      .getOperation()
+                : b.create<arith::ExtSIOp>(loc, value.value.getType(), restored)
+                      .getOperation();
+        ext->setAttr("cpu.owner_common", b.getUnitAttr());
+        restored = ext->getResult(0);
+      }
       Value original = value.value;
-      original.replaceAllUsesWith(reload);
+      original.replaceAllUsesWith(restored);
     }
   };
   replace(scalars, {}, 1);
@@ -675,6 +802,7 @@ struct TaskInvariantValues
         continue;
       Operation &task = fn.front().front();
       Operation &space = task.getRegion(0).front().front();
+      fuseReadOnlyIntegerPointLoops(space, machine);
       auto immutable = immutableOwnerViews(fn, task, space, facts);
       materializeMaskedPrefixes(fn, space, machine, immutable);
       retainRowValues(fn, space, machine, immutable);
