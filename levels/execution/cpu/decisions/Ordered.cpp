@@ -566,6 +566,11 @@ llvm::Error materializeOwnerBuffers(func::FuncOp fn, RewriterBase &rw,
     if (op->hasAttr("cpu.replay_score"))
       replayOp = op;
   });
+  if (!replayOp && recordOp)
+    if (auto rep = repeatedScore(space); rep && rep->record == recordOp) {
+      replayOp = rep->replay;
+      replayOp->setAttr("cpu.replay_score", rw.getUnitAttr());
+    }
   if (!recordOp || !replayOp)
     return llvm::createStringError(
         "missing score record/replay marks for local buffer materialization");
