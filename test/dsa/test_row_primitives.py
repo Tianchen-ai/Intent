@@ -4,6 +4,7 @@ import json
 from compilerinfra import Compiler
 from conftest import resolve_compiler_library
 import intentdsl as I
+from examples.attention.forward import sliding_window_attention
 from examples.elementwise.ops import transpose
 from examples.indexing.ops import cumsum, embedding, embedding_bag_rows, nonzero
 from examples.reductions.ops import (
@@ -252,6 +253,27 @@ def test_fastmath_centered_moments_vs_strict_welford():
         assert "= welford_row(" in strict_pkg["source"]
 
 
-
-
+def test_sliding_window_interval_strip_trimming():
+    canonical = I.canonical_ir(
+        sliding_window_attention,
+        dimensions={"*B": (2,), "HQ": 32, "HK": 8, "Q": 4096, "K": 4096, "D": 128, "DV": 128},
+    )
+    shapes = [
+        (2, 32, 4096, 128),
+        (2, 8, 4096, 128),
+        (2, 8, 4096, 128),
+        (2, 32, 4096, 128),
+        None,
+        None,
+    ]
+    with Compiler(resolve_compiler_library()) as base:
+        opts = _mlu370_options(shapes, fpmath_mode="fast")
+        with base.derive({"exits": {"bangc": {"options": opts}}}) as cc:
+            dsa_ir = cc.compile(
+                canonical, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            pkg = json.loads(cc.compile(canonical, exit="bangc"))
+    assert dsa_ir.count("dsa.trim_interval") == 2
+    assert "scf.for %arg8 = %c0 to %c4096 step %c64" not in dsa_ir
+    assert "__bang_conv(" in pkg["source"]
 

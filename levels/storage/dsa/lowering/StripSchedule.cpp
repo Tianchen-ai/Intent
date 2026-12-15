@@ -178,6 +178,71 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
   };
 
   // Skip strips only when the padding is an identity for every carry update.
+  Value owner = loop->getBlock()->getArgument(ownerAxis);
+  Value iv = loop.getInductionVar();
+  std::function<bool(Value)> stripInvariant = [&](Value x) -> bool {
+    if (!x || x == iv)
+      return false;
+    if (loop.isDefinedOutsideOfLoop(x))
+      return true;
+    auto *def = x.getDefiningOp();
+    if (!def || def->getNumRegions() || !isMemoryEffectFree(def))
+      return false;
+    return llvm::all_of(def->getOperands(), stripInvariant);
+  };
+  auto rowInvariant = [&](Value x) -> bool {
+    if (!stripInvariant(x))
+      return false;
+    if (auto *def = x.getDefiningOp(); def && def->hasAttr("dsa.owner_uniform"))
+      return true;
+    return !ownerValueDependsOn(x, owner);
+  };
+  std::function<bool(Value)> rowTranslation = [&](Value x) -> bool {
+    if (x == owner)
+      return true;
+    if (auto add = x.getDefiningOp<arith::AddIOp>())
+      return (rowInvariant(add.getRhs()) && rowTranslation(add.getLhs())) ||
+             (rowInvariant(add.getLhs()) && rowTranslation(add.getRhs()));
+    if (auto sub = x.getDefiningOp<arith::SubIOp>())
+      return rowInvariant(sub.getRhs()) && rowTranslation(sub.getLhs());
+    return false;
+  };
+  std::function<bool(Value)> isRowInterval = [&](Value mask) -> bool {
+    if (auto both = mask.getDefiningOp<arith::AndIOp>())
+      return isRowInterval(both.getLhs()) && isRowInterval(both.getRhs());
+    auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+    if (!cmp)
+      return false;
+    auto pred = cmp.getPredicate();
+    Value rhs = cmp.getRhs();
+    if (cmp.getLhs() != iv) {
+      if (rhs != iv)
+        return false;
+      rhs = cmp.getLhs();
+      switch (pred) {
+      case arith::CmpIPredicate::slt:
+        pred = arith::CmpIPredicate::sgt;
+        break;
+      case arith::CmpIPredicate::sle:
+        pred = arith::CmpIPredicate::sge;
+        break;
+      case arith::CmpIPredicate::sgt:
+        pred = arith::CmpIPredicate::slt;
+        break;
+      case arith::CmpIPredicate::sge:
+        pred = arith::CmpIPredicate::sle;
+        break;
+      default:
+        return false;
+      }
+    }
+    if (pred != arith::CmpIPredicate::slt &&
+        pred != arith::CmpIPredicate::sle &&
+        pred != arith::CmpIPredicate::sgt &&
+        pred != arith::CmpIPredicate::sge)
+      return false;
+    return rowInvariant(rhs) || rowTranslation(rhs);
+  };
   auto prefixPadding = [&](Value v) -> Value {
     Operation *d = v.getDefiningOp();
     if (!d || !d->hasAttr("dsa.prefix_restricted"))
@@ -188,7 +253,19 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
       return sel.getFalseValue();
     return Value{};
   };
-  bool trimEmptyPrefix = true;
+  bool hasIntervalBounds = false;
+  auto inactivePadding = [&](Value v) -> Value {
+    if (Value pad = prefixPadding(v))
+      return pad;
+    auto sel = v.getDefiningOp<arith::SelectOp>();
+    if (!sel || !sel.getType().isF32() || !sel->hasAttr("dsa.member_offsets") ||
+        !sel.getFalseValue().getDefiningOp<arith::ConstantOp>() ||
+        !isRowInterval(sel.getCondition()))
+      return Value{};
+    hasIntervalBounds = true;
+    return sel.getFalseValue();
+  };
+  bool trimEmptyPrefix = !paged && !shifted && loop.getNumResults() > 0;
   auto field = [&](Operation *op, StringRef key, Attribute v) {
     if (install && v)
       op->setAttr(key, v);
@@ -205,7 +282,7 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
       if (!field(comb, "dsa.inactive_value",
                  arith::getNeutralElement(comb).value_or(TypedAttr{})))
         return failure();
-      Value pad = prefixPadding(rhs);
+      Value pad = inactivePadding(rhs);
       if (!((isa<arith::MaxNumFOp>(comb) && isNegInfVal(pad)) ||
             (isa<arith::AddFOp>(comb) && isZeroVal(pad))))
         trimEmptyPrefix = false;
@@ -244,14 +321,13 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
               dimAttr(arg, "block.strides", rank - 2) !=
                   dimAttr(arg, "block.shape", rank - 1))
             continue;
-          Value owner = loop->getBlock()->getArgument(ownerAxis);
           if (!llvm::all_of(read.getIndices().drop_back(), [&](Value index) {
                 return loop.isDefinedOutsideOfLoop(index) &&
                        !ownerValueDependsOn(index, owner);
               }))
             continue;
           weightPartners.insert(read);
-          Value pad = prefixPadding(tr.getIn());
+          Value pad = inactivePadding(tr.getIn());
           if (!pad || !isZeroVal(pad))
             continue;
           finite.insert(read);
@@ -272,13 +348,17 @@ LogicalResult scheduleStrip(func::FuncOp fn, scf::ForOp loop,
                trimEmptyPrefix && finite.contains(&op) ? b.getUnitAttr()
                                                        : UnitAttr{}))
       return failure();
+  bool trimPrefixOnly = trimEmptyPrefix && !hasIntervalBounds;
+  bool trimInterval = trimEmptyPrefix && hasIntervalBounds;
   if (!field(loop, "dsa.strip_extent", b.getI64IntegerAttr(K)) ||
       !field(loop, "dsa.paged_bounds", paged ? b.getUnitAttr() : UnitAttr{}) ||
       !field(loop, "dsa.shifted_bounds", shifted ? b.getUnitAttr() : UnitAttr{}) ||
       !field(loop, "dsa.window_bounds",
              hasWindow ? b.getUnitAttr() : UnitAttr{}) ||
       !field(loop, "dsa.trim_prefix",
-             trimEmptyPrefix ? b.getUnitAttr() : UnitAttr{}))
+             trimPrefixOnly ? b.getUnitAttr() : UnitAttr{}) ||
+      !field(loop, "dsa.trim_interval",
+             trimInterval ? b.getUnitAttr() : UnitAttr{}))
     return loop.emitError("inconsistent folded strip iteration range");
   return success();
 }

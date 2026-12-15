@@ -232,6 +232,8 @@ struct PanelTiling {
   void finishOnlineMass(Strip &s);
   void updateOnlineMass(Operation &maximum, Strip &s, Value peak, Value scores);
   Value prefixLimit(Strip &s, Value stop);
+  std::pair<Value, Value> trimInterval(Strip &s, Value start, Value stop,
+                                       Value limit);
   Value maxMagnitude(const Footprint &foot, Value start, Value end);
   Value withinLimit(const Footprint &foot, Value magnitude);
   void prepareBoundCache(const Footprint &foot);

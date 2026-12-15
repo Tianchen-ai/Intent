@@ -32,6 +32,192 @@ Value PanelTiling::prefixLimit(Strip &s, Value stop) {
   }
   return b.create<arith::SelectOp>(loc, finite, cut, stop);
 }
+std::pair<Value, Value> PanelTiling::trimInterval(Strip &s, Value start,
+                                                  Value stop, Value limit) {
+  if (!s.tiles->hasAttr("dsa.trim_interval") || s.points.getNumResults() == 0)
+    return {start, stop};
+  auto it = finiteSuffix.find(s.tiles);
+  if (it != finiteSuffix.end() && denseBounds)
+    return {start, stop};
+  auto *yieldOp = s.points.getBody()->getTerminator();
+  Value iv = s.points.getInductionVar();
+  auto extractBounds =
+      [&](Operation *maskOp,
+          SmallVectorImpl<std::pair<arith::CmpIPredicate, Value>> &out) -> bool {
+    if (!maskOp)
+      return false;
+    Value cond;
+    if (auto sel = dyn_cast<arith::SelectOp>(maskOp))
+      cond = sel.getCondition();
+    else if (auto br = dyn_cast<scf::IfOp>(maskOp))
+      cond = br.getCondition();
+    else
+      return false;
+    auto collect = [&](auto &self, Value mask) -> bool {
+      if (auto both = mask.getDefiningOp<arith::AndIOp>())
+        return self(self, both.getLhs()) && self(self, both.getRhs());
+      auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+      if (!cmp)
+        return false;
+      auto pred = cmp.getPredicate();
+      Value rhs = cmp.getRhs();
+      if (cmp.getLhs() != iv) {
+        if (rhs != iv)
+          return false;
+        rhs = cmp.getLhs();
+        switch (pred) {
+        case arith::CmpIPredicate::slt:
+          pred = arith::CmpIPredicate::sgt;
+          break;
+        case arith::CmpIPredicate::sle:
+          pred = arith::CmpIPredicate::sge;
+          break;
+        case arith::CmpIPredicate::sgt:
+          pred = arith::CmpIPredicate::slt;
+          break;
+        case arith::CmpIPredicate::sge:
+          pred = arith::CmpIPredicate::sle;
+          break;
+        default:
+          return false;
+        }
+      }
+      if (pred != arith::CmpIPredicate::slt &&
+          pred != arith::CmpIPredicate::sle &&
+          pred != arith::CmpIPredicate::sgt &&
+          pred != arith::CmpIPredicate::sge)
+        return false;
+      out.emplace_back(pred, rhs);
+      return true;
+    };
+    return collect(collect, cond);
+  };
+  std::function<void(Value)> ensurePlacedBound = [&](Value val) {
+    auto *def = val.getDefiningOp();
+    if (!def || !space.isProperAncestor(def))
+      return;
+    if (def->getBlock() == &space.getRegion(0).front() &&
+        def->isBeforeInBlock(s.tiles) && def->hasAttr("dsa.member_offsets") &&
+        !isa<OrderedSliceRead>(def)) {
+      if (!buffers.count(val))
+        buffers[val] = destination(def, nullptr);
+      return;
+    }
+    for (Value opnd : def->getOperands())
+      ensurePlacedBound(opnd);
+  };
+
+  Value unionLo = stop, unionHi = start, allOrdered = cI1(true);
+  Value zero = cI64(0), lastRow = cI64(M - 1), lastIdx = sub(limit, cI64(1));
+  for (unsigned k = 0; k < s.points.getNumResults(); ++k) {
+    Value iterV = s.points.getRegionIterArgs()[k];
+    Operation *comb = yieldOp->getOperand(k).getDefiningOp();
+    if (!comb)
+      return {start, stop};
+    Value rhs = comb->getOperand(0) == iterV ? comb->getOperand(1)
+                                             : comb->getOperand(0);
+    SmallVector<std::pair<arith::CmpIPredicate, Value>, 4> bounds;
+    if (!isa<RankedTensorType>(iterV.getType())) {
+      if (!extractBounds(rhs.getDefiningOp(), bounds))
+        return {start, stop};
+    } else if (auto mul = rhs.getDefiningOp<arith::MulFOp>()) {
+      bool found = false;
+      for (Value u : mul->getOperands()) {
+        if (auto tr = panelSource(u).getDefiningOp<arith::TruncFOp>()) {
+          bounds.clear();
+          if (extractBounds(tr.getIn().getDefiningOp(), bounds)) {
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found)
+        return {start, stop};
+    } else {
+      return {start, stop};
+    }
+    Value carryLo = start, carryHi = stop;
+    for (auto [pred, boundRhs] : bounds) {
+      ensurePlacedBound(boundRhs);
+      Value low = toI64(at(boundRhs, nullptr, zero, zero, zero));
+      Value high = low;
+      if (varies(boundRhs, nullptr, true)) {
+        high = toI64(at(boundRhs, nullptr, lastRow, zero, zero));
+        allOrdered = b.create<arith::AndIOp>(
+            loc, allOrdered,
+            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle, low, high));
+      }
+      if (pred == arith::CmpIPredicate::slt) {
+        carryHi = min(carryHi, max(start, high));
+      } else if (pred == arith::CmpIPredicate::sle) {
+        Value excl = add(min(high, lastIdx), cI64(1));
+        carryHi = min(carryHi, max(start, excl));
+      } else if (pred == arith::CmpIPredicate::sge) {
+        carryLo = max(carryLo, min(stop, low));
+      } else if (pred == arith::CmpIPredicate::sgt) {
+        Value incl = add(min(low, lastIdx), cI64(1));
+        carryLo = max(carryLo, min(stop, incl));
+      }
+    }
+    unionLo = min(unionLo, carryLo);
+    unionHi = max(unionHi, carryHi);
+  }
+  Value cutLo = b.create<arith::SelectOp>(loc, allOrdered, unionLo, start);
+  Value cutHi = b.create<arith::SelectOp>(loc, allOrdered, unionHi, stop);
+  cutLo = min(cutLo, cutHi);
+  Value first = max(
+      start, mul(b.create<arith::DivSIOp>(loc, cutLo, cI64(S)), cI64(S)));
+  if (it == finiteSuffix.end())
+    return {first, cutHi};
+
+  Value finiteLeft = cI1(true), finiteRight = cI1(true);
+  for (auto &foot : it->second) {
+    Value safeLeft, safeRight;
+    if (auto cache = boundCaches.lookup(foot.source); cache.blocks) {
+      Value b0 = b.create<arith::DivSIOp>(loc, start, cI64(S));
+      Value b1 = b.create<arith::DivSIOp>(loc, first, cI64(S));
+      safeLeft = forLoopCarry(
+                     b0, b1, cI64(1), cI1(true),
+                     [&](Value i, ValueRange state) {
+                       Value ok = withinLimit(foot, loadAt(cache.blocks, i));
+                       b.create<scf::YieldOp>(
+                           loc, Value(b.create<arith::AndIOp>(
+                                    loc, state.front(), ok)));
+                     })
+                     .getResult(0);
+      Value b2 = b.create<arith::DivSIOp>(loc, cutHi, cI64(S));
+      Value b3 =
+          b.create<arith::DivSIOp>(loc, add(stop, cI64(S - 1)), cI64(S));
+      safeRight = forLoopCarry(
+                      b2, b3, cI64(1), cI1(true),
+                      [&](Value i, ValueRange state) {
+                        Value ok = withinLimit(foot, loadAt(cache.blocks, i));
+                        b.create<scf::YieldOp>(
+                            loc, Value(b.create<arith::AndIOp>(
+                                     loc, state.front(), ok)));
+                      })
+                      .getResult(0);
+    } else {
+      auto checkSpan = [&](Value lo, Value hi) {
+        auto branch = ifThenElse(
+            lt(lo, hi), {b.getI1Type()},
+            [&] {
+              b.create<scf::YieldOp>(
+                  loc, withinLimit(foot, maxMagnitude(foot, lo, hi)));
+            },
+            [&] { b.create<scf::YieldOp>(loc, cI1(true)); },
+            /*autoYield=*/false);
+        return branch.getResult(0);
+      };
+      safeLeft = checkSpan(start, first);
+      safeRight = checkSpan(cutHi, stop);
+    }
+    finiteLeft = b.create<arith::AndIOp>(loc, finiteLeft, safeLeft);
+    finiteRight = b.create<arith::AndIOp>(loc, finiteRight, safeRight);
+  }
+  return {b.create<arith::SelectOp>(loc, finiteLeft, first, start),
+          b.create<arith::SelectOp>(loc, finiteRight, cutHi, stop)};
+}
 Value PanelTiling::withinLimit(const Footprint &foot, Value magnitude) {
   auto elem = cast<FloatType>(getElementTypeOrSelf(foot.source.getType()));
   auto count = dimAttr(foot.source, "block.shape", foot.prefix.size());
@@ -145,10 +331,18 @@ void PanelTiling::geometry(Strip &s) {
     latest = span.getResult(2);
     earliest = span.getResult(3);
     fence(FenceScope::All);
-    s.tiles.getLowerBoundMutable().assign(toIdx(mul(
-        b.create<arith::DivSIOp>(loc, span.getResult(0), cI64(S)), cI64(S))));
+    Value first = mul(
+        b.create<arith::DivSIOp>(loc, span.getResult(0), cI64(S)), cI64(S));
     Value stop = span.getResult(1);
-    stop = prefixLimit(s, stop);
+    if (s.tiles->hasAttr("dsa.trim_interval"))
+      std::tie(first, stop) = trimInterval(s, first, stop, limit);
+    else
+      stop = prefixLimit(s, stop);
+    s.tiles.getLowerBoundMutable().assign(toIdx(first));
+    s.tiles.getUpperBoundMutable().assign(toIdx(stop));
+  } else if (s.tiles->hasAttr("dsa.trim_interval")) {
+    auto [first, stop] = trimInterval(s, zero, limit, limit);
+    s.tiles.getLowerBoundMutable().assign(toIdx(first));
     s.tiles.getUpperBoundMutable().assign(toIdx(stop));
   } else if (s.tiles->hasAttr("dsa.trim_prefix")) {
     s.tiles.getUpperBoundMutable().assign(toIdx(prefixLimit(s, limit)));
