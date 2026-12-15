@@ -349,8 +349,9 @@ struct ReadGroup {
 
 void cacheInvariantAndRepeated1DReads(func::FuncOp fn, OwnerScheduleOp schedule,
                                       ParticipantRangeOp range, scf::ForOp jobs,
-                                      Value vectorPool, LocalMemory &memory,
-                                      int64_t &remaining, int64_t alignment) {
+                                      scf::IfOp &preJobsIf, Value vectorPool,
+                                      LocalMemory &memory, int64_t &remaining,
+                                      int64_t alignment) {
   DominanceInfo dom(fn);
   SmallVector<ReadGroup, 8> groups;
   unsigned nextDiscovery = 0;
@@ -523,7 +524,6 @@ void cacheInvariantAndRepeated1DReads(func::FuncOp fn, OwnerScheduleOp schedule,
     if (auto poolAlloc = vectorPool.getDefiningOp<LocalAllocOp>())
       vectorPoolBytes = poolAlloc.getElements();
 
-  scf::IfOp preJobsIf;
   DenseMap<std::pair<Type, int64_t>, Value> sharedRawStage;
   unsigned cacheId = 0;
   OpBuilder b(fn.getContext());
@@ -1042,6 +1042,796 @@ void deduplicateBlockMapsAndReductions(func::FuncOp fn,
   jobs.walk([&](scf::ForOp loop) { processBlock(*loop.getBody()); });
 }
 
+bool isWriteOnlyIndependentView(func::FuncOp fn, BlockArgument base) {
+  if (!hasIndependentView(fn, base) || base.use_empty())
+    return false;
+  for (Operation *user : base.getUsers()) {
+    auto addr = dyn_cast<LinearAddressOp>(user);
+    if (!addr || addr.use_empty())
+      return false;
+    for (Operation *u2 : addr->getUsers()) {
+      auto tr = dyn_cast<TransferOp>(u2);
+      if (!tr || tr.getAsync() || tr.getDestination() != addr.getAddress() ||
+          tr.getSource() == addr.getAddress())
+        return false;
+    }
+  }
+  return true;
+}
+
+void prefetchSmallScalarReadTables(func::FuncOp fn, OwnerScheduleOp schedule,
+                                   ParticipantRangeOp range, scf::ForOp jobs,
+                                   scf::IfOp &preJobsIf, LocalMemory &memory,
+                                   int64_t &remaining, int64_t alignment) {
+  OpBuilder b(fn.getContext());
+  unsigned tableId = 0;
+  bool issuedTableTransfer = false;
+  Location fenceLoc = jobs.getLoc();
+
+  auto getPreJobsBody = [&](Location loc) -> Block * {
+    if (!preJobsIf) {
+      OpBuilder::InsertionGuard guard(b);
+      b.setInsertionPoint(jobs);
+      Value hasWork = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                              range.getId(), range.getLimit());
+      preJobsIf = b.create<scf::IfOp>(loc, hasWork, false);
+    }
+    return &preJobsIf.getThenRegion().front();
+  };
+
+  for (BlockArgument base : fn.getArguments()) {
+    if (!isa<MemRefType>(base.getType()) ||
+        !isReadOnlyIndependentView(fn, base))
+      continue;
+    SmallVector<memref::LoadOp, 4> loads;
+    jobs.walk([&](memref::LoadOp ld) {
+      if (ld.getMemref() == base)
+        loads.push_back(ld);
+    });
+    if (loads.empty())
+      continue;
+
+    unsigned slot = base.getArgNumber();
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.shape");
+    auto strides =
+        fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.strides");
+    if (!shape || !strides || shape.empty() || shape.size() != strides.size())
+      continue;
+    size_t rank = shape.size();
+    int64_t expectedStride = 1;
+    bool contiguous = true;
+    for (int d = int(rank) - 1; d >= 0; --d) {
+      if (shape[d] <= 0 || strides[d] != expectedStride) {
+        contiguous = false;
+        break;
+      }
+      expectedStride *= shape[d];
+    }
+    if (!contiguous)
+      continue;
+    int64_t totalElems = expectedStride;
+    Type elemType = cast<MemRefType>(base.getType()).getElementType();
+    if (!elemType.isIntOrFloat())
+      continue;
+    int64_t elemBytes = llvm::divideCeil(elemType.getIntOrFloatBitWidth(), 8u);
+    if (totalElems < 8 || totalElems * elemBytes > 32768)
+      continue;
+
+    bool inInnerLoop = llvm::any_of(loads, [&](memref::LoadOp ld) {
+      return ld->getBlock() != jobs.getBody();
+    });
+    bool multiOwner =
+        schedule.getOwners() > schedule.getParticipants() * schedule.getTile();
+    if (!multiOwner && !inInnerLoop && loads.size() < 2)
+      continue;
+
+    int64_t paddedElems = llvm::alignTo(totalElems, int64_t(64));
+    int64_t needBytes = llvm::alignTo(paddedElems * elemBytes, alignment);
+    if (needBytes > remaining)
+      continue;
+    remaining -= needBytes;
+
+    Location loc = loads.front().getLoc();
+    fenceLoc = loc;
+    b.setInsertionPoint(range);
+    std::string name = ("scalar_table_" + Twine(tableId++)).str();
+    memory.privateBuffer(name, elemType, paddedElems);
+    Value tableBuf =
+        b.create<LocalAllocOp>(loc, pointerType(elemType, "private"), paddedElems);
+
+    Block *thenBlk = getPreJobsBody(loc);
+    b.setInsertionPoint(thenBlk->getTerminator());
+    LinearExpr zeroExpr;
+    Value extSrc = emitExternalAddress(b, loc, base, elemType, zeroExpr);
+    b.create<TransferOp>(loc, tableBuf, extSrc, constI64(b, loc, totalElems),
+                         true);
+    issuedTableTransfer = true;
+
+    for (memref::LoadOp ld : loads) {
+      if (ld.getIndices().size() != rank)
+        continue;
+      b.setInsertionPoint(ld);
+      Location lloc = ld.getLoc();
+      Value linIdx;
+      for (size_t d = 0; d < rank; ++d) {
+        Value c64 = toI64(b, lloc, ld.getIndices()[d]);
+        Value term = strides[d] == 1
+                         ? c64
+                         : b.create<arith::MulIOp>(
+                                lloc, c64, constI64(b, lloc, strides[d]))
+                               .getResult();
+        linIdx = linIdx
+                     ? b.create<arith::AddIOp>(lloc, linIdx, term).getResult()
+                     : term;
+      }
+      Value loaded =
+          b.create<LoadElementOp>(lloc, elemType, tableBuf, linIdx);
+      ld.replaceAllUsesWith(loaded);
+      ld.erase();
+    }
+  }
+
+  if (issuedTableTransfer && preJobsIf) {
+    Block *thenBlk = &preJobsIf.getThenRegion().front();
+    b.setInsertionPoint(thenBlk->getTerminator());
+    b.create<FenceOp>(fenceLoc, FenceScope::Transfer);
+  }
+}
+
+void reuseEnclosingPrefetched2DSlabs(func::FuncOp fn, scf::ForOp jobs) {
+  OpBuilder b(fn.getContext());
+  SmallVector<StridedTransferOp, 4> stridedReads;
+  jobs.walk([&](StridedTransferOp str) {
+    if (!str.getAsync())
+      stridedReads.push_back(str);
+  });
+
+  for (StridedTransferOp str : stridedReads) {
+    auto outerSrc = str.getSource().getDefiningOp<LinearAddressOp>();
+    if (!outerSrc)
+      continue;
+    auto srcSpace = dyn_cast_or_null<StringAttr>(
+        cast<MemRefType>(outerSrc.getType()).getMemorySpace());
+    auto dstSpace = dyn_cast_or_null<StringAttr>(
+        cast<MemRefType>(str.getDestination().getType()).getMemorySpace());
+    if (!srcSpace || !dstSpace || srcSpace.getValue() != "external" ||
+        dstSpace.getValue() != "private")
+      continue;
+    auto base = dyn_cast<BlockArgument>(outerSrc.getBase());
+    if (!base || base.getOwner() != &fn.front() ||
+        !isReadOnlyIndependentView(fn, base))
+      continue;
+    Value slabDst = str.getDestination();
+    auto slabRoot = rootLocalBuffer(slabDst).getDefiningOp<LocalAllocOp>();
+    if (!slabRoot)
+      continue;
+    if (auto lv = slabDst.getDefiningOp<LocalViewOp>()) {
+      auto byteOff = evalConstI64(lv.getByteOffset());
+      if (!byteOff || *byteOff < 0 || (*byteOff % 64) != 0)
+        continue;
+    } else if (!slabDst.getDefiningOp<LocalAllocOp>()) {
+      continue;
+    }
+
+    auto wOpt = evalConstI64(str.getWidth());
+    auto dstStrideOpt = evalConstI64(str.getDestinationStride());
+    auto srcPitchOpt = evalConstI64(str.getSourceStride());
+    auto addRowsOpt = evalConstI64(str.getAdditionalRows());
+    if (!wOpt || *wOpt <= 0 || dstStrideOpt != wOpt || !srcPitchOpt ||
+        *srcPitchOpt < *wOpt || !addRowsOpt || *addRowsOpt < 1)
+      continue;
+    int64_t W = *wOpt;
+    int64_t R = *addRowsOpt + 1;
+    int64_t srcPitch = *srcPitchOpt;
+
+    Type elemType = cast<MemRefType>(slabDst.getType()).getElementType();
+    if (!elemType.isIntOrFloat())
+      continue;
+    int64_t elemBytes = llvm::divideCeil(elemType.getIntOrFloatBitWidth(), 8u);
+    if ((W * elemBytes) % 64 != 0)
+      continue;
+    auto outerExpr = decomposeAddress(outerSrc);
+    if (!outerExpr)
+      continue;
+
+    bool fenced = false;
+    for (Operation *cur = str->getNextNode(); cur; cur = cur->getNextNode()) {
+      if (auto f = dyn_cast<FenceOp>(cur)) {
+        if (f.getScope() == FenceScope::Transfer ||
+            f.getScope() == FenceScope::All)
+          fenced = true;
+        continue;
+      }
+      if (opWritesLocalAlloc(cur, slabRoot))
+        break;
+      auto loop = dyn_cast<scf::ForOp>(cur);
+      if (!fenced || !loop ||
+          !matchPattern(loop.getLowerBound(), m_Zero()) ||
+          !matchPattern(loop.getStep(), m_One()) ||
+          evalConstI64(loop.getUpperBound()) != R)
+        continue;
+
+      Value iv = loop.getInductionVar();
+      SmallVector<std::pair<Value, int64_t>, 4> expectedTerms(
+          outerExpr->terms.begin(), outerExpr->terms.end());
+      expectedTerms.emplace_back(iv, srcPitch);
+      canonicalizeTerms(expectedTerms);
+
+      struct ReuseHit {
+        TransferOp tr;
+        FenceOp fence;
+        LocalViewOp dstView;
+        LinearAddressOp srcAddr;
+        int64_t subOff = 0;
+      };
+      SmallVector<ReuseHit, 4> hits;
+      loop.walk([&](TransferOp tr) {
+        if (tr.getAsync())
+          return;
+        for (Operation *p = tr->getParentOp(); p != loop.getOperation();
+             p = p->getParentOp()) {
+          if (!p || !isa<scf::ForOp>(p))
+            return;
+        }
+        auto innerSrc = tr.getSource().getDefiningOp<LinearAddressOp>();
+        auto dstView = tr.getDestination().getDefiningOp<LocalViewOp>();
+        if (!innerSrc || !dstView || dstView->getBlock() != tr->getBlock() ||
+            innerSrc.getBase() != base)
+          return;
+        if (cast<MemRefType>(dstView.getType()).getElementType() != elemType ||
+            !isReadOnlyAfterWrite(dstView.getView(), tr.getOperation()))
+          return;
+        auto cOpt = evalConstI64(tr.getElements());
+        if (!cOpt || *cOpt <= 0 || *cOpt > W)
+          return;
+        FenceOp fence;
+        if (!hasDedicatedFollowingTransferFence(tr.getOperation(), fence))
+          return;
+        auto innerExpr = decomposeAddress(innerSrc);
+        if (!innerExpr || innerExpr->terms != expectedTerms)
+          return;
+        int64_t subOff = innerExpr->constant - outerExpr->constant;
+        if (subOff < 0 || subOff > W - *cOpt ||
+            (subOff * elemBytes) % 64 != 0)
+          return;
+        hits.push_back({tr, fence, dstView, innerSrc, subOff});
+      });
+
+      for (ReuseHit &h : hits) {
+        Location loc = h.tr.getLoc();
+        b.setInsertionPoint(h.tr);
+        SmallVector<Value, 2> coords{toI64(b, loc, iv)};
+        SmallVector<Value, 2> strides{constI64(b, loc, W)};
+        if (h.subOff > 0) {
+          coords.push_back(constI64(b, loc, 1));
+          strides.push_back(constI64(b, loc, h.subOff));
+        }
+        Value slice = b.create<LinearAddressOp>(
+            loc, pointerType(elemType, "private"), slabDst, coords, strides);
+        h.dstView.getView().replaceAllUsesExcept(slice, h.tr.getOperation());
+        h.fence.erase();
+        h.tr.erase();
+        if (h.dstView && h.dstView->use_empty())
+          h.dstView.erase();
+        if (h.srcAddr && h.srcAddr->use_empty())
+          h.srcAddr.erase();
+      }
+    }
+  }
+}
+
+void stageSwept2DReadSlabs(func::FuncOp fn, ParticipantRangeOp range,
+                           scf::ForOp jobs, LocalMemory &memory,
+                           int64_t &remaining, int64_t alignment) {
+  DominanceInfo dom(fn);
+  OpBuilder b(fn.getContext());
+  unsigned slabId = 0;
+  DenseMap<std::pair<Type, int64_t>, Value> sharedSlabRawStage;
+
+  auto processParentBlock = [&](Block &parentBlk) {
+    struct SweptItem {
+      scf::ForOp loop;
+      TransferOp tr;
+      FenceOp fence;
+      LinearAddressOp srcAddr;
+      LocalViewOp dstView;
+      LocalMapOp extMap;
+    };
+    struct SweptGroup {
+      BlockArgument base;
+      Type elemType;
+      int64_t R = 0;
+      int64_t C = 0;
+      int64_t rowStride = 0;
+      LinearExpr baseExpr;
+      SmallVector<SweptItem, 4> items;
+    };
+    SmallVector<SweptGroup, 4> groups;
+
+    for (Operation &op : parentBlk) {
+      auto loop = dyn_cast<scf::ForOp>(op);
+      if (!loop || !matchPattern(loop.getLowerBound(), m_Zero()) ||
+          !matchPattern(loop.getStep(), m_One()))
+        continue;
+      auto rOpt = evalConstI64(loop.getUpperBound());
+      if (!rOpt || *rOpt < 2)
+        continue;
+      int64_t R = *rOpt;
+      Value iv = loop.getInductionVar();
+
+      for (Operation &inner : *loop.getBody()) {
+        auto tr = dyn_cast<TransferOp>(inner);
+        if (!tr || tr.getAsync())
+          continue;
+        auto srcAddr = tr.getSource().getDefiningOp<LinearAddressOp>();
+        auto dstView = tr.getDestination().getDefiningOp<LocalViewOp>();
+        if (!srcAddr || !dstView || dstView->getBlock() != loop.getBody())
+          continue;
+        auto srcSpace = dyn_cast_or_null<StringAttr>(
+            cast<MemRefType>(srcAddr.getType()).getMemorySpace());
+        auto dstSpace = dyn_cast_or_null<StringAttr>(
+            cast<MemRefType>(dstView.getType()).getMemorySpace());
+        if (!srcSpace || !dstSpace || srcSpace.getValue() != "external" ||
+            dstSpace.getValue() != "private")
+          continue;
+        auto base = dyn_cast<BlockArgument>(srcAddr.getBase());
+        if (!base || base.getOwner() != &fn.front() ||
+            !isReadOnlyIndependentView(fn, base))
+          continue;
+        auto cOpt = evalConstI64(tr.getElements());
+        if (!cOpt || *cOpt <= 0)
+          continue;
+        int64_t C = *cOpt;
+        Type elemType = cast<MemRefType>(dstView.getType()).getElementType();
+        if (!elemType.isIntOrFloat())
+          continue;
+        int64_t elemBytes =
+            llvm::divideCeil(elemType.getIntOrFloatBitWidth(), 8u);
+        if ((C * elemBytes) % 64 != 0)
+          continue;
+        if (!isReadOnlyAfterWrite(dstView.getView(), tr.getOperation()))
+          continue;
+        FenceOp fence;
+        if (!hasDedicatedFollowingTransferFence(tr.getOperation(), fence))
+          continue;
+        auto exprOpt = decomposeAddress(srcAddr);
+        if (!exprOpt)
+          continue;
+
+        int64_t rowStride = 0;
+        LinearExpr baseExpr;
+        baseExpr.constant = exprOpt->constant;
+        bool outsideOk = true;
+        for (auto [val, s] : exprOpt->terms) {
+          if (val == iv) {
+            rowStride += s;
+          } else if (loop.isDefinedOutsideOfLoop(val)) {
+            baseExpr.terms.emplace_back(val, s);
+          } else {
+            outsideOk = false;
+            break;
+          }
+        }
+        if (!outsideOk || rowStride < C ||
+            uint64_t(rowStride) * uint64_t(elemBytes) > uint64_t(INT32_MAX))
+          continue;
+
+        LocalMapOp extMap =
+            findSoleExtFUser(dstView.getView(), tr, fence.getOperation(), C);
+        SweptItem item{loop, tr, fence, srcAddr, dstView, extMap};
+        bool placed = false;
+        for (SweptGroup &g : groups) {
+          if (g.base == base && g.elemType == elemType && g.R == R &&
+              g.C == C && g.rowStride == rowStride && g.baseExpr == baseExpr) {
+            g.items.push_back(std::move(item));
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) {
+          SweptGroup g{base, elemType, R, C, rowStride, std::move(baseExpr), {}};
+          g.items.push_back(std::move(item));
+          groups.push_back(std::move(g));
+        }
+      }
+    }
+
+    // Prioritize groups reused across multiple sibling loops first.
+    llvm::stable_sort(groups, [](const SweptGroup &a, const SweptGroup &b) {
+      return a.items.size() > b.items.size();
+    });
+
+    for (SweptGroup &g : groups) {
+      Operation *earliestLoop = nullptr;
+      for (const SweptItem &item : g.items) {
+        Operation *lop = item.loop;
+        if (!earliestLoop || lop->isBeforeInBlock(earliestLoop))
+          earliestLoop = lop;
+      }
+      if (!earliestLoop)
+        continue;
+      bool domOk = llvm::all_of(g.baseExpr.terms, [&](const auto &term) {
+        return dom.properlyDominates(term.first, earliestLoop);
+      });
+      if (!domOk)
+        continue;
+
+      int64_t elemBytes =
+          llvm::divideCeil(g.elemType.getIntOrFloatBitWidth(), 8u);
+      int64_t totalElems = g.R * g.C;
+      int64_t paddedElems = llvm::alignTo(totalElems, int64_t(64));
+      int64_t rawBytes = llvm::alignTo(paddedElems * elemBytes, alignment);
+      int64_t f32Bytes = llvm::alignTo(paddedElems * 4, alignment);
+      bool canWiden = llvm::all_of(
+          g.items, [](const SweptItem &it) { return bool(it.extMap); });
+      int64_t rawStageNeed =
+          sharedSlabRawStage.contains({g.elemType, paddedElems}) ? 0 : rawBytes;
+      bool doWiden = canWiden && (f32Bytes + rawStageNeed <= remaining);
+
+      Location loc = g.items.front().tr.getLoc();
+      if (doWiden) {
+        remaining -= (f32Bytes + rawStageNeed);
+        b.setInsertionPoint(range);
+        std::string name = ("swept_f32_in_" + Twine(slabId++)).str();
+        memory.privateBuffer(name, b.getF32Type(), paddedElems);
+        Value f32Slab = b.create<LocalAllocOp>(
+            loc, pointerType(b.getF32Type(), "private"), paddedElems);
+        auto &rawSlot = sharedSlabRawStage[{g.elemType, paddedElems}];
+        if (!rawSlot) {
+          std::string sname = ("swept_raw_stage_" + Twine(slabId++)).str();
+          memory.privateBuffer(sname, g.elemType, paddedElems);
+          rawSlot = b.create<LocalAllocOp>(
+              loc, pointerType(g.elemType, "private"), paddedElems);
+        }
+
+        b.setInsertionPoint(earliestLoop);
+        Value extSrc =
+            emitExternalAddress(b, loc, g.base, g.elemType, g.baseExpr);
+        if (g.rowStride == g.C) {
+          b.create<TransferOp>(loc, rawSlot, extSrc,
+                               constI64(b, loc, totalElems), false);
+        } else {
+          b.create<StridedTransferOp>(
+              loc, rawSlot, extSrc, constI64(b, loc, g.C),
+              constI64(b, loc, g.C), constI64(b, loc, g.rowStride),
+              constI64(b, loc, g.R - 1), false);
+        }
+        b.create<FenceOp>(loc, FenceScope::Transfer);
+        emitWidenMap(b, loc, f32Slab, rawSlot, g.elemType, totalElems);
+        b.create<FenceOp>(loc, FenceScope::Compute);
+
+        for (SweptItem &it : g.items) {
+          b.setInsertionPoint(it.extMap);
+          Value rowSlice = b.create<LinearAddressOp>(
+              it.extMap.getLoc(), pointerType(b.getF32Type(), "private"),
+              f32Slab, ValueRange{toI64(b, it.extMap.getLoc(),
+                                        it.loop.getInductionVar())},
+              ValueRange{constI64(b, it.extMap.getLoc(), g.C)});
+          Value extOut = it.extMap.getOutput();
+          Operation *extOutDef = extOut.getDefiningOp();
+          extOut.replaceAllUsesWith(rowSlice);
+          it.extMap.erase();
+          if (extOutDef && extOutDef->use_empty())
+            extOutDef->erase();
+          it.fence.erase();
+          it.tr.erase();
+          if (it.dstView && it.dstView->use_empty())
+            it.dstView.erase();
+          if (it.srcAddr && it.srcAddr->use_empty())
+            it.srcAddr.erase();
+        }
+      } else {
+        if (rawBytes > remaining)
+          continue;
+        remaining -= rawBytes;
+        b.setInsertionPoint(range);
+        std::string name = ("swept_raw_in_" + Twine(slabId++)).str();
+        memory.privateBuffer(name, g.elemType, paddedElems);
+        Value rawSlab = b.create<LocalAllocOp>(
+            loc, pointerType(g.elemType, "private"), paddedElems);
+
+        b.setInsertionPoint(earliestLoop);
+        Value extSrc =
+            emitExternalAddress(b, loc, g.base, g.elemType, g.baseExpr);
+        if (g.rowStride == g.C) {
+          b.create<TransferOp>(loc, rawSlab, extSrc,
+                               constI64(b, loc, totalElems), false);
+        } else {
+          b.create<StridedTransferOp>(
+              loc, rawSlab, extSrc, constI64(b, loc, g.C),
+              constI64(b, loc, g.C), constI64(b, loc, g.rowStride),
+              constI64(b, loc, g.R - 1), false);
+        }
+        b.create<FenceOp>(loc, FenceScope::Transfer);
+
+        for (SweptItem &it : g.items) {
+          b.setInsertionPoint(it.tr);
+          Value rowSlice = b.create<LinearAddressOp>(
+              it.tr.getLoc(), pointerType(g.elemType, "private"), rawSlab,
+              ValueRange{toI64(b, it.tr.getLoc(), it.loop.getInductionVar())},
+              ValueRange{constI64(b, it.tr.getLoc(), g.C)});
+          it.dstView.getView().replaceAllUsesExcept(rowSlice,
+                                                    it.tr.getOperation());
+          it.fence.erase();
+          it.tr.erase();
+          if (it.dstView && it.dstView->use_empty())
+            it.dstView.erase();
+          if (it.srcAddr && it.srcAddr->use_empty())
+            it.srcAddr.erase();
+        }
+      }
+    }
+  };
+
+  jobs.walk([&](scf::ForOp loop) { processParentBlock(*loop.getBody()); });
+}
+
+void stageSwept2DWriteSlabs(func::FuncOp fn, ParticipantRangeOp range,
+                            scf::ForOp jobs, LocalMemory &memory,
+                            int64_t &remaining, int64_t alignment) {
+  OpBuilder b(fn.getContext());
+  unsigned outSlabId = 0;
+
+  for (BlockArgument base : fn.getArguments()) {
+    if (!isa<MemRefType>(base.getType()) ||
+        !isWriteOnlyIndependentView(fn, base))
+      continue;
+
+    SmallVector<TransferOp, 4> writes;
+    for (Operation *user : base.getUsers()) {
+      auto addr = cast<LinearAddressOp>(user);
+      for (Operation *u2 : addr->getUsers())
+        writes.push_back(cast<TransferOp>(u2));
+    }
+    if (writes.empty() || writes.size() > 4)
+      continue;
+
+    Block *loopBlk = writes.front()->getBlock();
+    auto loop = dyn_cast_or_null<scf::ForOp>(loopBlk->getParentOp());
+    if (!loop || !jobs->isProperAncestor(loop.getOperation()) ||
+        !matchPattern(loop.getLowerBound(), m_Zero()) ||
+        !matchPattern(loop.getStep(), m_One()))
+      continue;
+    bool onlyForAncestors = true;
+    for (Operation *p = loop->getParentOp(); p != jobs.getOperation();
+         p = p->getParentOp()) {
+      if (!p || !isa<scf::ForOp>(p)) {
+        onlyForAncestors = false;
+        break;
+      }
+    }
+    if (!onlyForAncestors)
+      continue;
+    auto rOpt = evalConstI64(loop.getUpperBound());
+    if (!rOpt || *rOpt < 2)
+      continue;
+    int64_t R = *rOpt;
+    Value iv = loop.getInductionVar();
+
+    Type elemType = cast<MemRefType>(base.getType()).getElementType();
+    if (!elemType.isIntOrFloat())
+      continue;
+    int64_t elemBytes = llvm::divideCeil(elemType.getIntOrFloatBitWidth(), 8u);
+
+    struct WriteSlice {
+      TransferOp tr;
+      FenceOp afterFence;
+      FenceOp beforeComputeFence;
+      LinearAddressOp dstAddr;
+      LocalMapOp directProducer;
+      int64_t count = 0;
+      int64_t constOff = 0;
+    };
+    SmallVector<WriteSlice, 4> slices;
+    int64_t sharedRowStride = -1;
+    SmallVector<std::pair<Value, int64_t>, 4> sharedBaseTerms;
+    bool validSlices = true;
+
+    for (auto [idx, tr] : llvm::enumerate(writes)) {
+      if (tr->getBlock() != loopBlk) {
+        validSlices = false;
+        break;
+      }
+      auto dstAddr = tr.getDestination().getDefiningOp<LinearAddressOp>();
+      auto cOpt = evalConstI64(tr.getElements());
+      if (!dstAddr || !cOpt || *cOpt <= 0 || ((*cOpt) * elemBytes) % 64 != 0) {
+        validSlices = false;
+        break;
+      }
+      if (cast<MemRefType>(tr.getSource().getType()).getElementType() !=
+          elemType) {
+        validSlices = false;
+        break;
+      }
+      FenceOp afterFence;
+      if (!hasDedicatedFollowingTransferFence(tr.getOperation(), afterFence)) {
+        validSlices = false;
+        break;
+      }
+      auto exprOpt = decomposeAddress(dstAddr);
+      if (!exprOpt) {
+        validSlices = false;
+        break;
+      }
+      int64_t rowStride = 0;
+      SmallVector<std::pair<Value, int64_t>, 4> baseTerms;
+      for (auto [val, s] : exprOpt->terms) {
+        if (val == iv) {
+          rowStride += s;
+        } else if (loop.isDefinedOutsideOfLoop(val)) {
+          baseTerms.emplace_back(val, s);
+        } else {
+          validSlices = false;
+          break;
+        }
+      }
+      if (!validSlices || rowStride <= 0) {
+        validSlices = false;
+        break;
+      }
+      if (idx == 0) {
+        sharedRowStride = rowStride;
+        sharedBaseTerms = std::move(baseTerms);
+      } else if (rowStride != sharedRowStride || baseTerms != sharedBaseTerms) {
+        validSlices = false;
+        break;
+      }
+
+      FenceOp beforeCompute;
+      if (auto prevF = dyn_cast_or_null<FenceOp>(tr->getPrevNode());
+          prevF && prevF.getScope() == FenceScope::Compute)
+        beforeCompute = prevF;
+
+      LocalMapOp directProd;
+      if (auto srcView = tr.getSource().getDefiningOp<LocalViewOp>();
+          srcView && srcView->getBlock() == loopBlk) {
+        LocalMapOp soleWriter;
+        bool otherUsers = false;
+        for (Operation *u : srcView.getView().getUsers()) {
+          if (u == tr.getOperation())
+            continue;
+          auto m = dyn_cast<LocalMapOp>(u);
+          if (!m || soleWriter || m.getOutput() != srcView.getView() ||
+              m.getScratch() == srcView.getView() ||
+              llvm::is_contained(m.getInputs(), srcView.getView())) {
+            otherUsers = true;
+            break;
+          }
+          soleWriter = m;
+        }
+        if (!otherUsers && soleWriter && soleWriter->getBlock() == loopBlk &&
+            evalConstI64(soleWriter.getLanes()) == *cOpt &&
+            evalConstI64(soleWriter.getLive()) == *cOpt)
+          directProd = soleWriter;
+      }
+
+      slices.push_back({tr, afterFence, beforeCompute, dstAddr, directProd,
+                        *cOpt, exprOpt->constant});
+    }
+    if (!validSlices)
+      continue;
+
+    llvm::sort(slices, [](const WriteSlice &a, const WriteSlice &b) {
+      return a.constOff < b.constOff;
+    });
+    int64_t minConst = slices.front().constOff;
+    int64_t rowWidth = 0;
+    for (const WriteSlice &s : slices) {
+      if (s.constOff - minConst != rowWidth) {
+        validSlices = false;
+        break;
+      }
+      rowWidth += s.count;
+    }
+    if (!validSlices || sharedRowStride < rowWidth ||
+        uint64_t(sharedRowStride) * uint64_t(elemBytes) > uint64_t(INT32_MAX))
+      continue;
+
+    int64_t totalElems = R * rowWidth;
+    int64_t paddedElems = llvm::alignTo(totalElems, int64_t(64));
+    int64_t needBytes = llvm::alignTo(paddedElems * elemBytes, alignment);
+    if (needBytes > remaining)
+      continue;
+    remaining -= needBytes;
+
+    Location loc = slices.front().tr.getLoc();
+    b.setInsertionPoint(range);
+    std::string name = ("swept_out_" + Twine(outSlabId++)).str();
+    memory.privateBuffer(name, elemType, paddedElems);
+    Value sweptOut = b.create<LocalAllocOp>(
+        loc, pointerType(elemType, "private"), paddedElems);
+
+    // Check if every op from the earliest write (or its preceding compute
+    // fence) to the loop terminator is either one of our write slices/fences or
+    // pure, allowing redundant per-iteration compute fences to be dropped when
+    // all slices write directly from LocalMapOp producers.
+    bool allDirect = llvm::all_of(
+        slices, [](const WriteSlice &s) { return bool(s.directProducer); });
+    Operation *earliestWriteRegionOp = nullptr;
+    for (WriteSlice &s : slices) {
+      Operation *start =
+          s.beforeComputeFence ? s.beforeComputeFence.getOperation()
+                               : s.tr.getOperation();
+      if (!earliestWriteRegionOp ||
+          start->isBeforeInBlock(earliestWriteRegionOp))
+        earliestWriteRegionOp = start;
+    }
+    bool canDropBeforeComputeFences = allDirect && earliestWriteRegionOp;
+    if (canDropBeforeComputeFences) {
+      for (Operation *cur = earliestWriteRegionOp;
+           cur && cur != loopBlk->getTerminator(); cur = cur->getNextNode()) {
+        bool partOfSlices = llvm::any_of(slices, [&](WriteSlice &s) {
+          return cur == s.tr.getOperation() ||
+                 cur == s.afterFence.getOperation() ||
+                 (s.beforeComputeFence &&
+                  cur == s.beforeComputeFence.getOperation());
+        });
+        if (!partOfSlices && !isMemoryEffectFree(cur)) {
+          canDropBeforeComputeFences = false;
+          break;
+        }
+      }
+    }
+
+    bool usedFallbackCopy = false;
+    for (WriteSlice &s : slices) {
+      int64_t subOff = s.constOff - minConst;
+      Operation *insertPt =
+          s.directProducer ? s.directProducer.getOperation() : s.tr.getOperation();
+      b.setInsertionPoint(insertPt);
+      SmallVector<Value, 2> coords{toI64(b, s.tr.getLoc(), iv)};
+      SmallVector<Value, 2> strides{constI64(b, s.tr.getLoc(), rowWidth)};
+      if (subOff > 0) {
+        coords.push_back(constI64(b, s.tr.getLoc(), 1));
+        strides.push_back(constI64(b, s.tr.getLoc(), subOff));
+      }
+      Value sliceAddr = b.create<LinearAddressOp>(
+          s.tr.getLoc(), pointerType(elemType, "private"), sweptOut, coords,
+          strides);
+
+      if (s.directProducer) {
+        Value oldView = s.directProducer.getOutput();
+        Operation *oldViewDef = oldView.getDefiningOp();
+        oldView.replaceAllUsesWith(sliceAddr);
+        s.afterFence.erase();
+        if (canDropBeforeComputeFences && s.beforeComputeFence)
+          s.beforeComputeFence.erase();
+        s.tr.erase();
+        if (oldViewDef && oldViewDef->use_empty())
+          oldViewDef->erase();
+        if (s.dstAddr && s.dstAddr->use_empty())
+          s.dstAddr.erase();
+      } else {
+        usedFallbackCopy = true;
+        b.setInsertionPoint(s.tr);
+        b.create<TransferOp>(s.tr.getLoc(), sliceAddr, s.tr.getSource(),
+                             constI64(b, s.tr.getLoc(), s.count), false);
+        s.afterFence.erase();
+        s.tr.erase();
+        if (s.dstAddr && s.dstAddr->use_empty())
+          s.dstAddr.erase();
+      }
+    }
+
+    b.setInsertionPointAfter(loop);
+    b.create<FenceOp>(loc, FenceScope::Compute);
+    if (usedFallbackCopy)
+      b.create<FenceOp>(loc, FenceScope::Transfer);
+    LinearExpr outExpr{minConst, std::move(sharedBaseTerms)};
+    Value extDst = emitExternalAddress(b, loc, base, elemType, outExpr);
+    if (sharedRowStride == rowWidth) {
+      b.create<TransferOp>(loc, extDst, sweptOut,
+                           constI64(b, loc, totalElems), false);
+    } else {
+      b.create<StridedTransferOp>(
+          loc, extDst, sweptOut, constI64(b, loc, rowWidth),
+          constI64(b, loc, sharedRowStride), constI64(b, loc, rowWidth),
+          constI64(b, loc, R - 1), false);
+    }
+    b.create<FenceOp>(loc, FenceScope::Transfer);
+  }
+}
+
 } // namespace
 
 LogicalResult optimizeScheduledOwnerTransfers(func::FuncOp fn,
@@ -1088,8 +1878,15 @@ LogicalResult optimizeScheduledOwnerTransfers(func::FuncOp fn,
   }
   int64_t before = remaining;
 
-  cacheInvariantAndRepeated1DReads(fn, schedule, range, jobs, vectorPool,
-                                   memory, remaining, caps.alignment);
+  scf::IfOp preJobsIf;
+  prefetchSmallScalarReadTables(fn, schedule, range, jobs, preJobsIf, memory,
+                                remaining, caps.alignment);
+  reuseEnclosingPrefetched2DSlabs(fn, jobs);
+  stageSwept2DReadSlabs(fn, range, jobs, memory, remaining, caps.alignment);
+  stageSwept2DWriteSlabs(fn, range, jobs, memory, remaining, caps.alignment);
+  cacheInvariantAndRepeated1DReads(fn, schedule, range, jobs, preJobsIf,
+                                   vectorPool, memory, remaining,
+                                   caps.alignment);
   deduplicateBlockMapsAndReductions(fn, range, jobs, memory, remaining,
                                     caps.alignment);
 

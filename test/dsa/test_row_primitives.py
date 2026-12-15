@@ -10,7 +10,10 @@ from examples.indexing.ops import cumsum, embedding, embedding_bag_rows, nonzero
 from examples.recurrences.ops import causal_convolution
 from examples.reductions.ops import (
     batch_norm_training,
+    group_affine_gradient,
+    group_input_gradient,
     layer_norm_welford,
+    qk_norm_rope,
     rms_norm_input_grad,
     rms_norm_weight_grad,
 )
@@ -341,6 +344,84 @@ def test_stream_single_trip_inlining_and_1d_read_caching():
                 assert "cached_f32_strip_1" in ig_dsa
                 assert "cached_map_0" in ig_dsa
                 assert "__memcpy_async(" in ig_pkg["source"]
+
+
+def test_enclosing_and_swept_2d_slabs_and_scalar_table_prefetch():
+    with Compiler(resolve_compiler_library()) as base:
+        qk_ir = I.canonical_ir(
+            qk_norm_rope,
+            dimensions={
+                "B": 4,
+                "HQ": 32,
+                "HK": 8,
+                "S": 2048,
+                "D": 128,
+                "Half": 64,
+                "Element": I.bf16,
+            },
+        )
+        qk_opts = _mlu370_options(
+            [
+                (4, 32, 2048, 128),
+                (4, 8, 2048, 128),
+                (128,),
+                (128,),
+                (2048, 64),
+                (2048, 64),
+                (4, 32, 2048, 128),
+                (4, 8, 2048, 128),
+                None,
+                None,
+            ],
+            fpmath_mode="fast",
+        )
+        with base.derive({"exits": {"bangc": {"options": qk_opts}}}) as qk_cc:
+            qk_dsa = qk_cc.compile(
+                qk_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            qk_pkg = json.loads(qk_cc.compile(qk_ir, exit="bangc"))
+        assert qk_dsa.count('"dsa.strided_transfer"') == 4
+        assert qk_dsa.count('"dsa.transfer"') == 6
+        assert "swept_out_0" in qk_dsa
+        assert "swept_out_1" in qk_dsa
+        assert "narrow_bf16_tile_fast(" in qk_pkg["source"]
+
+        gi_ir = I.canonical_ir(
+            group_input_gradient,
+            dimensions={"B": 32, "C": 256, "G": 32, "S": 1024, "Element": I.f16},
+        )
+        gi_opts = _mlu370_options(
+            [(32, 256, 1024), (32, 256, 1024), (256,), (32, 32), (32, 32), (32, 256, 1024), None]
+        )
+        with base.derive({"exits": {"bangc": {"options": gi_opts}}}) as gi_cc:
+            gi_dsa = gi_cc.compile(
+                gi_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            gi_pkg = json.loads(gi_cc.compile(gi_ir, exit="bangc"))
+        assert "memref.load" not in gi_dsa
+        assert "scalar_table_0" in gi_dsa
+        assert "swept_f32_in_0" in gi_dsa
+        assert "swept_out_0" in gi_dsa
+        assert "narrow_half_rn(" in gi_pkg["source"]
+
+        ga_ir = I.canonical_ir(
+            group_affine_gradient,
+            dimensions={"B": 32, "C": 256, "G": 32, "S": 1024, "Element": I.f16},
+        )
+        ga_opts = _mlu370_options(
+            [(32, 256, 1024), (32, 256, 1024), (32, 32), (32, 32), (256,), (256,)]
+        )
+        with base.derive({"exits": {"bangc": {"options": ga_opts}}}) as ga_cc:
+            ga_dsa = ga_cc.compile(
+                ga_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            ga_pkg = json.loads(ga_cc.compile(ga_ir, exit="bangc"))
+        assert "memref.load" not in ga_dsa
+        assert "scalar_table_0" in ga_dsa
+        assert ga_dsa.count('"dsa.strided_transfer"') == 2
+        assert "swept_f32_in_0" in ga_dsa
+        assert "__bang_half2float(" in ga_pkg["source"]
+
 
 
 
