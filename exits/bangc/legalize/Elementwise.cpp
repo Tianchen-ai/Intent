@@ -357,7 +357,8 @@ struct LocalSqrt : LocalMapConversion<math::SqrtOp> {
     if (hasFastMath(scalar, arith::FastMathFlags::afn, profile.numerical) &&
         allowsSubnormalFlush(scalar, profile.numerical)) {
       constexpr StringLiteral approxImpl = "exits/bangc::approximate-sqrt";
-      if (!profile.checkImplementation(approxImpl)) {
+      auto err = profile.checkImplementation(approxImpl);
+      if (!err) {
         auto sqrt = b.create<VecSqrtOp>(op.getLoc(), args.getOutput(), source,
                                         args.getLanes());
         propagateNumericalFlags({scalar}, sqrt, profile.numerical.defaultFastMath);
@@ -366,6 +367,7 @@ struct LocalSqrt : LocalMapConversion<math::SqrtOp> {
         b.eraseOp(op);
         return success();
       }
+      llvm::consumeError(std::move(err));
     }
     if (!args.getScratch() || args.getOutput() == source)
       return b.notifyMatchFailure(op, "requires distinct NRAM f32 scratch and output");
@@ -407,7 +409,8 @@ struct LocalDivision : LocalMapConversion<arith::DivFOp> {
           hasFastMath(scalar, arith::FastMathFlags::arcp, profile.numerical)) {
         if (allowsSubnormalFlush(scalar, profile.numerical)) {
           constexpr StringLiteral approxImpl = "exits/bangc::reciprocal-product";
-          if (!profile.checkImplementation(approxImpl)) {
+          auto err = profile.checkImplementation(approxImpl);
+          if (!err) {
             auto div = b.create<VecDivApproxOp>(
                 op.getLoc(), args.getOutput(), numer, denom, args.getScratch(),
                 args.getLanes());
@@ -418,10 +421,12 @@ struct LocalDivision : LocalMapConversion<arith::DivFOp> {
             b.eraseOp(op);
             return success();
           }
+          llvm::consumeError(std::move(err));
         } else {
           constexpr StringLiteral guardedImpl =
               "exits/bangc::guarded-reciprocal-product";
-          if (!profile.checkImplementation(guardedImpl)) {
+          auto err = profile.checkImplementation(guardedImpl);
+          if (!err) {
             auto div = b.create<VecGuardedDivOp>(
                 op.getLoc(), args.getOutput(), numer, denom, args.getScratch(),
                 args.getLive(), args.getLanes());
@@ -432,6 +437,7 @@ struct LocalDivision : LocalMapConversion<arith::DivFOp> {
             b.eraseOp(op);
             return success();
           }
+          llvm::consumeError(std::move(err));
         }
       }
     }
@@ -812,7 +818,8 @@ using NativeLocalRoots =
     LocalMapRoots<arith::ShRSIOp, arith::AndIOp, arith::SubIOp, arith::AddIOp,
                   arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::SIToFPOp,
                   arith::TruncFOp, arith::ExtFOp, arith::DivFOp,
-                  arith::MinimumFOp, arith::CmpFOp, arith::SelectOp,
+                  arith::MinimumFOp, arith::MaxNumFOp, arith::MinNumFOp,
+                  arith::CmpFOp, arith::SelectOp,
                   math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp>;
 } // namespace
 
