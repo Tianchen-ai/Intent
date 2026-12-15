@@ -471,6 +471,67 @@ struct StreamWorkspace {
                                        : uint64_t{1} << llvm::Log2_64(width);
   }
 };
+struct PhiloxReuseGroup {
+  int64_t extent = 0;
+  SmallVector<Operation *, 4> ops;
+};
+
+PhiloxReuseGroup findPhiloxReuse(Operation &space, const LocalSupply &caps,
+                                 bool requireVectorStream) {
+  auto &bb = space.getRegion(0).front();
+  int64_t minLanes = caps.alignment / int64_t(sizeof(uint16_t));
+  struct Entry {
+    Value key;
+    Value base;
+    int64_t extent;
+    SmallVector<Operation *, 4> ops;
+  };
+  SmallVector<Entry, 2> groups;
+  for (auto loop : bb.getOps<scf::ForOp>()) {
+    if (requireVectorStream && !loop->hasAttr("dsa.vector_stream"))
+      continue;
+    int64_t len = streamExtent(space, loop, caps);
+    if (len < 256 || len > 32768 || (minLanes > 0 && len % minLanes != 0))
+      continue;
+    SmallVector<iblock::PhiloxUniform, 2> loopRandoms;
+    for (Operation &bop : loop.getBody()->without_terminator())
+      if (auto r = dyn_cast<iblock::PhiloxUniform>(bop))
+        loopRandoms.push_back(r);
+    if (loopRandoms.size() != 1)
+      continue;
+    auto r = loopRandoms.front();
+    auto base = linearPhiloxBase(r.getPosition(), loop);
+    if (!base)
+      continue;
+    Value key = r.getKey(), bVal = *base;
+    if ((key.getDefiningOp() && key.getDefiningOp()->getBlock() != &bb) ||
+        (bVal && bVal.getDefiningOp() && bVal.getDefiningOp()->getBlock() != &bb))
+      continue;
+    bool matched = false;
+    for (auto &g : groups) {
+      if (g.key == key && g.base == bVal && g.extent == len) {
+        g.ops.push_back(r.getOperation());
+        matched = true;
+        break;
+      }
+    }
+    if (!matched)
+      groups.push_back({key, bVal, len, {r.getOperation()}});
+  }
+  PhiloxReuseGroup best;
+  int64_t bestSaved = 0;
+  for (auto &g : groups) {
+    if (g.ops.size() < 2)
+      continue;
+    int64_t saved = int64_t(g.ops.size() - 1) * g.extent;
+    if (saved > bestSaved) {
+      bestSaved = saved;
+      best.extent = g.extent;
+      best.ops = std::move(g.ops);
+    }
+  }
+  return best;
+}
 } // namespace
 
 int64_t OwnerBatch::stagedBytes() const {
@@ -567,6 +628,10 @@ ownerBatchFacts(func::FuncOp fn, const compilerinfra::TargetProfile &profile) {
     if (!view.invariant && !view.output &&
         cast<MemRefType>(view.value.getType()).getElementTypeBitWidth() == 16)
       cacheBytes = std::max(cacheBytes, view.width * int64_t(sizeof(float)));
+  if (auto philox = findPhiloxReuse(space, *caps, /*requireVectorStream=*/false);
+      philox.extent > 0)
+    cacheBytes += llvm::alignTo(philox.extent * int64_t(sizeof(float)),
+                                caps->alignment);
   result.workspace += cacheBytes;
   if (result.workspace > limit || result.stagedBytes() > limit - result.workspace)
     return {};
@@ -661,6 +726,7 @@ std::optional<OwnerBatch> readOwnerBatch(Operation &space) {
 // agrees on the SSA shift and math flags. Bind each read to that producer.
 static LogicalResult
 bindCachedReads(func::FuncOp fn, ArrayRef<int64_t> cache,
+                ArrayRef<Operation *> philoxOps,
                 const compilerinfra::TargetProfile &profile, bool install) {
   const auto &caps = *profile.services.get<LocalSupply>();
   auto &space = fn.front().front();
@@ -815,6 +881,13 @@ bindCachedReads(func::FuncOp fn, ArrayRef<int64_t> cache,
       }
     }
   }
+  if (philoxOps.size() >= 2) {
+    actions[philoxOps.front()] =
+        CacheAccessAttr::get(b.getContext(), CacheAccess::WritePhilox);
+    for (Operation *op : philoxOps.drop_front())
+      actions[op] =
+          CacheAccessAttr::get(b.getContext(), CacheAccess::ReusePhilox);
+  }
   auto status = space.walk([&](Operation *op) {
     auto kind = actions.lookup(op);
     if (install && kind)
@@ -932,10 +1005,24 @@ LogicalResult scheduleStreams(func::FuncOp fn,
   if (check.wasInterrupted())
     return space.emitError("invalid stream vectorization layout");
   SmallVector<int64_t> cache;
+  PhiloxReuseGroup philoxReuse;
+  int64_t philoxCacheLen = 0;
   int64_t chunk = 0, poolBytes = 0, staging = 0;
   if (workspace.extent) {
     const int64_t minLanes = alignment / sizeof(uint16_t);
     const int64_t minPoolBytes = workspace.scalarOffset(minLanes) + alignment;
+
+    auto candPhilox = findPhiloxReuse(space, caps, /*requireVectorStream=*/true);
+    if (candPhilox.extent > 0) {
+      int64_t philoxBytes =
+          llvm::alignTo(candPhilox.extent * int64_t(sizeof(float)), alignment);
+      if (usedNram + philoxBytes + llvm::alignTo(minPoolBytes, alignment) <=
+          limit) {
+        philoxCacheLen = candPhilox.extent;
+        philoxReuse = std::move(candPhilox);
+        usedNram += philoxBytes;
+      }
+    }
 
     // Identify hot multi-pass contiguous "In" row view to stage once in NRAM.
     if (auto abiParsed = llvm::json::parse(
@@ -1071,6 +1158,9 @@ LogicalResult scheduleStreams(func::FuncOp fn,
       !field(space, "dsa.cached_row",
              cache.empty() ? DenseI64ArrayAttr{}
                            : b.getDenseI64ArrayAttr(cache)) ||
+      !field(space, "dsa.cached_philox",
+             philoxCacheLen ? b.getI64IntegerAttr(philoxCacheLen)
+                            : IntegerAttr{}) ||
       !field(space, "dsa.vector_pool",
              poolBytes ? b.getDenseI64ArrayAttr(
                              {poolBytes, workspace.scratchOffset(chunk),
@@ -1078,7 +1168,7 @@ LogicalResult scheduleStreams(func::FuncOp fn,
                        : DenseI64ArrayAttr{}))
     return space.emitError("stream working set disagrees with the selected "
                            "loops and storage budget");
-  if (failed(bindCachedReads(fn, cache, profile, install)))
+  if (failed(bindCachedReads(fn, cache, philoxReuse.ops, profile, install)))
     return failure();
   DenseMap<Operation *, SmallVector<int64_t>> offsets;
   auto tiles = space.walk([&](scf::ForOp loop) {
@@ -1089,8 +1179,13 @@ LogicalResult scheduleStreams(func::FuncOp fn,
       int64_t next = 0;
       for (Operation *op : scheduled[loop]) {
         auto cached = op->getAttrOfType<CacheAccessAttr>("dsa.cached_access");
-        if (cached && (cached.getValue() == CacheAccess::ReuseShift || cached.getValue() == CacheAccess::ReuseExp ||
-                       cached.getValue() == CacheAccess::WriteExp || cached.getValue() == CacheAccess::ReadRow))
+        if (cached &&
+            (cached.getValue() == CacheAccess::ReuseShift ||
+             cached.getValue() == CacheAccess::ReuseExp ||
+             cached.getValue() == CacheAccess::WriteExp ||
+             cached.getValue() == CacheAccess::ReadRow ||
+             cached.getValue() == CacheAccess::WritePhilox ||
+             cached.getValue() == CacheAccess::ReusePhilox))
           continue;
         if (auto ext = dyn_cast<arith::ExtFOp>(op)) {
           auto *src = ext.getIn().getDefiningOp();

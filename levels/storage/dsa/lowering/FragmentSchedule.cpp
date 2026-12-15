@@ -608,6 +608,7 @@ LogicalResult materializeFragmentOwnerSchedule(
       batchStorage[view.value] = alloc(
           "owner_batch_" + std::to_string(cast<BlockArgument>(view.value).getArgNumber()));
   StreamBuffers stream{alloc("vector_pool"), alloc("cached_raw"), alloc("cached_f32"),
+                       alloc("cached_philox"),
                        pool ? pool[1] : 0, pool ? pool[2] : 0, batchRows};
   SmallVector<scf::ForOp> strips;
   Type i64 = b.getI64Type();

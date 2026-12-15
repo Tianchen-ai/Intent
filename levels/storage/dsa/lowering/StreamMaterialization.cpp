@@ -159,7 +159,16 @@ struct GeneratePhilox : StripPattern<iblock::PhiloxUniform> {
   using StripPattern::StripPattern;
   LogicalResult matchAndRewrite(iblock::PhiloxUniform op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
-    Value samples = strip.slot(b, op, b.getF32Type());
+    auto annotation = cacheAccess(op);
+    if (annotation == CacheAccess::ReusePhilox) {
+      b.replaceOp(op, startAt(b, op.getLoc(), strip.buffers.philoxCache,
+                              strip.start));
+      return success();
+    }
+    Value samples = annotation == CacheAccess::WritePhilox
+                        ? startAt(b, op.getLoc(), strip.buffers.philoxCache,
+                                  strip.start)
+                        : strip.slot(b, op, b.getF32Type());
     Value scratch = view(b, op.getLoc(), strip.buffers.pool,
                          strip.buffers.scratchOffset, b.getI32Type());
     b.create<PhiloxStripOp>(op.getLoc(), samples, scratch, args.getKey(),

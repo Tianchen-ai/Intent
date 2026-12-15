@@ -6,7 +6,7 @@
 namespace intentdsl::dsa {
 struct OwnerBatch;
 struct StreamBuffers {
-  mlir::Value pool, rawCache, f32Cache;
+  mlir::Value pool, rawCache, f32Cache, philoxCache;
   int64_t scratchOffset, scalarOffset;
   const llvm::DenseMap<mlir::Value, mlir::Value> &batchRows;
 };

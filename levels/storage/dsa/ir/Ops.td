@@ -48,8 +48,10 @@ def CacheAccessReuseShift : I32EnumAttrCase<"ReuseShift", 2, "reuse_shift">;
 def CacheAccessReuseExp : I32EnumAttrCase<"ReuseExp", 3, "reuse_exp">;
 def CacheAccessWriteExp : I32EnumAttrCase<"WriteExp", 4, "write_exp">;
 def CacheAccessPublishExp : I32EnumAttrCase<"PublishExp", 5, "publish_exp">;
+def CacheAccessWritePhilox : I32EnumAttrCase<"WritePhilox", 6, "write_philox">;
+def CacheAccessReusePhilox : I32EnumAttrCase<"ReusePhilox", 7, "reuse_philox">;
 def CacheAccess : I32EnumAttr<"CacheAccess", "resident row access mode",
-    [CacheAccessReadRow, CacheAccessReduceRow, CacheAccessReuseShift, CacheAccessReuseExp, CacheAccessWriteExp, CacheAccessPublishExp]> {
+    [CacheAccessReadRow, CacheAccessReduceRow, CacheAccessReuseShift, CacheAccessReuseExp, CacheAccessWriteExp, CacheAccessPublishExp, CacheAccessWritePhilox, CacheAccessReusePhilox]> {
   let cppNamespace = "::intentdsl::dsa";
 }
 

@@ -114,6 +114,8 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
                       cache[1]);
     b.privateBuffer("cached_f32", f32, cache[1]);
   }
+  if (auto philoxLen = extent(s, "dsa.cached_philox"))
+    b.privateBuffer("cached_philox", f32, philoxLen);
   if (auto pool = s.getAttrOfType<DenseI64ArrayAttr>("dsa.vector_pool")) {
     b.privateBuffer("vector_pool", b.getI8Type(), pool[0]);
     b.extent("vector_scratch_offset", pool[1]);
