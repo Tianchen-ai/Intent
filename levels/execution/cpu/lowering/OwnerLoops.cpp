@@ -4,6 +4,7 @@
 #include "intentdsl/levels/execution/cpu/ir/Dialect.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "intentdsl/levels/execution/cpu/ir/OwnerLoops.h"
+#include "intentdsl/levels/execution/cpu/ir/OwnerTraversal.h"
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
@@ -717,6 +718,338 @@ void planSharedRegions(Operation &space, const RowMachine &caps) {
 
 bool hasVariableOwnerTrip(func::FuncOp fn, Operation &space);
 
+bool smallDirectWork(func::FuncOp fn, int64_t owners) {
+  if (owners <= 0 || owners > 256)
+    return false;
+  bool heavyOp = fn.walk([](Operation *op) {
+    StringRef ns = op->getName().getDialectNamespace();
+    StringRef name = op->getName().stripDialect();
+    if (ns == "math" || name == "ordered_dot" || name == "score_product" ||
+        name == "contract" || name == "philox")
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  }).wasInterrupted();
+  if (heavyOp)
+    return false;
+  int64_t totalBytes = 0;
+  for (BlockArgument arg : fn.getArguments()) {
+    auto memTy = dyn_cast<MemRefType>(arg.getType());
+    if (!memTy)
+      continue;
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(arg.getArgNumber(),
+                                                        "cpu.shape");
+    if (!shape)
+      return false;
+    int64_t elems = 1;
+    for (int64_t d : shape.asArrayRef()) {
+      if (d < 0 || llvm::MulOverflow(elems, d, elems))
+        return false;
+    }
+    int64_t elemBytes =
+        std::max<int64_t>(1, (memTy.getElementTypeBitWidth() + 7) / 8);
+    int64_t argBytes = 0;
+    if (llvm::MulOverflow(elems, elemBytes, argBytes) ||
+        llvm::AddOverflow(totalBytes, argBytes, totalBytes))
+      return false;
+  }
+  return totalBytes <= 16384;
+}
+
+bool provenIndexUlt(Operation &space, Operation *site, Value idx,
+                    int64_t limit) {
+  auto isZeroExpr = [](Value v) -> bool {
+    if (getConstantIntValue(v) == 0)
+      return true;
+    auto sub = v.getDefiningOp<arith::SubIOp>();
+    return sub && sub.getLhs() == sub.getRhs();
+  };
+  auto matchLegalizedUlt = [&](Value cond) -> bool {
+    auto topXor = cond.getDefiningOp<arith::XOrIOp>();
+    if (!topXor)
+      return false;
+    auto tryPair = [&](Value boundPart, Value signPart) -> bool {
+      auto boundCmp = boundPart.getDefiningOp<arith::CmpIOp>();
+      auto signCmp = signPart.getDefiningOp<arith::CmpIOp>();
+      if (!boundCmp || !signCmp ||
+          signCmp.getPredicate() != arith::CmpIPredicate::slt ||
+          !isZeroExpr(signCmp.getRhs()))
+        return false;
+      auto pred = boundCmp.getPredicate();
+      if (pred != arith::CmpIPredicate::slt &&
+          pred != arith::CmpIPredicate::sle)
+        return false;
+      if (boundCmp.getLhs() != idx)
+        return false;
+      Value boundVal = boundCmp.getRhs();
+      auto bound = getConstantIntValue(boundVal);
+      if (!bound || *bound < 0 ||
+          !(pred == arith::CmpIPredicate::slt ? *bound <= limit
+                                              : *bound < limit))
+        return false;
+      auto signXor = signCmp.getLhs().getDefiningOp<arith::XOrIOp>();
+      return signXor &&
+             ((signXor.getLhs() == idx && signXor.getRhs() == boundVal) ||
+              (signXor.getRhs() == idx && signXor.getLhs() == boundVal));
+    };
+    return tryPair(topXor.getLhs(), topXor.getRhs()) ||
+           tryPair(topXor.getRhs(), topXor.getLhs());
+  };
+  auto condProves = [&](auto &self, Value cond) -> bool {
+    if (auto andOp = cond.getDefiningOp<arith::AndIOp>())
+      return self(self, andOp.getLhs()) || self(self, andOp.getRhs());
+    if (matchLegalizedUlt(cond))
+      return true;
+    auto cmp = cond.getDefiningOp<arith::CmpIOp>();
+    if (!cmp)
+      return false;
+    auto pred = cmp.getPredicate();
+    if (pred == arith::CmpIPredicate::ult ||
+        pred == arith::CmpIPredicate::ule) {
+      if (cmp.getLhs() != idx)
+        return false;
+      auto bound = getConstantIntValue(cmp.getRhs());
+      return bound && *bound >= 0 &&
+             (pred == arith::CmpIPredicate::ult ? *bound <= limit
+                                                : *bound < limit);
+    }
+    if (pred == arith::CmpIPredicate::ugt ||
+        pred == arith::CmpIPredicate::uge) {
+      if (cmp.getRhs() != idx)
+        return false;
+      auto bound = getConstantIntValue(cmp.getLhs());
+      return bound && *bound >= 0 &&
+             (pred == arith::CmpIPredicate::ugt ? *bound <= limit
+                                                : *bound < limit);
+    }
+    return false;
+  };
+  for (Operation *cur = site; cur && cur != &space; cur = cur->getParentOp()) {
+    auto parentIf = dyn_cast<scf::IfOp>(cur->getParentOp());
+    if (!parentIf)
+      continue;
+    if (parentIf.getThenRegion().isAncestor(cur->getParentRegion()) &&
+        condProves(condProves, parentIf.getCondition()))
+      return true;
+  }
+  return false;
+}
+
+// Accumulate relaxed unused-result i32 atomic adds targeting a small contiguous
+// 1-D table into a task-private stack histogram, flushing non-zero bins once
+// per task interval.
+void privatizeOwnerAtomics(func::FuncOp fn, Operation &space,
+                           const CallFacts &facts, const RowMachine &caps) {
+  Block &body = space.getRegion(0).front();
+  if (taskInterval(body) || space.hasAttr("cpu.fold_tile") ||
+      space.hasAttr("cpu.owner_pitch") || space.hasAttr("cpu.private_columns") ||
+      space.hasAttr("cpu.task_owner_span"))
+    return;
+  auto ownersAttr = space.getAttrOfType<IntegerAttr>("cpu.owners");
+  auto axesAttr = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  if (!ownersAttr || !axesAttr ||
+      axesAttr.size() != body.getNumArguments() ||
+      axesAttr.size() != space.getNumOperands())
+    return;
+  int64_t owners = ownersAttr.getInt();
+
+  SmallVector<Operation *, 4> atomicOps;
+  llvm::SmallPtrSet<Operation *, 4> atomicSet;
+  BlockArgument target;
+  bool badAtomic = body.walk([&](Operation *op) {
+    if (op->getName().getStringRef() != "cpu.owner_atomic")
+      return WalkResult::advance();
+    auto arg = dyn_cast<BlockArgument>(op->getOperand(0));
+    auto kind = op->getAttrOfType<StringAttr>("kind");
+    auto ordering = op->getAttrOfType<StringAttr>("ordering");
+    if (!arg || arg.getOwner() != &fn.front() ||
+        (target && arg != target) || op->getNumOperands() != 3 ||
+        !op->use_empty() || !kind || kind.getValue() != "add" || !ordering ||
+        ordering.getValue() != "relaxed" ||
+        !op->getOperand(1).getType().isIndex() ||
+        !op->getOperand(2).getType().isInteger(32))
+      return WalkResult::interrupt();
+    target = arg;
+    atomicOps.push_back(op);
+    atomicSet.insert(op);
+    return WalkResult::advance();
+  }).wasInterrupted();
+  if (badAtomic || atomicOps.empty() || !target)
+    return;
+
+  auto targetTy = dyn_cast<MemRefType>(target.getType());
+  auto shapeAttr = fn.getArgAttrOfType<DenseI64ArrayAttr>(target.getArgNumber(),
+                                                          "cpu.shape");
+  auto stridesAttr = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+      target.getArgNumber(), "cpu.strides");
+  if (!targetTy || targetTy.getRank() != 1 ||
+      !targetTy.getElementType().isInteger(32) || !shapeAttr ||
+      shapeAttr.size() != 1 || !stridesAttr || stridesAttr.size() != 1 ||
+      stridesAttr[0] != 1)
+    return;
+  int64_t bins = shapeAttr[0];
+  if (bins < 1 || bins > 1024 || owners < std::max<int64_t>(64, 2 * bins))
+    return;
+
+  for (Operation *user : target.getUsers())
+    if (space.isAncestor(user) && !atomicSet.contains(user))
+      return;
+
+  if (target.getArgNumber() < facts.arguments.size()) {
+    if (auto *tObj = facts.arguments[target.getArgNumber()].getAsObject()) {
+      if (auto tAlias = tObj->getInteger("alias_group")) {
+        for (BlockArgument other : fn.getArguments()) {
+          if (other == target)
+            continue;
+          bool usedInSpace = llvm::any_of(other.getUsers(), [&](Operation *u) {
+            return space.isAncestor(u);
+          });
+          if (!usedInSpace)
+            continue;
+          if (other.getArgNumber() >= facts.arguments.size())
+            return;
+          auto *oObj = facts.arguments[other.getArgNumber()].getAsObject();
+          auto oAlias = oObj ? oObj->getInteger("alias_group") : std::nullopt;
+          if (!oAlias || *oAlias == *tAlias)
+            return;
+        }
+      }
+    }
+  }
+
+  for (Operation *op : atomicOps)
+    if (!provenIndexUlt(space, op, op->getOperand(1), bins))
+      return;
+
+  auto radices = ownerRadices(space);
+  if (radices.size() != body.getNumArguments())
+    return;
+  SmallVector<int64_t, 4> radixExtents;
+  for (unsigned ax : radices) {
+    auto *sh = facts.shapeOf(space.getOperand(ax));
+    int64_t dim = axesAttr[ax];
+    if (!sh || dim < 0 || size_t(dim) >= sh->size() ||
+        !(*sh)[dim].getAsInteger())
+      return;
+    int64_t ext = *(*sh)[dim].getAsInteger();
+    if (ext <= 0)
+      return;
+    radixExtents.push_back(ext);
+  }
+
+  int64_t workers = std::max<int64_t>(1, caps.workers);
+  int64_t serialCutoff = std::max<int64_t>(16384, 32 * bins);
+  int64_t workerGrain = owners;
+  if (workers > 1 && owners > serialCutoff) {
+    int64_t targetGrain = llvm::divideCeil(owners, workers);
+    workerGrain = std::max<int64_t>(
+        std::max<int64_t>(4096, 16 * bins),
+        int64_t(llvm::bit_floor(uint64_t(targetGrain))));
+  }
+  bool singleWorker = (workers <= 1 || owners <= workerGrain);
+
+  SmallVector<Operation *> origOps;
+  for (Operation &op : body.without_terminator())
+    origOps.push_back(&op);
+
+  Location loc = space.getLoc();
+  OpBuilder b(&body.front());
+  OperationState intervalState(loc, "cpu.task_interval");
+  intervalState.addTypes({b.getIndexType(), b.getIndexType()});
+  Operation *bounds = b.create(intervalState);
+  Value lo = bounds->getResult(0), hi = bounds->getResult(1);
+  auto buffer =
+      b.create<memref::AllocaOp>(loc, MemRefType::get({bins}, b.getI32Type()));
+  buffer->setAttr("cpu.task_private", b.getUnitAttr());
+
+  b.setInsertionPoint(body.getTerminator());
+  Value c0 = b.create<arith::ConstantIndexOp>(loc, 0);
+  Value c1 = b.create<arith::ConstantIndexOp>(loc, 1);
+  Value cBins = b.create<arith::ConstantIndexOp>(loc, bins);
+  Value z32 = b.create<arith::ConstantIntOp>(loc, 0, 32);
+
+  b.create<scf::ForOp>(
+      loc, c0, cBins, c1, ValueRange{},
+      [&](OpBuilder &nb, Location at, Value bin, ValueRange) {
+        nb.create<BufferStore>(at, z32, buffer, bin);
+        nb.create<scf::YieldOp>(at);
+      });
+
+  auto ownerLoop = b.create<scf::ForOp>(
+      loc, lo, hi, c1, ValueRange{},
+      [&](OpBuilder &nb, Location at, Value ownerIv, ValueRange) {
+        IRMapping map;
+        Value cursor = ownerIv;
+        for (auto [pos, ax] : llvm::enumerate(radices)) {
+          int64_t ext = radixExtents[pos];
+          Value coord;
+          if (ext <= 1) {
+            coord = c0;
+          } else {
+            Value radix = nb.create<arith::ConstantIndexOp>(at, ext);
+            coord = nb.create<arith::RemUIOp>(at, cursor, radix);
+            if (pos + 1 < radices.size())
+              cursor = nb.create<arith::DivUIOp>(at, cursor, radix);
+          }
+          map.map(body.getArgument(ax), coord);
+        }
+        for (Operation *orig : origOps)
+          nb.clone(*orig, map);
+        nb.create<scf::YieldOp>(at);
+      });
+
+  SmallVector<Operation *, 4> clonedAtomics;
+  ownerLoop.walk([&](Operation *op) {
+    op->removeAttr("cpu.share_owner_body");
+    if (op->getName().getStringRef() == "cpu.owner_atomic")
+      clonedAtomics.push_back(op);
+  });
+  for (Operation *ca : clonedAtomics) {
+    OpBuilder ab(ca);
+    Location aloc = ca->getLoc();
+    Value idx = ca->getOperand(1);
+    Value delta = ca->getOperand(2);
+    Value oldVal = ab.create<BufferLoad>(aloc, ab.getI32Type(), buffer, idx);
+    Value nextVal = ab.create<arith::AddIOp>(aloc, oldVal, delta);
+    ab.create<BufferStore>(aloc, nextVal, buffer, idx);
+    ca->erase();
+  }
+
+  auto flush = b.create<scf::ForOp>(
+      loc, c0, cBins, c1, ValueRange{},
+      [&](OpBuilder &nb, Location at, Value bin, ValueRange) {
+        Value delta = nb.create<BufferLoad>(at, nb.getI32Type(), buffer, bin);
+        Value nz =
+            nb.create<arith::CmpIOp>(at, arith::CmpIPredicate::ne, delta, z32);
+        nb.create<scf::IfOp>(at, nz, [&](OpBuilder &ib, Location iat) {
+          if (singleWorker) {
+            Value cur =
+                ib.create<memref::LoadOp>(iat, target, ValueRange{bin});
+            Value sum = ib.create<arith::AddIOp>(iat, cur, delta);
+            auto st =
+                ib.create<memref::StoreOp>(iat, sum, target, ValueRange{bin});
+            st->setAttr("cpu.in_bounds", ib.getUnitAttr());
+          } else {
+            OperationState atomicSt(iat, "cpu.owner_atomic");
+            atomicSt.addOperands({target, bin, delta});
+            atomicSt.addTypes(ib.getI32Type());
+            atomicSt.addAttribute("kind", ib.getStringAttr("add"));
+            atomicSt.addAttribute("ordering", ib.getStringAttr("relaxed"));
+            ib.create(atomicSt);
+          }
+          ib.create<scf::YieldOp>(iat);
+        });
+        nb.create<scf::YieldOp>(at);
+      });
+  flush->setAttr("cpu.task_setup", b.getUnitAttr());
+
+  for (Operation *orig : llvm::reverse(origOps))
+    orig->erase();
+
+  space.setAttr("cpu.owner_batch", b.getI64IntegerAttr(1));
+  space.setAttr("cpu.worker_grain", b.getI64IntegerAttr(workerGrain));
+  space.setAttr("cpu.cyclic_workers", b.getBoolAttr(false));
+}
+
 struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OwnerLoops)
   OwnerLoops(const CallFacts &facts, const RowMachine &caps)
@@ -740,6 +1073,7 @@ struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
       fuseReadOnlyPointLoops(fn, task, space, caps, facts);
       planSharedRegions(space, caps);
       vectorizeOwnerLoop(fn, space, facts, caps);
+      privatizeOwnerAtomics(fn, space, facts, caps);
       if (!space.hasAttr("cpu.worker_grain") &&
           !space.hasAttr("cpu.fold_tile") &&
           !taskInterval(space.getRegion(0).front()) &&
@@ -754,13 +1088,19 @@ struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
         if (count && width && width.getInt() >= 1 && span) {
           int64_t batch = width.getInt();
           int64_t owners = count.getInt(), grain = span.getInt();
-          if (!space.hasAttr("cpu.owner_pitch") && owners >= 2 * batch) {
+          bool directSmall = !space.hasAttr("cpu.owner_pitch") &&
+                             !space.hasAttr("cpu.private_columns") &&
+                             smallDirectWork(fn, owners);
+          if (directSmall) {
+            grain = std::max(grain, ((owners + batch - 1) / batch) * batch);
+          } else if (!space.hasAttr("cpu.owner_pitch") && owners >= 2 * batch) {
             int64_t target = std::max(batch, owners / 64);
             grain = std::min(grain, ((target + batch - 1) / batch) * batch);
           }
           Builder b(fn.getContext());
           space.setAttr("cpu.worker_grain", b.getI64IntegerAttr(grain));
-          space.setAttr("cpu.cyclic_workers", b.getBoolAttr(owners > grain));
+          space.setAttr("cpu.cyclic_workers",
+                        b.getBoolAttr(!directSmall && owners > grain));
         }
       }
     }
@@ -1001,7 +1341,9 @@ struct OwnerGroupSchedule
       if (!count)
         count = space.getAttrOfType<IntegerAttr>("cpu.owners");
       auto width = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
-      auto span = space.getAttrOfType<IntegerAttr>("cpu.task_owner_span");
+      auto span = space.getAttrOfType<IntegerAttr>("cpu.worker_grain");
+      if (!span)
+        span = space.getAttrOfType<IntegerAttr>("cpu.task_owner_span");
       if (!span)
         span = space.getAttrOfType<IntegerAttr>("cpu.grain");
       if (!count || !width || width.getInt() < 1 || !span)
@@ -1012,9 +1354,17 @@ struct OwnerGroupSchedule
       if (tile)
         batch = tile[0];
       int64_t owners = count.getInt(), grain = span.getInt();
-      bool variableTrip = !taskInterval(space.getRegion(0).front()) &&
+      bool directSmall = !tile && !space.hasAttr("cpu.owner_pitch") &&
+                         !space.hasAttr("cpu.private_columns") &&
+                         smallDirectWork(fn, owners);
+      if (directSmall)
+        grain = std::max(grain, ((owners + batch - 1) / batch) * batch);
+      bool variableTrip = !directSmall &&
+                          !taskInterval(space.getRegion(0).front()) &&
                           hasVariableOwnerTrip(fn, space);
-      if (!space.hasAttr("cpu.owner_pitch") && variableTrip && owners >= 2 * batch) {
+      if (!space.hasAttr("cpu.worker_grain") &&
+          !space.hasAttr("cpu.owner_pitch") && variableTrip &&
+          owners >= 2 * batch) {
         int64_t target = std::max(batch, owners / 64);
         grain = std::min(grain, ((target + batch - 1) / batch) * batch);
       }

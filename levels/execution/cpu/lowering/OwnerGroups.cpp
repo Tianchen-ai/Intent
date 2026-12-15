@@ -761,6 +761,8 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
 
   Block &body = space.getRegion(0).front();
   Operation *startOp = taskSetupEnd(body);
+  if (taskInterval(body) || startOp == body.getTerminator())
+    return;
   SmallVector<Operation *> ops;
   for (Operation &op : llvm::make_range(startOp->getIterator(),
                                         body.getTerminator()->getIterator()))

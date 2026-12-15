@@ -1882,3 +1882,79 @@ def test_mojo_batched_gemm_selects_amx_brgemm():
             structures = [d["structure"] for d in receipt["decisions"]]
             assert any("onednn-brgemm-bf16" in s for s in structures)
 
+
+def test_small_atomic_histogram_privatization_and_direct_grain():
+    """Verify OwnerLoops privatizes small i32 atomic histograms and keeps <=16 KB small tasks direct."""
+    library, Compiler = _require_compiler()
+    import examples
+    from examples.indexing.ops import count_routes, mark_route_blocks
+
+    with Compiler(library) as base:
+        cr_opts = {
+            "arch": "x86_64",
+            "vector_bits": 512,
+            "vector_registers": 32,
+            "workers": 8,
+            "calibration": "x86",
+            "l1_cache_bytes": 49152,
+            "l2_cache_bytes": 2097152,
+            "weft_version": "0.2.0",
+            "arguments": [
+                {"shape": [4096, 2], "strides": [2, 1], "alias_group": 0},
+                {"shape": [64], "strides": [1], "alias_group": 1},
+            ],
+        }
+        for exit_name in ("weft", "mojo"):
+            with base.derive({"exits": {exit_name: {"options": cr_opts}}}) as cc_cr:
+                vec = cc_cr.compile(
+                    I.canonical_ir(count_routes), exit=exit_name, through="cpu@vectorized", text=True
+                ).decode()
+                assert "cpu.task_interval" in vec
+                assert "cpu.buffer_load" in vec and "cpu.buffer_store" in vec
+                assert "cpu.owner_atomic" not in vec
+                assert "cpu.worker_grain = 8192 : i64" in vec
+
+        mb_opts = {
+            **cr_opts,
+            "arguments": [
+                {"shape": [65], "strides": [1], "alias_group": 0},
+                {"shape": [256], "strides": [1], "alias_group": 1},
+            ],
+        }
+        for exit_name in ("weft", "mojo"):
+            with base.derive({"exits": {exit_name: {"options": mb_opts}}}) as cc_mb:
+                vec_mb = cc_mb.compile(
+                    I.canonical_ir(mark_route_blocks), exit=exit_name, through="cpu@vectorized", text=True
+                ).decode()
+                assert "cpu.cyclic_workers = true" not in vec_mb
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
+    torch.manual_seed(41)
+    def check_alignment(ids_t, routes_t, blocks_t, total_t):
+        n_tok = ids_t.numel()
+        tot = int(total_t.item())
+        assert tot >= n_tok and tot % 128 == 0
+        flat_ids = ids_t.reshape(-1)
+        valid_routes = routes_t[:tot]
+        kept = valid_routes[valid_routes < n_tok]
+        assert kept.numel() == n_tok
+        assert torch.equal(kept.sort().values, torch.arange(n_tok, dtype=torch.int32))
+        assert ((valid_routes >= n_tok) == (valid_routes == n_tok)).all()
+        for blk in range(tot // 128):
+            chunk = valid_routes[blk * 128 : (blk + 1) * 128]
+            active = chunk[chunk < n_tok]
+            if active.numel() > 0:
+                assert (flat_ids[active.long()] == blocks_t[blk]).all()
+
+    for T, K in ((4096, 2), (16384, 2)):
+        ids = torch.randint(0, 64, (T, K), dtype=torch.int32)
+        blocks_w = torch.full((T * K // 128 + 64,), -1, dtype=torch.int32)
+        routes_w, _, total_w = I.jit(examples.moe_alignment_into, backend="weft", library=library)(ids, blocks_w)
+        check_alignment(ids, routes_w, blocks_w, total_w)
+        if os.environ.get("INTENT_MOJO"):
+            blocks_m = torch.full_like(blocks_w, -1)
+            routes_m, _, total_m = I.jit(examples.moe_alignment_into, backend="mojo", library=library)(ids, blocks_m)
+            torch.testing.assert_close(total_m, total_w)
+            torch.testing.assert_close(blocks_m, blocks_w)
+            check_alignment(ids, routes_m, blocks_m, total_m)
