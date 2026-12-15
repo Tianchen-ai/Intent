@@ -8,6 +8,7 @@ compilerinfra_unit(SOURCES decisions/PanelCapacity.cpp lowering/OwnerBindings.cp
           lowering/OrderedSelection.cpp lowering/SegmentedProducts.cpp
           lowering/PanelNormalization.cpp cost/PanelBounds.cpp
           lowering/FragmentSchedule.cpp lowering/StreamMaterialization.cpp
+          lowering/OwnerTransferStaging.cpp
           lowering/MatrixSchedule.cpp lowering/CooperativeMatrix.cpp
           lowering/WindowMatrix.cpp lowering/Mxfp4Matrix.cpp
   LINK_LIBRARIES ${block} ${kir} ${shared} MLIRArithValueBoundsOpInterfaceImpl

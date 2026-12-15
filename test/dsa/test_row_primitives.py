@@ -11,6 +11,7 @@ from examples.recurrences.ops import causal_convolution
 from examples.reductions.ops import (
     batch_norm_training,
     layer_norm_welford,
+    rms_norm_input_grad,
     rms_norm_weight_grad,
 )
 
@@ -315,6 +316,32 @@ def test_stream_i32_hash_and_half_select_vectorization():
     assert "__bang_bxor(" in pkg["source"]
     assert "__bang_mul_scalar(" in pkg["source"]
     assert "vec_bitselect_vs(" in pkg["source"]
+
+
+def test_stream_single_trip_inlining_and_1d_read_caching():
+    with Compiler(resolve_compiler_library()) as base:
+        for m_dim, n_dim in [(4096, 4096), (129, 4100), (4, 129)]:
+            ig_ir = I.canonical_ir(
+                rms_norm_input_grad,
+                dimensions={"*M": (m_dim,), "N": n_dim, "Element": I.bf16},
+            )
+            ig_opts = _mlu370_options(
+                [(m_dim, n_dim), (m_dim, n_dim), (n_dim,), (m_dim, n_dim), (m_dim,), None, None]
+            )
+            with base.derive({"exits": {"bangc": {"options": ig_opts}}}) as ig_cc:
+                ig_dsa = ig_cc.compile(
+                    ig_ir, exit="bangc", through="dsa@supplied", text=True
+                ).decode()
+                ig_pkg = json.loads(ig_cc.compile(ig_ir, exit="bangc"))
+            assert "widen_bf16_tile(" in ig_pkg["source"]
+            assert "narrow_bf16_tile_fast(" in ig_pkg["source"]
+            if (m_dim, n_dim) == (4096, 4096):
+                assert ig_dsa.count("scf.for") == 1
+                assert "cached_f32_strip_0" in ig_dsa
+                assert "cached_f32_strip_1" in ig_dsa
+                assert "cached_map_0" in ig_dsa
+                assert "__memcpy_async(" in ig_pkg["source"]
+
 
 
 

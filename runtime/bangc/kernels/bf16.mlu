@@ -20,21 +20,31 @@ __mlu_func__ unsigned short round_bf16(float x) {
 
 __mlu_func__ void widen_bf16_tile(float *dst, const unsigned short *src,
                                   int lanes) {
-  __bang_int162int32((int *)dst, (const short *)src, lanes, 0, 16);
+  int vec = lanes & ~31;
+  if (vec > 0)
+    __bang_int162int32((int *)dst, (const short *)src, vec, 0, 16);
+  for (int i = vec; i < lanes; ++i)
+    dst[i] = widen_bf16(src[i]);
 }
 
 __mlu_func__ void narrow_bf16_tile_fast(unsigned short *dst, const float *src,
                                         unsigned short *scratch, int live,
                                         int lanes) {
-  __bang_float2bfloat16_rn((bfloat16_t *)dst, src, lanes);
-  __bang_band_scalar((short *)scratch, (const short *)dst, (short)0x7fff,
-                     lanes);
-  __bang_ge_scalar((short *)scratch, (const short *)scratch, (short)0x7f7f,
-                   lanes);
-  if (__bang_count(scratch, live)) {
-    for (int i = 0; i < live; ++i)
-      dst[i] = round_bf16(src[i]);
+  int vec = lanes & ~63;
+  if (vec > 0) {
+    __bang_float2bfloat16_rn((bfloat16_t *)dst, src, vec);
+    __bang_band_scalar((short *)scratch, (const short *)dst, (short)0x7fff,
+                       vec);
+    __bang_ge_scalar((short *)scratch, (const short *)scratch, (short)0x7f7f,
+                     vec);
+    int check = live < vec ? live : vec;
+    if (check > 0 && __bang_count(scratch, vec)) {
+      for (int i = 0; i < check; ++i)
+        dst[i] = round_bf16(src[i]);
+    }
   }
+  for (int i = vec; i < live; ++i)
+    dst[i] = round_bf16(src[i]);
 }
 
 __mlu_func__ void narrow_bf16_tile(unsigned short *dst, const float *src,

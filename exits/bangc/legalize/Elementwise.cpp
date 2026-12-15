@@ -556,10 +556,10 @@ struct LocalPanelCast : LocalMapConversion<CastOp> {
                                 ConversionPatternRewriter &b) const override {
     Value source = args.getInputs().front();
     auto lanes = getConstantIntValue(args.getLanes());
-    if (!op.getFull() || !isa<MemRefType>(source.getType()) ||
-        (!args.getScratch() && (!lanes || *lanes % 32)))
-      return b.notifyMatchFailure(op, "requires complete staged panels");
     constexpr bool widening = std::is_same_v<CastOp, arith::ExtFOp>;
+    if (!op.getFull() || !isa<MemRefType>(source.getType()) ||
+        (!widening && !args.getScratch() && (!lanes || *lanes % 64)))
+      return b.notifyMatchFailure(op, "requires complete staged panels");
     Type narrow = elementType(widening ? source : args.getOutput());
     Type wide = elementType(widening ? args.getOutput() : source);
     if (!wide.isF32() || !(narrow.isF16() || narrow.isBF16()))

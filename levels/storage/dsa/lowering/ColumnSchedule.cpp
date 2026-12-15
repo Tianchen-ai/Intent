@@ -280,16 +280,16 @@ LogicalResult materializeColumnOwnerSchedule(
               Value dst = rowSlots.lookup(read.getResult());
               Value src = address(view.base, start, view.strides, "external");
               if (view.strides[0] == 1)
-                b.create<TransferOp>(loc, dst, src, batch, false);
+                b.create<TransferOp>(loc, dst, src, batch, true);
               else
                 b.create<StridedTransferOp>(loc, dst, src, one, one,
-                                            number(view.strides[0]), addRows, false);
+                                            number(view.strides[0]), addRows, true);
               issuedTransfer = true;
             } else {
               Value dst = slots.lookup(read.getResult());
               Value src = address(view.base, {start, first}, view.strides, "external");
               b.create<StridedTransferOp>(loc, dst, src, live, width,
-                                          number(view.strides[0]), addRows, false);
+                                          number(view.strides[0]), addRows, true);
               issuedTransfer = true;
             }
           }
@@ -341,7 +341,7 @@ LogicalResult materializeColumnOwnerSchedule(
                 }
               }
             });
-            b.create<FenceOp>(loc, FenceScope::All);
+            b.create<FenceOp>(loc, FenceScope::Compute);
           } else {
             b.create<FenceOp>(loc, FenceScope::Compute);
           }

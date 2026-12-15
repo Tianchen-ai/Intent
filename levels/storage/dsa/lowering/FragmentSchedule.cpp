@@ -1,3 +1,4 @@
+#include "OwnerTransferStaging.h"
 #include "StreamMaterialization.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/Owners.h"
@@ -1105,6 +1106,11 @@ LogicalResult materializeFragmentOwnerSchedule(
   b.eraseOp(&space);
   if (filter)
     b.eraseOp(filter);
+  if (!batch && !tickets && !filter && placement.privateRows.empty())
+    if (failed(optimizeScheduledOwnerTransfers(
+            fn, schedule.getOperation(), stream.pool,
+            *profile.services.get<LocalSupply>())))
+      return failure();
   return success();
 }
 } // namespace intentdsl::dsa

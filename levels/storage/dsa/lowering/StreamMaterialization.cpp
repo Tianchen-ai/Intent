@@ -618,6 +618,12 @@ LogicalResult materializeStreamStrip(scf::ForOp loop, const StreamBuffers &buffe
     return success();
   }
 
+  auto ubConst = getConstantIntValue(loop.getUpperBound());
+  bool zeroLb = matchPattern(loop.getLowerBound(), m_Zero());
+  bool singleTrip = zeroLb && ubConst && *ubConst == tile.getExtent() &&
+                    *ubConst > 0 && tile.getChunk() >= *ubConst;
+  bool fullChunks = zeroLb && ubConst && *ubConst > 0 &&
+                    tile.getChunk() > 0 && *ubConst % tile.getChunk() == 0;
   auto step = b.create<arith::ConstantIndexOp>(loc, tile.getChunk());
   auto moments = block::momentTerms(loop);
   SmallVector<Value> init(loop.getInitArgs());
@@ -630,10 +636,18 @@ LogicalResult materializeStreamStrip(scf::ForOp loop, const StreamBuffers &buffe
   if (!stripLoop.getBody()->empty())
     b.eraseOp(stripLoop.getBody()->getTerminator());
   b.setInsertionPointToStart(stripLoop.getBody());
-  Value iv = stripLoop.getInductionVar(), start = i64(b, loc, iv);
-  Value remaining = b.create<arith::SubIOp>(loc, loop.getUpperBound(), iv);
-  Value live = b.create<arith::MinUIOp>(loc, remaining, step);
-  Value lanes = i64(b, loc, live);
+  Value iv = stripLoop.getInductionVar();
+  Value start = singleTrip ? number(b, loc, 0) : i64(b, loc, iv);
+  Value lanes;
+  if (singleTrip) {
+    lanes = number(b, loc, *ubConst);
+  } else if (fullChunks) {
+    lanes = number(b, loc, tile.getChunk());
+  } else {
+    Value remaining = b.create<arith::SubIOp>(loc, loop.getUpperBound(), iv);
+    Value live = b.create<arith::MinUIOp>(loc, remaining, step);
+    lanes = i64(b, loc, live);
+  }
   IRMapping mapping;
   scf::YieldOp momentYield;
   if (moments.empty()) {
@@ -695,18 +709,63 @@ LogicalResult materializeStreamStrip(scf::ForOp loop, const StreamBuffers &buffe
       }
     }
   } while (erased);
-  if (cacheAccess(loop) == CacheAccess::PublishExp) {
-    b.setInsertionPointAfter(stripLoop);
-    b.create<FenceOp>(loc, FenceScope::Compute);
-  }
-  if (moments.empty()) {
-    b.replaceOp(loop, stripLoop.getResults());
+  SmallVector<Value> stripResults;
+  if (singleTrip) {
+    iv.replaceAllUsesWith(loop.getLowerBound());
+    for (auto [arg, val] : llvm::zip_equal(stripLoop.getRegionIterArgs(), init))
+      arg.replaceAllUsesWith(val);
+    for (Operation &inst :
+         llvm::make_early_inc_range(stripLoop.getBody()->without_terminator())) {
+      std::optional<int64_t> folded;
+      if (auto ic = dyn_cast<arith::IndexCastOp>(inst)) {
+        folded = getConstantIntValue(ic.getIn());
+      } else if (auto icu = dyn_cast<arith::IndexCastUIOp>(inst)) {
+        folded = getConstantIntValue(icu.getIn());
+      } else if (auto add = dyn_cast<arith::AddIOp>(inst)) {
+        if (auto l = getConstantIntValue(add.getLhs()))
+          if (auto r = getConstantIntValue(add.getRhs()))
+            folded = *l + *r;
+      } else if (auto sub = dyn_cast<arith::SubIOp>(inst)) {
+        if (auto l = getConstantIntValue(sub.getLhs()))
+          if (auto r = getConstantIntValue(sub.getRhs()))
+            folded = *l - *r;
+      } else if (auto mul = dyn_cast<arith::MulIOp>(inst)) {
+        if (auto l = getConstantIntValue(mul.getLhs()))
+          if (auto r = getConstantIntValue(mul.getRhs()))
+            folded = *l * *r;
+      }
+      if (folded && (inst.getResult(0).getType().isIndex() ||
+                     inst.getResult(0).getType().isInteger(64))) {
+        OpBuilder::InsertionGuard guard(b);
+        b.setInsertionPoint(&inst);
+        Value repl = inst.getResult(0).getType().isIndex()
+                         ? b.create<arith::ConstantIndexOp>(inst.getLoc(), *folded)
+                               .getResult()
+                         : b.create<arith::ConstantIntOp>(inst.getLoc(), *folded, 64)
+                               .getResult();
+        inst.getResult(0).replaceAllUsesWith(repl);
+        b.eraseOp(&inst);
+      }
+    }
+    auto stripYield = cast<scf::YieldOp>(stripLoop.getBody()->getTerminator());
+    stripResults.assign(stripYield.operand_begin(), stripYield.operand_end());
+    b.eraseOp(stripYield);
+    stripLoop->getBlock()->getOperations().splice(
+        Block::iterator(stripLoop), stripLoop.getBody()->getOperations());
+    b.eraseOp(stripLoop);
   } else {
-    b.setInsertionPointAfter(stripLoop);
+    stripResults.assign(stripLoop.result_begin(), stripLoop.result_end());
+  }
+  b.setInsertionPoint(loop);
+  if (cacheAccess(loop) == CacheAccess::PublishExp)
+    b.create<FenceOp>(loc, FenceScope::Compute);
+  if (moments.empty()) {
+    b.replaceOp(loop, stripResults);
+  } else {
     SmallVector<Value> results;
     for (auto [position, type] : llvm::enumerate(loop.getResultTypes()))
       results.push_back(b.create<MomentFieldOp>(
-          loc, type, stripLoop.getResult(0), b.getI64IntegerAttr(position)));
+          loc, type, stripResults[0], b.getI64IntegerAttr(position)));
     b.replaceOp(loop, results);
   }
   return success();

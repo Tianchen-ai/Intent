@@ -133,9 +133,8 @@ struct ScalarStridedTransfer : OpConversionPattern<dsa::StridedTransferOp> {
   LogicalResult matchAndRewrite(dsa::StridedTransferOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
     Type element = cast<MemRefType>(args.getSource().getType()).getElementType();
-    if (args.getAsync() ||
-        element != cast<MemRefType>(args.getDestination().getType()).getElementType())
-      return b.notifyMatchFailure(op, "scalar copy requires synchronous matching elements");
+    if (element != cast<MemRefType>(args.getDestination().getType()).getElementType())
+      return b.notifyMatchFailure(op, "scalar copy requires matching elements");
     Location loc = op.getLoc();
     Value one = b.create<arith::ConstantIntOp>(loc, 1, 64);
     Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
