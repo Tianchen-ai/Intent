@@ -249,6 +249,17 @@ void MatrixHostSchedule::prepareBrgemm() {
         b.getI32Type());
     Value lo = host.loadIndex(offsets, host.mul(group, host.index(routing.offsetsStride)),
                                b.getI32Type());
+    if (!routed) {
+      auto sliceBound = [&](Value raw) {
+        Value wrapped = host.select(
+            host.cmp(arith::CmpIPredicate::slt, raw, z0), host.add(M_v, raw), raw);
+        Value nonneg = host.select(
+            host.cmp(arith::CmpIPredicate::slt, wrapped, z0), z0, wrapped);
+        return host.min(M_v, nonneg);
+      };
+      lo = sliceBound(lo);
+      hi = sliceBound(hi);
+    }
     b.create<BrgemmMarkRows>(loc, host.sub(hi, lo));
     host.enter(ifWork);
   } else {
@@ -530,6 +541,15 @@ void MatrixHostSchedule::emitOwnedTiles(const std::optional<StreamedTile> &strea
     if (routed) {
       std::tie(vR, vEnd) = routedPanel(host, offLo, offHi, vR, M_v);
     } else {
+      auto sliceBound = [&](Value raw) {
+        Value wrapped = host.select(
+            host.cmp(arith::CmpIPredicate::slt, raw, z0), host.add(M_v, raw), raw);
+        Value nonneg = host.select(
+            host.cmp(arith::CmpIPredicate::slt, wrapped, z0), z0, wrapped);
+        return host.min(M_v, nonneg);
+      };
+      offLo = sliceBound(offLo);
+      offHi = sliceBound(offHi);
       vR = host.add(vR, offLo);
       vEnd = offHi;
       b.create<HostContinueIf>(loc, host.cmp(arith::CmpIPredicate::sge, vR, vEnd));

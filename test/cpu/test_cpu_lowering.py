@@ -1670,3 +1670,61 @@ def test_base2_attention_and_grouped_decode_vectorization():
     if os.environ.get("INTENT_MOJO"):
         out_m = I.jit(examples.alibi_attention, backend="mojo", library=library).run(q, k, v, slopes, scale)
         torch.testing.assert_close(out_m.float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_segmented_ragged_gemm_matrix_contract():
+    """Verify segmented ragged_gemm lowers through cpu.matrix_task and handles empty/odd/clamped slices."""
+    library, Compiler = _require_compiler()
+    from examples.linalg.ops import ragged_gemm
+
+    args = [
+        {"shape": [73, 64], "strides": [64, 1], "alias_group": 0},
+        {"shape": [5], "strides": [1], "alias_group": 1},
+        {"shape": [4, 64, 96], "strides": [6144, 96, 1], "alias_group": 2},
+        {"shape": [73, 96], "strides": [96, 1], "alias_group": 3},
+    ]
+    opts = {
+        "arch": "x86_64",
+        "vector_bits": 512,
+        "vector_registers": 32,
+        "workers": 8,
+        "calibration": "x86",
+        "l1_cache_bytes": 49152,
+        "l2_cache_bytes": 2097152,
+        "weft_version": "0.2.0",
+        "weft_brgemm_available": True,
+        "weft_brgemm_runtime": "SEQ",
+        "arguments": args,
+    }
+    with Compiler(library) as base:
+        src = I.canonical_ir(ragged_gemm)
+        with base.derive({"exits": {"weft": {"options": opts}}}) as cc_w:
+            formed = cc_w.compile(src, exit="weft", through="cpu@tasked", text=True).decode()
+            assert "cpu.matrix_task" in formed
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
+    torch.manual_seed(23)
+    for dt, ends_list in (
+        (torch.float16, [0, 0, 1, 19, 73]),
+        (torch.float32, [12, 5, -50, -3, 200]),
+    ):
+        T, K, N = 73, 64, 96
+        E = len(ends_list) - 1
+        tokens = (torch.randn((T, K)) * 0.5).to(dt)
+        banks = (torch.randn((E, K, N)) * 0.5).to(dt)
+        ends = torch.tensor(ends_list, dtype=torch.int32)
+        init = torch.full((T, N), -3.5, dtype=dt)
+        ref = init.clone()
+        for e in range(E):
+            lo, hi = int(ends[e].item()), int(ends[e + 1].item())
+            ref[lo:hi, :] = (tokens[lo:hi, :].float() @ banks[e].float()).to(dt)
+
+        out_w = init.clone()
+        I.jit(ragged_gemm, backend="weft", library=library)(tokens, ends, banks, outputs=[out_w])
+        atol = 1e-2 if dt != torch.float32 else 1e-4
+        torch.testing.assert_close(out_w.float(), ref.float(), atol=atol, rtol=1e-2)
+        if os.environ.get("INTENT_MOJO"):
+            out_m = init.clone()
+            I.jit(ragged_gemm, backend="mojo", library=library)(tokens, ends, banks, outputs=[out_m])
+            torch.testing.assert_close(out_m.float(), ref.float(), atol=atol, rtol=1e-2)
