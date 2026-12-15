@@ -370,9 +370,13 @@ LogicalResult verifyOwnerSchedule(func::FuncOp fn,
       schedule.getTile() <= 0 || schedule.getOwners() <= 0 ||
       schedule.getBody().empty() || fn.front().getOperations().size() != 2)
     return schedule.emitOpError("invalid owner launch");
-  if (!llvm::hasSingleElement(
-          schedule.getBody().front().getOps<ParticipantRangeOp>()))
-    return schedule.emitOpError("requires one participant range");
+  auto &body = schedule.getBody().front();
+  auto tasks = body.getOps<ParticipantRangeOp>();
+  auto clusters = body.getOps<ClusterRangeOp>();
+  if (schedule.getCooperative()
+          ? !llvm::hasSingleElement(clusters) || !tasks.empty()
+          : !llvm::hasSingleElement(tasks) || !clusters.empty())
+    return schedule.emitOpError("participant range does not match launch geometry");
   return verifyLocalCapacity(fn, profile);
 }
 } // namespace intentdsl::dsa

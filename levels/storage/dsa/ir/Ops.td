@@ -154,9 +154,17 @@ def LibraryMatmulOp : Inst<"library_matmul",
 // actual participant, owner and strip loops before target instruction binding.
 def OwnerScheduleOp : Inst<"owner_schedule",
     (ins I64Attr:$owners, I64Attr:$tile, I64Attr:$participants,
-         I64Attr:$owner_bytes, I64Attr:$dispatch_span), (outs),
+         I64Attr:$owner_bytes, I64Attr:$dispatch_span, UnitAttr:$cooperative),
+    (outs),
     [SingleBlock, NoTerminator, RecursiveMemoryEffects]> {
   let regions = (region AnyRegion:$body);
+  let builders = [
+    OpBuilder<(ins "int64_t":$owners, "int64_t":$tile, "int64_t":$participants,
+                   "int64_t":$owner_bytes, "int64_t":$dispatch_span), [{
+      build($_builder, $_state, owners, tile, participants, owner_bytes,
+            dispatch_span, false);
+    }]>
+  ];
 }
 def MatrixLaunchOp : Inst<"matrix_launch",
     (ins DenseI64ArrayAttr:$tile, DenseI64ArrayAttr:$extents,

@@ -337,6 +337,12 @@ class VectorScalarInstruction<string mnemonic>
                        AnyType:$scalar, I64:$lanes);
 }
 def VecShiftRightArithmeticOp : VectorScalarInstruction<"vec_shift_right_arithmetic">;
+def VecShiftRightArithmeticVecOp
+    : BangcOp<"vec_shift_right_arithmetic_vec", [MemoryEffectsOpInterface]> {
+  let arguments = (ins Arg<AnyMemRef,"",[MemWrite]>:$dst,
+                       Arg<AnyMemRef,"",[MemRead]>:$lhs,
+                       Arg<AnyMemRef,"",[MemRead]>:$rhs, I64:$lanes);
+}
 def VecAddNegatedScalarOp : VectorScalarInstruction<"vec_add_negated_scalar">;
 
 def VecHalfRnOp : BangcOp<"vec_half_rn"> {

@@ -39,6 +39,8 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
     auto m=tile[5],n=tile[6],k=tile[7];
     auto input = cast<MemRefType>(fn.getArgument(tile[0]).getType()).getElementType();
     auto output = cast<MemRefType>(fn.getArgument(tile[1]).getType()).getElementType();
+    if (s.hasAttr("dsa.shared_activation"))
+      b.add("shared_activation", "shared", input, m * tile[4]);
     b.privateBuffer("activation",input,m*k);
     b.privateBuffer("filter_source",input,n*k);
     if (auto bytes = extent(s, "dsa.filter_bytes"))

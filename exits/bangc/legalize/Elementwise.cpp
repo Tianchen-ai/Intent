@@ -69,14 +69,18 @@ struct LocalCastIntrinsic : LocalMapConversion<ScalarOp> {
     Value source = operands.getInputs().front(), dst = operands.getOutput();
     Type from = elementType(source), to = elementType(dst);
     constexpr bool fromInt = std::is_same_v<ScalarOp, arith::SIToFPOp>;
+    constexpr bool widenHalf = std::is_same_v<ScalarOp, arith::ExtFOp>;
     if (!op.getFull() || operands.getScratch() || op.getIndexedInputsAttr() ||
         op.getInputDivisorsAttr() ||
         !isa<MemRefType>(source.getType()) ||
-        !(fromInt ? from.isInteger(32) && to.isF32()
-                  : from.isF32() && to.isF16()))
+        !(fromInt     ? from.isInteger(32) && to.isF32()
+          : widenHalf ? from.isF16() && to.isF32()
+                      : from.isF32() && to.isF16()))
       return rewriter.notifyMatchFailure(op, "no native strip conversion for these types or lane count");
     if constexpr (fromInt)
       rewriter.create<VecI32ToF32Op>(op.getLoc(), dst, source, operands.getLanes());
+    else if constexpr (widenHalf)
+      rewriter.create<VecF16ToF32Op>(op.getLoc(), dst, source, operands.getLanes());
     else
       rewriter.create<VecF32ToF16RneOp>(op.getLoc(), dst, source, operands.getLanes());
     rewriter.eraseOp(op);
@@ -170,22 +174,33 @@ struct LocalHalfPositive : LocalMapConversion<arith::TruncFOp, resultMap> {
   }
 };
 
-struct LocalI32Add : LocalMapConversion<arith::AddIOp> {
-  using LocalMapConversion<arith::AddIOp>::LocalMapConversion;
+template <typename ScalarOp>
+struct LocalI32Binary : LocalMapConversion<ScalarOp> {
+  using LocalMapConversion<ScalarOp>::LocalMapConversion;
 
-  LogicalResult lowerMap(arith::AddIOp, LocalMapOp op, LocalMapOp::Adaptor args,
+  LogicalResult lowerMap(ScalarOp, LocalMapOp op, LocalMapOp::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
     if (!op.getFull() || op.getIndexedInputsAttr() || op.getInputDivisorsAttr() ||
+        args.getInputs().size() != 2 ||
         !elementType(args.getOutput()).isInteger(32) ||
         !llvm::all_of(args.getInputs(), [](Value v) {
           return isa<MemRefType>(v.getType()) && elementType(v).isInteger(32);
         }))
       return failure();
-    // Neuware bang_device_functions_decls.h, __bang_add(int*, ...).
-    // On mtp_372 CNCC emits fuse.nram.s32 with a plain .add modifier.
-    b.create<VecBinaryOp>(op.getLoc(), args.getOutput(), args.getInputs()[0],
-                          args.getInputs()[1], args.getLanes(),
-                          VecBinaryOpcode::Add);
+    if constexpr (std::is_same_v<ScalarOp, arith::ShRSIOp>) {
+      b.create<VecShiftRightArithmeticVecOp>(op.getLoc(), args.getOutput(),
+                                             args.getInputs()[0],
+                                             args.getInputs()[1],
+                                             args.getLanes());
+    } else {
+      constexpr auto opcode = std::is_same_v<ScalarOp, arith::AddIOp>
+                                  ? VecBinaryOpcode::Add
+                              : std::is_same_v<ScalarOp, arith::SubIOp>
+                                  ? VecBinaryOpcode::Sub
+                                  : VecBinaryOpcode::BitAnd;
+      b.create<VecBinaryOp>(op.getLoc(), args.getOutput(), args.getInputs()[0],
+                            args.getInputs()[1], args.getLanes(), opcode);
+    }
     b.eraseOp(op);
     return success();
   }
@@ -1037,11 +1052,15 @@ void localMapPatterns(Unit &u, DialectGate &gate) {
                      LocalScalarIntrinsic<arith::AndIOp>,
                      LocalScalarIntrinsic<arith::SubIOp>,
                      LocalHalfPositive,
-                     LocalI32Add,
+                     LocalI32Binary<arith::AddIOp>,
+                     LocalI32Binary<arith::SubIOp>,
+                     LocalI32Binary<arith::AndIOp>,
+                     LocalI32Binary<arith::ShRSIOp>,
                      LocalFloatBinary<arith::AddFOp>,
                      LocalFloatBinary<arith::SubFOp>,
                      LocalFloatBinary<arith::MulFOp>,
                      LocalCastIntrinsic<arith::SIToFPOp>,
+                     LocalCastIntrinsic<arith::ExtFOp>,
                      LocalCastIntrinsic<arith::TruncFOp>>(
             *converter, patterns.getContext(), 2);
       };

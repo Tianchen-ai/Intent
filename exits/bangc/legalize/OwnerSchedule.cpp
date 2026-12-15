@@ -166,6 +166,50 @@ struct ScalarStridedTransfer : OpConversionPattern<dsa::StridedTransferOp> {
   }
 };
 
+struct ScalarTransposePanel : OpConversionPattern<dsa::TransposePanelOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(dsa::TransposePanelOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Type elem = cast<MemRefType>(args.getInput().getType()).getElementType();
+    if (elem != cast<MemRefType>(args.getOutput().getType()).getElementType())
+      return b.notifyMatchFailure(op,
+                                  "transpose requires matching element types");
+    Location loc = op.getLoc();
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value step = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value rows =
+        b.create<arith::IndexCastOp>(loc, b.getIndexType(), args.getRows());
+    Value cols =
+        b.create<arith::IndexCastOp>(loc, b.getIndexType(), args.getColumns());
+    b.create<scf::ForOp>(
+        loc, zero, rows, step, ValueRange{},
+        [&](OpBuilder &outer, Location, Value r, ValueRange) {
+          Value r64 =
+              outer.create<arith::IndexCastOp>(loc, outer.getI64Type(), r);
+          outer.create<scf::ForOp>(
+              loc, zero, cols, step, ValueRange{},
+              [&](OpBuilder &inner, Location, Value c, ValueRange) {
+                Value c64 = inner.create<arith::IndexCastOp>(
+                    loc, inner.getI64Type(), c);
+                Value srcIdx = inner.create<arith::AddIOp>(
+                    loc, inner.create<arith::MulIOp>(loc, r64, args.getColumns()),
+                    c64);
+                Value dstIdx = inner.create<arith::AddIOp>(
+                    loc, inner.create<arith::MulIOp>(loc, c64, args.getRows()),
+                    r64);
+                Value item =
+                    inner.create<LoadScalarOp>(loc, elem, args.getInput(), srcIdx);
+                inner.create<StoreScalarOp>(loc, args.getOutput(), dstIdx, item);
+                inner.create<scf::YieldOp>(loc);
+              });
+          outer.create<scf::YieldOp>(loc);
+        });
+    b.eraseOp(op);
+    return success();
+  }
+};
+
 struct ConvertFence : OpConversionPattern<dsa::FenceOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(dsa::FenceOp op, OpAdaptor args,
@@ -237,6 +281,13 @@ struct ConvertPanelPrimitive : OpConversionPattern<Source> {
       unsigned bits = dst.getElementTypeBitWidth();
       if (bits != 8 && bits != 16 && bits != 32)
         return b.notifyMatchFailure(op, "unsupported transpose element width");
+      unsigned bytes = bits / 8;
+      auto rows = getConstantIntValue(args.getRows());
+      auto cols = getConstantIntValue(args.getColumns());
+      if ((rows && (*rows <= 0 || (*rows * bytes) % 64 != 0)) ||
+          (cols && (*cols <= 0 || (*cols * bytes) % 64 != 0)))
+        return b.notifyMatchFailure(
+            op, "NRAM transpose requires 64-byte aligned extents");
       auto instruction = bits == 8 ? TransposeInstruction::B8
                          : bits == 16 ? TransposeInstruction::B16
                                       : TransposeInstruction::B32;
@@ -544,6 +595,8 @@ struct ConvertOwnerSchedule : OpConversionPattern<dsa::OwnerScheduleOp> {
     b.createBlock(&program.getHost());
     if (span)
       b.create<ChunkedEnqueueOp>(loc, fn.getArguments(), span);
+    else if (op.getCooperative())
+      b.create<UnionEnqueueOp>(loc, fn.getArguments());
     else
       b.create<BlockEnqueueOp>(loc, fn.getArguments());
     kernel.walk([&](Operation *site) {
@@ -868,7 +921,8 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
             *converter, ctx, 2);
         patterns.add<ScalarStridedTransfer>(*converter, ctx, 1);
         patterns.add<ConvertPanelPrimitive<dsa::TransposePanelOp, TileTransposeOp>>(
-            *converter, ctx, p, "exits/bangc::nram-transpose");
+            *converter, ctx, p, "exits/bangc::nram-transpose", 2);
+        patterns.add<ScalarTransposePanel>(*converter, ctx, 1);
         patterns.add<ConvertPanelPrimitive<dsa::FinitePanelOp, FinitePanelOp>>(
             *converter, ctx, p, "exits/bangc::finite-panel");
         patterns.add<

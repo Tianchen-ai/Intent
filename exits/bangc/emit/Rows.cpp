@@ -274,6 +274,8 @@ TerminalPrinter rowPrinter() {
   });
   rules.rule<VecShiftRightArithmeticOp>() = PrintRule::format(
       "__cn_vector_shift_right_arithmetic_scalar_s32((int)($3),$0,$1,$2);");
+  rules.rule<VecShiftRightArithmeticVecOp>() = PrintRule::format(
+      "__cn_vector_shift_right_arithmetic_s32((int)($3),$0,$1,$2);");
   rules.rule<VecAddNegatedScalarOp>() = PrintRule::format(
       "__bang_add_scalar($0, $1, -($2), (int)($3));");
 

@@ -4,7 +4,7 @@ import json
 from compilerinfra import Compiler
 from conftest import resolve_compiler_library
 import intentdsl as I
-from examples.quantization.ops import q6k_gemv
+from examples.quantization.ops import awq_int4_gemm, q6k_gemv
 
 
 def _mlu370_options(shapes, **extra):
@@ -66,3 +66,42 @@ def test_q6k_gemv_folds_to_typed_2plane_record_ops_and_coalesced_slab():
         assert "records_slab" not in single_dsa
         assert "preencode_q8" not in single_dsa
         assert "quant_record_gemv_2plane_q8k(" in single_pkg["source"]
+
+
+def test_awq_int4_gemm_vectorizes_2d_rhs_panel_with_tail_fallback():
+    with Compiler(resolve_compiler_library()) as base:
+        full_ir = I.canonical_ir(
+            awq_int4_gemm,
+            dimensions={"M": 256, "K": 4096, "NP": 512, "G": 32, "N": 4096},
+        )
+        full_opts = _mlu370_options(
+            [(256, 4096), (4096, 512), (32, 4096), (32, 512), (256, 4096)]
+        )
+        with base.derive({"exits": {"bangc": {"options": full_opts}}}) as cc:
+            dsa_ir = cc.compile(
+                full_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            pkg = json.loads(cc.compile(full_ir, exit="bangc"))
+        assert "dsa.transpose_panel" in dsa_ir
+        assert "shared_activation" in dsa_ir
+        assert "cnrtFuncTypeUnion4" in pkg["source"]
+        assert "GDRAM2SRAM" in pkg["source"]
+        assert "__cn_vector_shift_right_arithmetic_s32(" in pkg["source"]
+        assert "__bang_sub(" in pkg["source"]
+
+        tail_ir = I.canonical_ir(
+            awq_int4_gemm,
+            dimensions={"M": 70, "K": 224, "NP": 17, "G": 7, "N": 136},
+        )
+        tail_opts = _mlu370_options(
+            [(70, 224), (224, 17), (7, 136), (7, 17), (70, 136)]
+        )
+        with base.derive({"exits": {"bangc": {"options": tail_opts}}}) as tail_cc:
+            tail_dsa = tail_cc.compile(
+                tail_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            tail_pkg = json.loads(tail_cc.compile(tail_ir, exit="bangc"))
+        assert "dsa.transpose_panel" in tail_dsa
+        assert "shared_activation" not in tail_dsa
+        assert "cnrtFuncTypeBlock" in tail_pkg["source"]
+
