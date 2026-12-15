@@ -575,13 +575,48 @@ __mlu_func__ void vec_cmpf_mask_vs(int *mask_out, int *scratch,
     unsigned u;
   } ru;
   ru.f = rhs;
-  // Exact 3-instruction fast path for (lhs > 0.0f), including subnormals, -0.0f, Inf, NaN!
-  if (pred_code == 2 && (ru.u & 0x7fffffffu) == 0u && (lanes % 64 == 0)) {
-    __bang_sub_scalar(mask_out, lb, 1, lanes);
-    __bang_lt_scalar((unsigned int *)mask_out, (const unsigned int *)mask_out,
-                     0x7f800000u, lanes);
-    __bang_mul_scalar(mask_out, mask_out, -1, lanes);
-    return;
+  // Exact vector fast paths for comparisons against +/-0.0f, preserving
+  // subnormals, signed zeros, Inf, and NaN.
+  if ((ru.u & 0x7fffffffu) == 0u && (lanes % 64 == 0)) {
+    if (pred_code == 1) {
+      __bang_band_scalar(mask_out, lb, 0x7fffffff, lanes);
+      __bang_eq_scalar(mask_out, mask_out, 0, lanes);
+      __bang_mul_scalar(mask_out, mask_out, -1, lanes);
+      return;
+    }
+    if (pred_code == 2) {
+      __bang_sub_scalar(mask_out, lb, 1, lanes);
+      __bang_lt_scalar((unsigned int *)mask_out, (const unsigned int *)mask_out,
+                       0x7f800000u, lanes);
+      __bang_mul_scalar(mask_out, mask_out, -1, lanes);
+      return;
+    }
+    if (pred_code == 3) {
+      __bang_lt_scalar((unsigned int *)mask_out, (const unsigned int *)lb,
+                       0x7f800001u, lanes);
+      __bang_eq_scalar((unsigned int *)scratch, (const unsigned int *)lb,
+                       0x80000000u, lanes);
+      __bang_bor(mask_out, mask_out, scratch, lanes);
+      __bang_mul_scalar(mask_out, mask_out, -1, lanes);
+      return;
+    }
+    if (pred_code == 4) {
+      __bang_sub_scalar(mask_out, lb, (int)0x80000001u, lanes);
+      __bang_lt_scalar((unsigned int *)mask_out, (const unsigned int *)mask_out,
+                       0x7f800000u, lanes);
+      __bang_mul_scalar(mask_out, mask_out, -1, lanes);
+      return;
+    }
+    if (pred_code == 5) {
+      __bang_sub_scalar(mask_out, lb, (int)0x80000000u, lanes);
+      __bang_lt_scalar((unsigned int *)mask_out, (const unsigned int *)mask_out,
+                       0x7f800001u, lanes);
+      __bang_eq_scalar((unsigned int *)scratch, (const unsigned int *)lb, 0u,
+                       lanes);
+      __bang_bor(mask_out, mask_out, scratch, lanes);
+      __bang_mul_scalar(mask_out, mask_out, -1, lanes);
+      return;
+    }
   }
   unsigned rmag = ru.u & 0x7fffffffu;
   bool rhs_normal = (rmag >= 0x00800000u && rmag <= 0x7f800000u);

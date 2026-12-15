@@ -611,9 +611,11 @@ void convolvePrivateWindow(OpBuilder &b, Location loc, const PrivateRows &plan,
                            const Placement &p, Value folded, Value samples,
                            Value products, Value lanes) {
   const auto &window = *plan.windowFold;
+  Type sampleTy = getElementTypeOrSelf(window.samples.getType());
+  Type weightTy = getElementTypeOrSelf(window.weights.getType());
   int64_t prefix = window.taps - 1;
   if (prefix) {
-    Value zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(b.getF16Type()));
+    Value zero = b.create<arith::ConstantOp>(loc, b.getZeroAttr(sampleTy));
     b.create<LocalFillOp>(loc, samples, number(b, loc, prefix), zero);
   }
   b.create<FenceOp>(loc, FenceScope::Compute);
@@ -622,6 +624,7 @@ void convolvePrivateWindow(OpBuilder &b, Location loc, const PrivateRows &plan,
   b.create<TransferOp>(loc, dst, p.privateRows.lookup(window.samples), lanes, false);
   Value zero = b.create<arith::ConstantFloatOp>(loc, APFloat(0.0f), b.getF32Type());
   b.create<LocalFillOp>(loc, folded, lanes, zero);
+  b.create<FenceOp>(loc, FenceScope::All);
   b.create<scf::ForOp>(
       loc, b.create<arith::ConstantIndexOp>(loc, 0),
       b.create<arith::ConstantIndexOp>(loc, window.taps),
@@ -633,7 +636,7 @@ void convolvePrivateWindow(OpBuilder &b, Location loc, const PrivateRows &plan,
           return scalar.create<arith::ExtFOp>(loc, scalar.getF32Type(), args[0]);
         });
         Value narrow = at.create<LoadElementOp>(
-            loc, at.getF16Type(), p.privateRows.lookup(window.weights), lane);
+            loc, weightTy, p.privateRows.lookup(window.weights), lane);
         Value weight = at.create<arith::ExtFOp>(loc, at.getF32Type(), narrow);
         applyStrip(at, loc, products, lanes, ValueRange{products, weight},
                    [&](OpBuilder &scalar, ValueRange args) {
@@ -870,9 +873,11 @@ LogicalResult materializeFragmentOwnerSchedule(
     for (Value view : privateRows->views)
       if (!privateRows->writes.contains(view))
         copy(view, false);
+    at.create<FenceOp>(loc, FenceScope::Transfer);
     if (privateRows->windowFold)
       convolvePrivateWindow(at, loc, *privateRows, placement, folded, samples,
                             products, lanes);
+    at.create<FenceOp>(loc, FenceScope::All);
     at.create<scf::ForOp>(
         loc, at.create<arith::ConstantIndexOp>(loc, 0), asIndex(at, loc, lanes),
         at.create<arith::ConstantIndexOp>(loc, 1), ValueRange{},
@@ -895,24 +900,70 @@ LogicalResult materializeFragmentOwnerSchedule(
                                           owner.lookup(input));
           inner.create<scf::YieldOp>(loc);
         });
+    if (privateRows->pointwise)
+      at.create<FenceOp>(loc, FenceScope::All);
     for (Operation *op = privateRows->pointwise;
          op && !op->hasTrait<OpTrait::IsTerminator>(); op = op->getNextNode()) {
       if (auto store = dyn_cast<memref::StoreOp>(op)) {
         at.create<FenceOp>(loc, FenceScope::Compute);
         at.create<TransferOp>(loc, placement.privateRows.lookup(store.getMemref()),
                               rowValues.lookup(store.getValue()), lanes, false);
+        at.create<FenceOp>(loc, FenceScope::Transfer);
       } else if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
-        Value value = at.create<arith::ConstantOp>(loc, constant.getValue());
-        at.create<LocalFillOp>(loc, rowValues.lookup(constant.getResult()), lanes, value);
+        rowValues[constant.getResult()] =
+            at.create<arith::ConstantOp>(loc, constant.getValue());
       } else {
         SmallVector<Value> inputs;
-        for (Value operand : op->getOperands())
-          inputs.push_back(rowValues.lookup(operand));
-        emitLocalMap(at, *op, rowValues.lookup(op->getResult(0)), lanes, true,
-                        inputs, {}, rowScratch);
+        for (Value operand : op->getOperands()) {
+          if (Value mapped = rowValues.lookup(operand)) {
+            inputs.push_back(mapped);
+          } else if (auto c = operand.getDefiningOp<arith::ConstantOp>()) {
+            inputs.push_back(at.create<arith::ConstantOp>(loc, c.getValue()));
+          }
+        }
+        if (auto cmp = dyn_cast<arith::CmpFOp>(op)) {
+          auto apply = at.create<LocalMapOp>(
+              loc, rowValues.lookup(cmp.getResult()), lanes, lanes,
+              at.getUnitAttr(), DenseI64ArrayAttr{}, DenseI64ArrayAttr{},
+              rowScratch, inputs);
+          OpBuilder::InsertionGuard guard(at);
+          Block *entry = at.createBlock(&apply.getBody());
+          Value lhs = entry->addArgument(at.getF32Type(), loc);
+          Value rhs = entry->addArgument(at.getF32Type(), loc);
+          Value bit = at.create<arith::CmpFOp>(loc, cmp.getPredicate(), lhs,
+                                               rhs, cmp.getFastmath());
+          emitLocalYield(at, loc,
+                         at.create<arith::ExtSIOp>(loc, at.getI32Type(), bit));
+        } else if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+          auto apply = at.create<LocalMapOp>(
+              loc, rowValues.lookup(sel.getResult()), lanes, lanes,
+              at.getUnitAttr(), DenseI64ArrayAttr{}, DenseI64ArrayAttr{},
+              rowScratch, inputs);
+          OpBuilder::InsertionGuard guard(at);
+          Block *entry = at.createBlock(&apply.getBody());
+          Value mask = entry->addArgument(at.getI32Type(), loc);
+          Value yes = entry->addArgument(sel.getType(), loc);
+          Value no = entry->addArgument(sel.getType(), loc);
+          Value bit = at.create<arith::TruncIOp>(loc, at.getI1Type(), mask);
+          emitLocalYield(at, loc,
+                         at.create<arith::SelectOp>(loc, bit, yes, no));
+        } else {
+          Value scratch = rowScratch;
+          if (auto tr = dyn_cast<arith::TruncFOp>(op)) {
+            if (tr.getType().isF16()) {
+              scratch = Value{};
+            } else if (tr.getType().isBF16()) {
+              scratch = at.create<LocalViewOp>(
+                  loc, pointer(at.getBF16Type(), "private"), rowScratch,
+                  number(at, loc, 0));
+            }
+          }
+          emitLocalMap(at, *op, rowValues.lookup(op->getResult(0)), lanes, true,
+                       inputs, {}, scratch);
+        }
       }
     }
-    at.create<FenceOp>(loc, FenceScope::Compute);
+    at.create<FenceOp>(loc, FenceScope::All);
     for (Value view : privateRows->views)
       if (privateRows->writes.contains(view))
         copy(view, true);

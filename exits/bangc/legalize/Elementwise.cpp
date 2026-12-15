@@ -1,3 +1,4 @@
+#include "../ir/Alignment.h"
 #include "Rows.h"
 #include "LocalMap.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
@@ -247,6 +248,41 @@ struct LocalFloatBinary : LocalMapConversion<ScalarOp> {
       }
     }
     rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+template <typename ScalarOp>
+struct LocalFloatSign : LocalMapConversion<ScalarOp> {
+  using LocalMapConversion<ScalarOp>::LocalMapConversion;
+
+  LogicalResult lowerMap(ScalarOp, LocalMapOp op, LocalMapOp::Adaptor args,
+                         ConversionPatternRewriter &b) const override {
+    if (!op.getFull() || op.getIndexedInputsAttr() ||
+        op.getInputDivisorsAttr() || args.getInputs().size() != 1)
+      return failure();
+    Value src = args.getInputs().front(), dst = args.getOutput();
+    if (!isa<MemRefType>(src.getType()) || !elementType(src).isF32() ||
+        !elementType(dst).isF32())
+      return failure();
+    Location loc = op.getLoc();
+    auto dstMem = cast<MemRefType>(dst.getType());
+    auto i32PtrTy = MemRefType::get({ShapedType::kDynamic}, b.getI32Type(),
+                                    AffineMap{}, dstMem.getMemorySpace());
+    Value zero = b.create<arith::ConstantIntOp>(loc, 0, 64);
+    Value dstI32 = b.create<NramPtrOp>(loc, i32PtrTy, dst, zero);
+    Value srcI32 = b.create<NramPtrOp>(loc, i32PtrTy, src, zero);
+    if constexpr (std::is_same_v<ScalarOp, math::AbsFOp>) {
+      Value mask = b.create<arith::ConstantIntOp>(loc, 0x7fffffff, 32);
+      b.create<VecScalarOp>(loc, dstI32, srcI32, mask, args.getLanes(),
+                            VecScalarOpcode::BitAnd);
+    } else {
+      Value sign =
+          b.create<arith::ConstantIntOp>(loc, int32_t(0x80000000u), 32);
+      b.create<VecScalarOp>(loc, dstI32, srcI32, sign, args.getLanes(),
+                            VecScalarOpcode::BitXor);
+    }
+    b.eraseOp(op);
     return success();
   }
 };
@@ -515,6 +551,12 @@ struct LocalPanelCast : LocalMapConversion<CastOp> {
       else
         b.create<VecF32ToF16Op>(op.getLoc(), args.getOutput(), source, args.getLanes());
     } else {
+      if (intentdsl::bangc::storageAlignment(args.getOutput()) < 64 ||
+          intentdsl::bangc::storageAlignment(source) < 64 ||
+          (!widening && args.getScratch() &&
+           intentdsl::bangc::storageAlignment(args.getScratch()) < 64))
+        return b.notifyMatchFailure(
+            op, "bf16 tile conversion requires 64-byte alignment");
       constexpr StringLiteral implementation = "exits/bangc::bf16-tile-convert";
       if (auto error = profile.checkImplementation(implementation))
         return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
@@ -680,16 +722,20 @@ struct LocalElementwise : LocalMapConversion<Root, resultMap> {
             mapping.map(scalar->getResult(0), convert.getResult());
           } else {
             for (Operation &site : source.without_terminator()) {
-              if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp>(site)) {
+              if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp,
+                      math::AbsFOp>(site)) {
                 Value input = mapping.lookup(site.getOperand(0));
                 Type type = getElementTypeOrSelf(site.getResult(0));
-                Value result = isa<math::Exp2Op>(site)
-                                   ? b.create<ScalarExp2Op>(loc, type, input).getResult()
-                                   : isa<math::LogOp>(site)
-                                         ? b.create<ScalarLogOp>(loc, type, input).getResult()
-                                         : isa<math::SqrtOp>(site)
-                                               ? b.create<ScalarSqrtOp>(loc, type, input).getResult()
-                                               : b.create<ScalarExpOp>(loc, type, input).getResult();
+                Value result =
+                    isa<math::Exp2Op>(site)
+                        ? b.create<ScalarExp2Op>(loc, type, input).getResult()
+                        : isa<math::LogOp>(site)
+                              ? b.create<ScalarLogOp>(loc, type, input).getResult()
+                              : isa<math::SqrtOp>(site)
+                                    ? b.create<ScalarSqrtOp>(loc, type, input).getResult()
+                                    : isa<math::AbsFOp>(site)
+                                          ? b.create<ScalarAbsOp>(loc, type, input).getResult()
+                                          : b.create<ScalarExpOp>(loc, type, input).getResult();
                 mapping.map(site.getResult(0), result);
               } else {
                 Operation *lane = b.clone(site, mapping);
@@ -831,10 +877,10 @@ struct LocalMapRoots {
 
 using NativeLocalRoots =
     LocalMapRoots<arith::ShRSIOp, arith::AndIOp, arith::SubIOp, arith::AddIOp,
-                  arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::SIToFPOp,
-                  arith::TruncFOp, arith::ExtFOp, arith::DivFOp,
+                  arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::NegFOp,
+                  arith::SIToFPOp, arith::TruncFOp, arith::ExtFOp, arith::DivFOp,
                   arith::MinimumFOp, arith::MaxNumFOp, arith::MinNumFOp,
-                  arith::CmpFOp, arith::SelectOp,
+                  arith::CmpFOp, arith::SelectOp, math::AbsFOp,
                   math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp>;
 } // namespace
 
@@ -951,7 +997,8 @@ void localMapPatterns(Unit &u, DialectGate &gate) {
       };
   localElementwisePattern.dependentDialects =
       [](mlir::DialectRegistry &registry) {
-        registry.insert<BangcSrcDialect, arith::ArithDialect, scf::SCFDialect>();
+        registry.insert<BangcSrcDialect, arith::ArithDialect, math::MathDialect,
+                        scf::SCFDialect>();
       };
   u.patterns.push_back({std::move(localElementwisePattern), COMPILERINFRA_SOURCE});
   compilerinfra::PatternContribution localIntervalSelectPattern;
@@ -1059,6 +1106,8 @@ void localMapPatterns(Unit &u, DialectGate &gate) {
                      LocalFloatBinary<arith::AddFOp>,
                      LocalFloatBinary<arith::SubFOp>,
                      LocalFloatBinary<arith::MulFOp>,
+                     LocalFloatSign<math::AbsFOp>,
+                     LocalFloatSign<arith::NegFOp>,
                      LocalCastIntrinsic<arith::SIToFPOp>,
                      LocalCastIntrinsic<arith::ExtFOp>,
                      LocalCastIntrinsic<arith::TruncFOp>>(
@@ -1066,7 +1115,8 @@ void localMapPatterns(Unit &u, DialectGate &gate) {
       };
   localIntrinsicsPattern.dependentDialects =
       [](mlir::DialectRegistry &registry) {
-        registry.insert<BangcSrcDialect, arith::ArithDialect>();
+        registry.insert<BangcSrcDialect, arith::ArithDialect,
+                        math::MathDialect>();
       };
   u.patterns.push_back({std::move(localIntrinsicsPattern), COMPILERINFRA_SOURCE});
 }

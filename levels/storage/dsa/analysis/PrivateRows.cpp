@@ -13,9 +13,13 @@ static void planPointwise(Block &body, PrivateRows &rows,
   SmallVector<Value> inputs, temps;
   llvm::DenseSet<Value> values;
   int64_t work = 0;
+  auto isScalarConst = [](Value v) {
+    return isa_and_nonnull<arith::ConstantOp>(v.getDefiningOp());
+  };
   for (auto &op : body.without_terminator()) {
     auto k = op.getName().getStringRef();
-    if (!begin && (k == "math.exp" || k == "arith.divf"))
+    if (!begin && (k == "math.absf" || k == "arith.negf" || k == "math.exp" ||
+                   k == "arith.divf"))
       begin = &op;
     if (!begin)
       continue;
@@ -25,24 +29,50 @@ static void planPointwise(Block &body, PrivateRows &rows,
         return;
       continue;
     }
-    if (!(k == "math.exp" || k == "arith.divf" || k == "arith.addf" ||
-          k == "arith.subf" || k == "arith.mulf" || k == "arith.truncf" ||
-          k == "arith.constant"))
+    if (k == "arith.constant") {
+      if (!op.getResult(0).getType().isF32())
+        return;
+      continue;
+    }
+    if (k == "arith.cmpf") {
+      if (!op.getOperand(0).getType().isF32() ||
+          !op.getOperand(1).getType().isF32() ||
+          (isScalarConst(op.getOperand(0)) && isScalarConst(op.getOperand(1))))
+        return;
+      auto cmp = cast<arith::CmpFOp>(op);
+      if (!local.streamComparison || !local.streamComparison(cmp.getPredicate()))
+        return;
+      work = std::max<int64_t>(work, 1);
+    } else if (k == "arith.select") {
+      if (!op.getResult(0).getType().isF32() ||
+          !op.getOperand(0).getType().isInteger(1) ||
+          !values.contains(op.getOperand(0)) ||
+          !op.getOperand(1).getType().isF32() ||
+          !op.getOperand(2).getType().isF32())
+        return;
+      work = std::max<int64_t>(work, 1);
+    } else if (k == "math.absf" || k == "arith.negf" || k == "math.exp" ||
+               k == "arith.divf" || k == "arith.addf" || k == "arith.subf" ||
+               k == "arith.mulf" || k == "arith.truncf") {
+      Type out = op.getResult(0).getType();
+      if ((!out.isF32() &&
+           !(k == "arith.truncf" && (out.isF16() || out.isBF16()))) ||
+          !llvm::all_of(op.getOperands(),
+                        [](Value v) { return v.getType().isF32(); }) ||
+          llvm::all_of(op.getOperands(), isScalarConst))
+        return;
+      if (k == "math.exp" || (k == "arith.truncf" && out.isBF16()))
+        work = std::max<int64_t>(work, 1);
+      if (k == "arith.divf")
+        work = std::max<int64_t>(work, 6);
+    } else {
       return;
-    Type out = op.getResult(0).getType();
-    if ((!out.isF32() && !(k == "arith.truncf" && out.isF16())) ||
-        !llvm::all_of(op.getOperands(),
-                      [](Value v) { return v.getType().isF32(); }))
-      return;
+    }
     for (Value v : op.getOperands())
-      if (values.insert(v).second)
+      if (!isScalarConst(v) && values.insert(v).second)
         inputs.push_back(v);
     values.insert(op.getResult(0));
     temps.push_back(op.getResult(0));
-    if (k == "math.exp")
-      work = std::max<int64_t>(work, 1);
-    if (k == "arith.divf")
-      work = 6;
   }
   if (!begin || !work)
     return;
@@ -106,6 +136,26 @@ static void matchWindowFold(func::FuncOp fn, Block &bb, PrivateRows &r,
                ? ext.getIn().getDefiningOp<memref::LoadOp>()
                : memref::LoadOp{};
   };
+  auto guardedSample =
+      [&](Value v) -> std::pair<scf::IfOp, memref::LoadOp> {
+    if (auto cond = v.getDefiningOp<scf::IfOp>();
+        cond && cond.getNumResults() == 1 && cond.elseBlock() &&
+        fzero(cond.elseYield().getOperand(0))) {
+      if (auto ld = widening(cond.thenYield().getOperand(0)))
+        return {cond, ld};
+    }
+    if (auto ext = v.getDefiningOp<arith::ExtFOp>();
+        ext && ext.getType().isF32() && ext.getIn().getType().isF16()) {
+      if (auto cond = ext.getIn().getDefiningOp<scf::IfOp>();
+          cond && cond.getNumResults() == 1 && cond.elseBlock() &&
+          fzero(cond.elseYield().getOperand(0))) {
+        if (auto ld =
+                cond.thenYield().getOperand(0).getDefiningOp<memref::LoadOp>())
+          return {cond, ld};
+      }
+    }
+    return {{}, {}};
+  };
   for (auto loop : bb.getOps<scf::ForOp>()) {
     auto n = block::orderedStaticLoopExtent(loop, fn, nullptr);
     if (!n || *n < 1 || *n > r.lanes || !izero(loop.getLowerBound(), 0) ||
@@ -116,24 +166,41 @@ static void matchWindowFold(func::FuncOp fn, Block &bb, PrivateRows &r,
                    ->getTerminator()
                    ->getOperand(0)
                    .getDefiningOp<arith::AddFOp>();
-    if (!add || add.getLhs() != loop.getRegionIterArgs()[0])
+    if (!add)
       continue;
-    auto mul = add.getRhs().getDefiningOp<arith::MulFOp>();
+    Value iter = loop.getRegionIterArgs()[0];
+    Value prodVal = add.getLhs() == iter
+                        ? add.getRhs()
+                        : (add.getRhs() == iter ? add.getLhs() : Value{});
+    auto mul = prodVal ? prodVal.getDefiningOp<arith::MulFOp>()
+                       : arith::MulFOp{};
     if (!mul)
       continue;
-    auto cond = mul.getLhs().getDefiningOp<scf::IfOp>();
+    auto [cond, input] = guardedSample(mul.getLhs());
     auto weight = widening(mul.getRhs());
-    if (!cond || cond.getNumResults() != 1 || !weight ||
-        weight.getIndices().back() != loop.getInductionVar() ||
-        !cond.elseBlock() || !fzero(cond.elseYield().getOperand(0)))
+    if (!cond || !input || !weight) {
+      std::tie(cond, input) = guardedSample(mul.getRhs());
+      weight = widening(mul.getLhs());
+    }
+    if (!cond || !input || !weight ||
+        input.getType() != weight.getType() ||
+        weight.getIndices().back() != loop.getInductionVar())
       continue;
-    auto input = widening(cond.thenYield().getOperand(0));
     auto guard = cond.getCondition().getDefiningOp<arith::CmpIOp>();
-    if (!input || !guard || guard.getPredicate() != arith::CmpIPredicate::sge ||
-        guard.getLhs() != input.getIndices().back() ||
-        !izero(guard.getRhs(), 0))
+    Value sampleCoord = input.getIndices().back();
+    bool nonNegGuard =
+        guard &&
+        ((guard.getPredicate() == arith::CmpIPredicate::sge &&
+          guard.getLhs() == sampleCoord && izero(guard.getRhs(), 0)) ||
+         (guard.getPredicate() == arith::CmpIPredicate::sle &&
+          izero(guard.getLhs(), 0) && guard.getRhs() == sampleCoord) ||
+         (guard.getPredicate() == arith::CmpIPredicate::sgt &&
+          guard.getLhs() == sampleCoord && izero(guard.getRhs(), -1)) ||
+         (guard.getPredicate() == arith::CmpIPredicate::slt &&
+          izero(guard.getLhs(), -1) && guard.getRhs() == sampleCoord));
+    if (!nonNegGuard)
       continue;
-    auto idx = windowIndex(guard.getLhs(), bb.getArguments().back(),
+    auto idx = windowIndex(sampleCoord, bb.getArguments().back(),
                            loop.getInductionVar(), fn);
     if (!idx || *idx != std::array<int64_t, 3>{1, 1, 1 - *n})
       continue;

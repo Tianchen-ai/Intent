@@ -154,14 +154,15 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
     }
     if (r->windowFold) {
       b.privateBuffer("folded", f32, tile);
-      b.privateBuffer("samples", b.getF16Type(),
+      b.privateBuffer("samples", element(r->windowFold->samples),
                       tile + r->windowFold->taps - 1);
       b.privateBuffer("products", f32, tile);
     }
     for (auto [i, v] : llvm::enumerate(r->inputs))
       b.privateBuffer("input_" + std::to_string(i), v.getType(), tile);
     for (auto [i, v] : llvm::enumerate(r->temporaries))
-      b.privateBuffer("temporary_" + std::to_string(i), v.getType(), tile);
+      b.privateBuffer("temporary_" + std::to_string(i),
+                      v.getType().isInteger(1) ? i32 : v.getType(), tile);
     if (r->workArrays)
       b.privateBuffer("row_scratch", f32, tile * r->workArrays);
   }

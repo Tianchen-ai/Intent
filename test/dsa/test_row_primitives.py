@@ -7,6 +7,7 @@ import intentdsl as I
 from examples.attention.forward import sliding_window_attention
 from examples.elementwise.ops import transpose
 from examples.indexing.ops import cumsum, embedding, embedding_bag_rows, nonzero
+from examples.recurrences.ops import causal_convolution
 from examples.reductions.ops import (
     batch_norm_training,
     layer_norm_welford,
@@ -276,4 +277,25 @@ def test_sliding_window_interval_strip_trimming():
     assert dsa_ir.count("dsa.trim_interval") == 2
     assert "scf.for %arg8 = %c0 to %c4096 step %c64" not in dsa_ir
     assert "__bang_conv(" in pkg["source"]
+
+
+def test_causal_window_fold_and_pointwise_silu():
+    canonical = I.canonical_ir(
+        causal_convolution, dimensions={"B": 2, "C": 16, "S": 256, "W": 4}
+    )
+    shapes = [(2, 16, 256), (16, 4), (16,), (2, 16, 256)]
+    with Compiler(resolve_compiler_library()) as base:
+        opts = _mlu370_options(shapes)
+        with base.derive({"exits": {"bangc": {"options": opts}}}) as cc:
+            dsa_ir = cc.compile(
+                canonical, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            pkg = json.loads(cc.compile(canonical, exit="bangc"))
+    assert "folded = memref<1x256xf32" in dsa_ir
+    assert "samples = memref<1x259xf16" in dsa_ir
+    assert "vec_cmpf_mask_vs(" in pkg["source"]
+    assert "vec_bitselect_sv(" in pkg["source"]
+    assert "__bang_band_scalar(" in pkg["source"]
+    assert "__bang_bxor_scalar(" in pkg["source"]
+
 
