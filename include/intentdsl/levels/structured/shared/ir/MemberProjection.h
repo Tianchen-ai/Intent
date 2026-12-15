@@ -565,10 +565,14 @@ struct Scan : OpConversionPattern<typename Row::Dialect_ScanSum> {
           DenseMap<Value, Value> points;
           Value delta = point(b, loc, input, member, points);
           Value sum = Add{}(b, op, type, {state.front(), delta});
-          if constexpr (Row::convertsScanCast) {
-            if (auto floating = dyn_cast<arith::AddFOp>(sum.getDefiningOp()))
-              floating.setFastmath(floating.getFastmath() |
-                                   arith::FastMathFlags::reassoc);
+          if (auto *sumOp = sum.getDefiningOp()) {
+            if (auto denorm = op->getAttr("denormal-fp-math"))
+              sumOp->setAttr("denormal-fp-math", denorm);
+            if constexpr (Row::convertsScanCast) {
+              if (auto floating = dyn_cast<arith::AddFOp>(sumOp))
+                floating.setFastmath(floating.getFastmath() |
+                                     arith::FastMathFlags::reassoc);
+            }
           }
           (*indices)[axis] = offsets
                                  ? Value(b.create<arith::AddIOp>(loc, member, step))

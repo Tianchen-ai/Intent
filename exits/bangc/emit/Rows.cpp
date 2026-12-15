@@ -481,6 +481,7 @@ TerminalPrinter rowPrinter() {
         VecDivApproxOp::getOperationName(), VecDivRnOp::getOperationName(),
         VecGuardedDivOp::getOperationName(), RowExpOp::getOperationName(), RowExp2Op::getOperationName(),
         RowExpAfnOp::getOperationName(), RowExp2AfnOp::getOperationName(), RowLogOp::getOperationName(),
+        ScanSumOp::getOperationName(),
         WramConvOp::getOperationName(), WramConvI8Op::getOperationName(), arith::AddFOp::getOperationName(), arith::SubFOp::getOperationName(), arith::MulFOp::getOperationName(),
         arith::DivFOp::getOperationName()})
     p.allowEnumStringAttr(op, "denormal-fp-math", denormalModes);

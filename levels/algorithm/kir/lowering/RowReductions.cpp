@@ -240,7 +240,12 @@ struct RowProjection {
       if (auto x = project(op->getOperand(0));
           x && x.getType() == vector(elem)) {
         collective = true;
-        return emit<MemberScan>(op, x, x.getType())->getResult(0);
+        auto scan = emit<MemberScan>(op, x, x.getType());
+        if (auto *comb = binaryCombine(op->getRegion(0).front()))
+          for (auto attr : {"fastmath", "denormal-fp-math"})
+            if (comb->hasAttr(attr))
+              scan->setAttr(attr, comb->getAttr(attr));
+        return scan->getResult(0);
       }
       return {};
     }
