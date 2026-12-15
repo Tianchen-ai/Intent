@@ -1435,3 +1435,55 @@ def test_riscv_weft_target_profiles(
     finally:
         for fn in cached_fns:
             fn.cache_clear()
+
+
+def test_packed_invariant_column_l1_owner_grouping_and_row_tiling():
+    """Owner-private packed columns stay eligible for L1-bounded owner batching and 2D row tiling."""
+    library, Compiler = _require_compiler()
+    torch = pytest.importorskip("torch")
+    from examples.quantization.ops import awq_int4_gemm
+
+    opts = {
+        "arch": "x86_64",
+        "vector_bits": 512,
+        "workers": 8,
+        "calibration": "x86",
+        "l1_cache_bytes": 49152,
+        "l2_cache_bytes": 2097152,
+        "arguments": [
+            {"shape": [7, 4096], "strides": [4096, 1], "alias_group": 0},
+            {"shape": [4096, 32], "strides": [32, 1], "alias_group": 1},
+            {"shape": [32, 256], "strides": [256, 1], "alias_group": 2},
+            {"shape": [32, 32], "strides": [32, 1], "alias_group": 3},
+            {"shape": [7, 256], "strides": [256, 1], "alias_group": 4},
+        ],
+    }
+    root = I.canonical_ir(awq_int4_gemm)
+    with Compiler(library) as base, base.derive({"exits": {"weft": {"options": opts}}}) as cc:
+        vec_ir = cc.compile(root, exit="weft", through="cpu@vectorized", text=True).decode()
+    assert "cpu.packed_column" in vec_ir
+    assert "memref<4128xf16>" in vec_ir
+    assert "cpu.owner_batch = 4 : i64" in vec_ir
+    assert "-> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>)" in vec_ir
+
+    torch.manual_seed(0)
+    x = torch.randn((7, 128), dtype=torch.float16)
+    qw = torch.randint(-2**30, 2**30, (128, 16), dtype=torch.int32)
+    sc = torch.randn((4, 128), dtype=torch.float16) * 0.05
+    qz = torch.randint(-2**30, 2**30, (4, 16), dtype=torch.int32)
+    n = torch.arange(128)
+    lane = n % 8
+    shift = ((lane % 2) * 16 + (lane // 2) * 4).to(torch.int32)
+    k = torch.arange(128)[:, None]
+    w = ((qw[k, n[None, :] // 8] >> shift[None, :]) & 15)
+    z = ((qz[k // 32, n[None, :] // 8] >> shift[None, :]) & 15)
+    rhs = ((w - z).to(torch.float32) * sc[k // 32, n[None, :]].to(torch.float32)).to(torch.float16)
+    ref = (x.to(torch.float32) @ rhs.to(torch.float32)).to(torch.float16)
+
+    out_weft = torch.empty((7, 128), dtype=torch.float16)
+    I.jit(awq_int4_gemm, backend="weft")(x, qw, sc, qz, outputs=[out_weft])
+    assert torch.allclose(out_weft, ref, atol=1e-2, rtol=1e-2)
+    if os.environ.get("INTENT_MOJO"):
+        out_mojo = torch.empty((7, 128), dtype=torch.float16)
+        I.jit(awq_int4_gemm, backend="mojo")(x, qw, sc, qz, outputs=[out_mojo])
+        assert torch.allclose(out_mojo, ref, atol=1e-2, rtol=1e-2)

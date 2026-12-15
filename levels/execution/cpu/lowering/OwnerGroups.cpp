@@ -281,13 +281,13 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
     // instructions. The proof stays on the result of that expansion.
     common |= projection.sharedOwnerProof && op->hasAttr("cpu.owner_common") &&
               !op->getNumRegions() && op->getNumResults() == 1;
-    if (auto quotient = dyn_cast<arith::FloorDivSIOp>(op)) {
-      auto divisor = getConstantIntValue(quotient.getRhs());
+    if (isa<arith::FloorDivSIOp, arith::DivUIOp, arith::DivSIOp>(op)) {
+      auto divisor = getConstantIntValue(op->getOperand(1));
       int64_t lanes = members.size();
       if (divisor && *divisor > 0) {
         // An undisplaced packet starts at a multiple of its width. All
         // members use the same quotient when the divisor is a multiple too.
-        common |= quotient.getLhs() == projection.alignedOwner &&
+        common |= op->getOperand(0) == projection.alignedOwner &&
                   *divisor % lanes == 0;
         common |= op->hasAttr("cpu.owner_group_quotient") && *divisor == lanes;
       }
@@ -354,6 +354,54 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
         projectRegion(b, source.front(), branchMembers, projection);
       }
       bindResults(branch.getResults(), projected.getResults(), members);
+      continue;
+    }
+    if (isa<arith::RemUIOp, arith::RemSIOp>(op) &&
+        op->getOperand(0) == projection.alignedOwner) {
+      auto divisor = getConstantIntValue(op->getOperand(1));
+      int64_t lanes = members.size();
+      if (divisor && *divisor > 0 && lanes % *divisor == 0) {
+        for (auto [i, member] : llvm::enumerate(members)) {
+          int64_t rem = int64_t(i) % *divisor;
+          Value cst = op->getResult(0).getType().isIndex()
+                          ? Value(b.create<arith::ConstantIndexOp>(op->getLoc(), rem))
+                          : Value(b.create<arith::ConstantIntOp>(
+                                op->getLoc(), rem, op->getResult(0).getType()));
+          member.map(op->getResult(0), cst);
+        }
+        continue;
+      }
+    }
+    if (isa<arith::FloorDivSIOp, arith::DivUIOp, arith::DivSIOp>(op) &&
+        op->getOperand(0) == projection.alignedOwner) {
+      auto divisor = getConstantIntValue(op->getOperand(1));
+      int64_t lanes = members.size();
+      if (divisor && *divisor > 0 && lanes > *divisor && lanes % *divisor == 0) {
+        Operation *subGroupQuotient = nullptr;
+        for (auto [i, member] : llvm::enumerate(members)) {
+          if (int64_t(i) % *divisor == 0)
+            subGroupQuotient = b.clone(*op, member);
+          member.map(op->getResults(), subGroupQuotient->getResults());
+        }
+        continue;
+      }
+    }
+    if (!op->getNumRegions() && (isMemoryEffectFree(op) || read)) {
+      SmallVector<std::pair<SmallVector<Value, 4>, Operation *>, 8> emitted;
+      for (auto &member : members) {
+        SmallVector<Value, 4> mappedOperands;
+        for (Value operand : op->getOperands())
+          mappedOperands.push_back(member.lookupOrDefault(operand));
+        auto it = llvm::find_if(emitted, [&](const auto &entry) {
+          return entry.first == mappedOperands;
+        });
+        if (it != emitted.end()) {
+          member.map(op->getResults(), it->second->getResults());
+          continue;
+        }
+        Operation *cloned = b.clone(*op, member);
+        emitted.emplace_back(std::move(mappedOperands), cloned);
+      }
       continue;
     }
     for (auto [i, member] : llvm::enumerate(members))

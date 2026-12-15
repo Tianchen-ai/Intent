@@ -131,17 +131,23 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
   // Interleaving is legal for read-only folds followed by publications, and
   // for folds whose only in-loop write is a single disjoint per-(owner, step)
   // scalar publication to a write-only output view.
+  auto isPrivateAlloca = [&](Value view) {
+    auto alloc = view.getDefiningOp<memref::AllocaOp>();
+    return alloc && space->isProperAncestor(alloc);
+  };
   llvm::SmallDenseSet<Value, 8> readViews;
   llvm::DenseMap<Value, unsigned> writeSites;
   body.walk([&](Operation *op) {
-    if (auto ld = dyn_cast<memref::LoadOp>(op))
-      readViews.insert(ld.getMemref());
-    else if (op->getName().stripDialect() == "slice_read" ||
-             op->getName().stripDialect() == "all_finite")
+    if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+      if (!isPrivateAlloca(ld.getMemref()))
+        readViews.insert(ld.getMemref());
+    } else if (op->getName().stripDialect() == "slice_read" ||
+               op->getName().stripDialect() == "all_finite")
       readViews.insert(op->getOperand(0));
-    else if (auto st = dyn_cast<memref::StoreOp>(op))
-      ++writeSites[st.getMemref()];
-    else if (op->getName().stripDialect() == "slice_write")
+    else if (auto st = dyn_cast<memref::StoreOp>(op)) {
+      if (!isPrivateAlloca(st.getMemref()))
+        ++writeSites[st.getMemref()];
+    } else if (op->getName().stripDialect() == "slice_write")
       ++writeSites[op->getOperand(1)];
   });
   auto unitTrailingStride = [&](Value view) {
@@ -270,7 +276,8 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
                                           ? WalkResult::advance()
                                           : WalkResult::interrupt();
                              if (auto st = dyn_cast<memref::StoreOp>(op))
-                               return (op->getBlock() == &body ||
+                               return (isPrivateAlloca(st.getMemref()) ||
+                                       op->getBlock() == &body ||
                                        isDisjointStepStore(st))
                                           ? WalkResult::advance()
                                           : WalkResult::interrupt();
@@ -425,12 +432,14 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
                              [&](Value i) { return sameInterval(i, h, {}); })) {
               contiguousWindowBytes += elemB * weight;
             }
-            if (!writeSites.contains(ld.getMemref()) &&
+            if (!isPrivateAlloca(ld.getMemref()) &&
+                !writeSites.contains(ld.getMemref()) &&
                 llvm::all_of(ld.getIndices(), [&](Value v) {
                   return sameInterval(v, h, quotient);
                 })) {
               bytes += elemB * weight;
-            } else if (!ld.getIndices().empty() &&
+            } else if (!isPrivateAlloca(ld.getMemref()) &&
+                       !ld.getIndices().empty() &&
                        ld.getIndices().back() == h &&
                        unitTrailingStride(ld.getMemref()) &&
                        llvm::all_of(ld.getIndices().drop_back(), [&](Value v) {
@@ -439,7 +448,8 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
               bytes += elemB * weight;
             }
           } else if (auto st = dyn_cast<memref::StoreOp>(op)) {
-            if (!st.getIndices().empty() && st.getIndices().back() == h &&
+            if (!isPrivateAlloca(st.getMemref()) &&
+                !st.getIndices().empty() && st.getIndices().back() == h &&
                 unitTrailingStride(st.getMemref()) &&
                 llvm::all_of(st.getIndices().drop_back(), [&](Value v) {
                   return sameInterval(v, h, Value{});
@@ -540,8 +550,13 @@ void sharedOwnerTraversal(compilerinfra::Unit &u) {
       if (alloc->hasAttr("cpu.packed_column")) {
         auto type = alloc.getType();
         auto bytes = type.getNumElements() * (type.getElementTypeBitWidth() / 8);
-        int64_t budget = machine.ownerStackBytes ? machine.ownerStackBytes : machine.l2CacheBytes;
-        maximum = std::min<int64_t>(maximum, budget / bytes);
+        int64_t budget = machine.l1CacheBytes
+                             ? (machine.l1CacheBytes * 3) / 4
+                             : (machine.ownerStackBytes ? machine.ownerStackBytes
+                                                        : machine.l2CacheBytes);
+        if (machine.ownerStackBytes)
+          budget = std::min(budget, machine.ownerStackBytes);
+        maximum = std::min<int64_t>(maximum, std::max<int64_t>(1, budget / bytes));
       }
     auto score = repeat ? intentdsl::cpu::reusableScores(
                               op, p, intentdsl::cpu::scoreSlotLimit(machine))

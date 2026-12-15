@@ -363,15 +363,48 @@ void packInvariantColumn(func::FuncOp fn, const CallFacts &facts,
     if (!width || budget <= 0 || depth.getZExtValue() > uint64_t(budget / width))
       return;
     Location loc = fold.getLoc();
+    int64_t depthVal = depth.getSExtValue();
+    int64_t allocElems = depthVal;
+    if ((allocElems * width) % 2048 == 0 && 64 % width == 0)
+      allocElems += 64 / width;
+    int64_t l1Budget = machine.l1CacheBytes ? (machine.l1CacheBytes * 3) / 4
+                                            : budget;
+    if (machine.ownerStackBytes)
+      l1Budget = std::min(l1Budget, machine.ownerStackBytes);
+    int64_t maxCols = std::min<int64_t>(
+        std::max<int64_t>(1, machine.packedOwners),
+        std::max<int64_t>(1, l1Budget / (allocElems * width)));
+    int64_t colBatch = llvm::bit_floor(static_cast<uint64_t>(maxCols));
+    int64_t totalRows = *(*shape)[0].getAsInteger();
+    Operation *cvOp = activation != product.getOperand(side)
+                          ? product.getOperand(side).getDefiningOp()
+                          : nullptr;
+    bool exactDotBody = llvm::all_of(
+        fold.getBody()->without_terminator(), [&](Operation &op) {
+          return slice.contains(&op) || &op == lhs.getOperation() ||
+                 &op == cvOp || &op == widen.getOperation() ||
+                 &op == product.getOperation() || &op == sum.getOperation();
+        });
+    int64_t rowTile = 1;
+    if (exactDotBody && machine.ownerRegisters > 0) {
+      for (int64_t cand : {4, 2}) {
+        if (cand <= totalRows &&
+            cand * colBatch + cand + colBatch + 2 <= machine.ownerRegisters) {
+          rowTile = cand;
+          break;
+        }
+      }
+    }
+
     SmallVector<Operation *> original;
     for (auto &op : body.without_terminator()) original.push_back(&op);
     OpBuilder b(body.getTerminator());
     auto buffer = b.create<memref::AllocaOp>(loc, MemRefType::get(
-        {depth.getSExtValue()}, rhs.getType()));
+        {allocElems}, rhs.getType()));
     buffer->setAttr("cpu.packed_column", b.getUnitAttr());
     auto zero = b.create<arith::ConstantIndexOp>(loc, 0);
     auto one = b.create<arith::ConstantIndexOp>(loc, 1);
-    auto end = b.create<arith::ConstantIndexOp>(loc, depth.getSExtValue());
+    auto end = b.create<arith::ConstantIndexOp>(loc, depthVal);
     auto pack = b.create<scf::ForOp>(loc, zero, end, one);
     IRMapping map;
     map.map(k, pack.getInductionVar());
@@ -383,20 +416,108 @@ void packInvariantColumn(func::FuncOp fn, const CallFacts &facts,
     b.create<memref::StoreOp>(loc, map.lookupOrDefault(rhs), buffer,
                              ValueRange{pack.getInductionVar()});
     b.setInsertionPointAfter(pack);
-    auto rows = b.create<arith::ConstantIndexOp>(loc, *(*shape)[0].getAsInteger());
-    auto consume = b.create<scf::ForOp>(loc, zero, rows, one);
-    for (auto *op : original)
-      if (!slice.contains(op)) op->moveBefore(consume.getBody()->getTerminator());
-    Operation *consumer = widen ? widen.getOperation() : product.getOperation();
-    b.setInsertionPoint(consumer);
-    Value packed = b.create<memref::LoadOp>(loc, buffer, ValueRange{k});
-    consumer->setOperand(widen ? 0 : 1 - side, packed);
-    SmallVector<Operation *> packedOps;
-    for (auto &op : fold.getBody()->without_terminator())
-      if (slice.contains(&op)) packedOps.push_back(&op);
-    for (auto *op : llvm::reverse(packedOps))
-      if (op->use_empty()) op->erase();
-    m.replaceAllUsesWith(consume.getInductionVar());
+    if (rowTile == 1) {
+      auto rows = b.create<arith::ConstantIndexOp>(loc, totalRows);
+      auto consume = b.create<scf::ForOp>(loc, zero, rows, one);
+      for (auto *op : original)
+        if (!slice.contains(op)) op->moveBefore(consume.getBody()->getTerminator());
+      Operation *consumer = widen ? widen.getOperation() : product.getOperation();
+      b.setInsertionPoint(consumer);
+      Value packed = b.create<memref::LoadOp>(loc, buffer, ValueRange{k});
+      consumer->setOperand(widen ? 0 : 1 - side, packed);
+      SmallVector<Operation *> packedOps;
+      for (auto &op : fold.getBody()->without_terminator())
+        if (slice.contains(&op)) packedOps.push_back(&op);
+      for (auto *op : llvm::reverse(packedOps))
+        if (op->use_empty()) op->erase();
+      m.replaceAllUsesWith(consume.getInductionVar());
+    } else {
+      SmallVector<Operation *> preFold, postFold;
+      bool seenFold = false;
+      for (auto *op : original) {
+        if (slice.contains(op))
+          continue;
+        if (op == fold.getOperation()) {
+          seenFold = true;
+          continue;
+        }
+        (seenFold ? postFold : preFold).push_back(op);
+      }
+      Value carryArg = fold.getRegionIterArgs()[0];
+      Value otherTerm = sum.getLhs() == carryArg ? sum.getRhs() : sum.getLhs();
+      auto emitConsume = [&](Value lb, Value ub, int64_t tile) {
+        OpBuilder::InsertionGuard guard(b);
+        auto stepVal = b.create<arith::ConstantIndexOp>(loc, tile);
+        auto consume = b.create<scf::ForOp>(loc, lb, ub, stepVal);
+        b.setInsertionPoint(consume.getBody()->getTerminator());
+        SmallVector<Value, 4> rowCoords{consume.getInductionVar()};
+        for (int64_t r = 1; r < tile; ++r)
+          rowCoords.push_back(b.create<arith::AddIOp>(
+              loc, consume.getInductionVar(),
+              b.create<arith::ConstantIndexOp>(loc, r)));
+        SmallVector<IRMapping, 4> rowMaps(tile);
+        SmallVector<Value, 4> inits;
+        for (int64_t r = 0; r < tile; ++r) {
+          rowMaps[r].map(m, rowCoords[r]);
+          for (Operation *op : preFold)
+            b.clone(*op, rowMaps[r]);
+          inits.push_back(rowMaps[r].lookupOrDefault(fold.getInitArgs()[0]));
+        }
+        auto tiledFold = b.create<scf::ForOp>(
+            loc, rowMaps[0].lookupOrDefault(fold.getLowerBound()),
+            rowMaps[0].lookupOrDefault(fold.getUpperBound()),
+            rowMaps[0].lookupOrDefault(fold.getStep()), inits,
+            [&](OpBuilder &fb, Location, Value iv, ValueRange iterArgs) {
+              Value packedVal =
+                  fb.create<memref::LoadOp>(loc, buffer, ValueRange{iv});
+              if (widen) {
+                IRMapping wm;
+                wm.map(widen.getIn(), packedVal);
+                packedVal = fb.clone(*widen, wm)->getResult(0);
+              }
+              SmallVector<Value, 4> yields;
+              for (int64_t r = 0; r < tile; ++r) {
+                IRMapping fm = rowMaps[r];
+                fm.map(k, iv);
+                fm.map(carryArg, iterArgs[r]);
+                Value lhsVal = fb.clone(*lhs.getOperation(), fm)->getResult(0);
+                fm.map(lhs.getResult(), lhsVal);
+                Value actVal = lhsVal;
+                if (cvOp) {
+                  actVal = fb.clone(*cvOp, fm)->getResult(0);
+                  fm.map(cvOp->getResult(0), actVal);
+                }
+                fm.map(product.getOperand(side), actVal);
+                fm.map(product.getOperand(1 - side), packedVal);
+                Value prodVal =
+                    fb.clone(*product.getOperation(), fm)->getResult(0);
+                fm.map(otherTerm, prodVal);
+                Value sumVal = fb.clone(*sum.getOperation(), fm)->getResult(0);
+                yields.push_back(sumVal);
+              }
+              fb.create<scf::YieldOp>(loc, yields);
+            });
+        tiledFold->setAttrs(fold->getAttrs());
+        for (int64_t r = 0; r < tile; ++r) {
+          rowMaps[r].map(fold.getResult(0), tiledFold.getResult(r));
+          for (Operation *op : postFold)
+            b.clone(*op, rowMaps[r]);
+        }
+      };
+      int64_t fullRows = (totalRows / rowTile) * rowTile;
+      if (fullRows > 0)
+        emitConsume(zero, b.create<arith::ConstantIndexOp>(loc, fullRows),
+                    rowTile);
+      if (fullRows < totalRows)
+        emitConsume(b.create<arith::ConstantIndexOp>(loc, fullRows),
+                    b.create<arith::ConstantIndexOp>(loc, totalRows), 1);
+      for (Operation *op : llvm::reverse(postFold))
+        op->erase();
+      fold.erase();
+      for (Operation *op : llvm::reverse(preFold))
+        if (op->use_empty())
+          op->erase();
+    }
     body.eraseArgument(0);
     space.eraseOperand(0);
     space.setAttr("axes", b.getDenseI64ArrayAttr(axes.asArrayRef().drop_front()));
