@@ -47,9 +47,26 @@ struct LocalScalarIntrinsic : LocalMapConversion<ScalarOp> {
     Value output = operands.getOutput(), lanes = operands.getLanes();
     if constexpr (std::is_same_v<ScalarOp, arith::ShRSIOp>) {
       rewriter.create<VecShiftRightArithmeticOp>(loc, output, source, scalar, lanes);
+    } else if constexpr (std::is_same_v<ScalarOp, arith::ShLIOp>) {
+      auto shift = getConstantIntValue(scalar);
+      if (!shift || *shift < 0 || *shift >= 32)
+        return rewriter.notifyMatchFailure(op, "requires constant i32 shift in [0, 32)");
+      Value factor = rewriter.create<arith::ConstantIntOp>(
+          loc, int32_t(uint32_t(1) << *shift), 32);
+      rewriter.create<VecScalarOp>(loc, output, source, factor, lanes,
+                                   VecScalarOpcode::Mul);
     } else if constexpr (std::is_same_v<ScalarOp, arith::AndIOp>) {
       rewriter.create<VecScalarOp>(loc, output, source, scalar, lanes,
                                    VecScalarOpcode::BitAnd);
+    } else if constexpr (std::is_same_v<ScalarOp, arith::XOrIOp>) {
+      rewriter.create<VecScalarOp>(loc, output, source, scalar, lanes,
+                                   VecScalarOpcode::BitXor);
+    } else if constexpr (std::is_same_v<ScalarOp, arith::AddIOp>) {
+      rewriter.create<VecScalarOp>(loc, output, source, scalar, lanes,
+                                   VecScalarOpcode::Add);
+    } else if constexpr (std::is_same_v<ScalarOp, arith::MulIOp>) {
+      rewriter.create<VecScalarOp>(loc, output, source, scalar, lanes,
+                                   VecScalarOpcode::Mul);
     } else {
       Value zero = rewriter.create<arith::ConstantIntOp>(loc, 0, 32);
       scalar = rewriter.create<arith::SubIOp>(loc, zero, scalar);
@@ -198,6 +215,10 @@ struct LocalI32Binary : LocalMapConversion<ScalarOp> {
                                   ? VecBinaryOpcode::Add
                               : std::is_same_v<ScalarOp, arith::SubIOp>
                                   ? VecBinaryOpcode::Sub
+                              : std::is_same_v<ScalarOp, arith::MulIOp>
+                                  ? VecBinaryOpcode::Mul
+                              : std::is_same_v<ScalarOp, arith::XOrIOp>
+                                  ? VecBinaryOpcode::BitXor
                                   : VecBinaryOpcode::BitAnd;
       b.create<VecBinaryOp>(op.getLoc(), args.getOutput(), args.getInputs()[0],
                             args.getInputs()[1], args.getLanes(), opcode);
@@ -876,7 +897,8 @@ struct LocalMapRoots {
 };
 
 using NativeLocalRoots =
-    LocalMapRoots<arith::ShRSIOp, arith::AndIOp, arith::SubIOp, arith::AddIOp,
+    LocalMapRoots<arith::ShRSIOp, arith::ShLIOp, arith::AndIOp, arith::XOrIOp,
+                  arith::SubIOp, arith::AddIOp, arith::MulIOp,
                   arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::NegFOp,
                   arith::SIToFPOp, arith::TruncFOp, arith::ExtFOp, arith::DivFOp,
                   arith::MinimumFOp, arith::MaxNumFOp, arith::MinNumFOp,
@@ -1096,12 +1118,18 @@ void localMapPatterns(Unit &u, DialectGate &gate) {
       [](RewritePatternSet &patterns, TypeConverter *converter,
          const TargetProfile &) {
         patterns.add<LocalScalarIntrinsic<arith::ShRSIOp>,
+                     LocalScalarIntrinsic<arith::ShLIOp>,
                      LocalScalarIntrinsic<arith::AndIOp>,
+                     LocalScalarIntrinsic<arith::XOrIOp>,
+                     LocalScalarIntrinsic<arith::AddIOp>,
                      LocalScalarIntrinsic<arith::SubIOp>,
+                     LocalScalarIntrinsic<arith::MulIOp>,
                      LocalHalfPositive,
                      LocalI32Binary<arith::AddIOp>,
                      LocalI32Binary<arith::SubIOp>,
+                     LocalI32Binary<arith::MulIOp>,
                      LocalI32Binary<arith::AndIOp>,
+                     LocalI32Binary<arith::XOrIOp>,
                      LocalI32Binary<arith::ShRSIOp>,
                      LocalFloatBinary<arith::AddFOp>,
                      LocalFloatBinary<arith::SubFOp>,

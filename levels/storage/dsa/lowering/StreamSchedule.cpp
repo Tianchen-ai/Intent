@@ -106,7 +106,24 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
   };
   SmallVector<Access> accesses;
   Block &body = *loop.getBody();
-  DenseSet<Operation *> counterCoordinates;
+  DenseSet<Operation *> counterCoordinates, rampCoordinates;
+  for (Operation &bop : body.without_terminator()) {
+    if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(bop) &&
+        bop.getResult(0).getType().isInteger(32)) {
+      Value src = bop.getOperand(0);
+      if (auto add = src.getDefiningOp<arith::AddIOp>();
+          add && add->getBlock() == &body &&
+          ((add.getLhs() == iv && loop.isDefinedOutsideOfLoop(add.getRhs())) ||
+           (add.getRhs() == iv && loop.isDefinedOutsideOfLoop(add.getLhs()))) &&
+          llvm::all_of(add.getResult().getUsers(), [&](Operation *u) {
+            return (isa<arith::IndexCastOp, arith::IndexCastUIOp>(u) &&
+                    u->getResult(0).getType().isInteger(32)) ||
+                   bool(memberOffset(add.getResult()));
+          })) {
+        rampCoordinates.insert(add.getOperation());
+      }
+    }
+  }
   for (auto random : body.getOps<iblock::PhiloxUniform>()) {
     auto base = linearPhiloxBase(random.getPosition(), loop);
     if (!caps.randomScratchBytes || N < 256 || !base ||
@@ -158,17 +175,75 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     return true;
   };
 
-  llvm::DenseSet<Value> vecF32, vecHalf, vecMask, invSc;
-  auto okS = [&](Value v) {
-    return v.getType().isF32() &&
-           (loop.isDefinedOutsideOfLoop(v) || invSc.contains(v));
+  llvm::DenseSet<Value> vecF32, vecHalf, vecI32, vecMask, invSc;
+  auto isInv = [&](Value v) {
+    return loop.isDefinedOutsideOfLoop(v) || invSc.contains(v);
   };
+  auto okS = [&](Value v) { return v.getType().isF32() && isInv(v); };
+  auto okI32 = [&](Value v) { return v.getType().isInteger(32) && isInv(v); };
+  auto okHalf = [&](Value v, Type ty) { return v.getType() == ty && isInv(v); };
 
   std::function<bool(Operation &, bool)> checkPureOp =
       [&](Operation &bop, bool inSubBlock) -> bool {
     StringRef fnName = bop.getName().getStringRef();
-    if (isa<arith::ConstantOp>(bop) && bop.getResult(0).getType().isF32()) {
+    if (isa<arith::ConstantOp>(bop) &&
+        (bop.getResult(0).getType().isF32() ||
+         (!inSubBlock && bop.getResult(0).getType().isIntOrIndexOrFloat()))) {
       invSc.insert(bop.getResult(0));
+      return true;
+    }
+    if (!inSubBlock && bop.getNumResults() == 1 && !bop.getNumRegions() &&
+        isMemoryEffectFree(&bop) &&
+        bop.getResult(0).getType().isIntOrIndexOrFloat() &&
+        !bop.getOperands().empty() &&
+        llvm::all_of(bop.getOperands(), isInv)) {
+      invSc.insert(bop.getResult(0));
+      return true;
+    }
+    if (!inSubBlock && isa<arith::IndexCastOp, arith::IndexCastUIOp>(bop) &&
+        bop.getResult(0).getType().isInteger(32)) {
+      Value src = bop.getOperand(0);
+      auto add = src.getDefiningOp<arith::AddIOp>();
+      if (src == iv ||
+          (add && ((add.getLhs() == iv && isInv(add.getRhs())) ||
+                   (add.getRhs() == iv && isInv(add.getLhs()))))) {
+        vecI32.insert(bop.getResult(0));
+        sites.push_back(&bop);
+        return true;
+      }
+    }
+    if (!inSubBlock && bop.getNumResults() == 1 &&
+        bop.getResult(0).getType().isInteger(32)) {
+      if (isa<arith::AddIOp, arith::MulIOp, arith::AndIOp, arith::XOrIOp>(bop)) {
+        Value u0 = bop.getOperand(0), u1 = bop.getOperand(1);
+        if ((vecI32.contains(u0) && (vecI32.contains(u1) || okI32(u1))) ||
+            (okI32(u0) && vecI32.contains(u1))) {
+          vecI32.insert(bop.getResult(0));
+          sites.push_back(&bop);
+          return true;
+        }
+      } else if (isa<arith::SubIOp, arith::ShRSIOp>(bop)) {
+        Value u0 = bop.getOperand(0), u1 = bop.getOperand(1);
+        if (vecI32.contains(u0) && (vecI32.contains(u1) || okI32(u1))) {
+          vecI32.insert(bop.getResult(0));
+          sites.push_back(&bop);
+          return true;
+        }
+      } else if (auto shl = dyn_cast<arith::ShLIOp>(bop)) {
+        auto shift = getConstantIntValue(shl.getRhs());
+        if (vecI32.contains(shl.getLhs()) && shift && *shift >= 0 &&
+            *shift < 32) {
+          vecI32.insert(bop.getResult(0));
+          sites.push_back(&bop);
+          return true;
+        }
+      }
+    }
+    if (!inSubBlock && fnName == "arith.sitofp" &&
+        bop.getResult(0).getType().isF32() &&
+        vecI32.contains(bop.getOperand(0))) {
+      vecF32.insert(bop.getResult(0));
+      sites.push_back(&bop);
       return true;
     }
     if (!inSubBlock && fnName == "arith.extf" &&
@@ -187,7 +262,9 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
       return true;
     }
     if ((fnName == "math.exp" || fnName == "math.exp2" ||
-         fnName == "math.log") &&
+         fnName == "math.log" || fnName == "math.absf" ||
+         fnName == "arith.negf") &&
+        bop.getResult(0).getType().isF32() &&
         vecF32.contains(bop.getOperand(0))) {
       vecF32.insert(bop.getResult(0));
       auto iff = dyn_cast<scf::IfOp>(bop.getParentOp());
@@ -230,6 +307,23 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
           return true;
         }
       }
+      if (!inSubBlock &&
+          (sel.getType().isF16() || sel.getType().isBF16()) &&
+          vecMask.contains(sel.getCondition())) {
+        Type hTy = sel.getType();
+        Value tV = sel.getTrueValue(), fV = sel.getFalseValue();
+        bool tVec = vecHalf.contains(tV), fVec = vecHalf.contains(fV);
+        if ((tVec || okHalf(tV, hTy)) && (fVec || okHalf(fV, hTy))) {
+          vecHalf.insert(sel.getResult());
+          if (tVec)
+            sites.push_back(&bop);
+          if (fVec)
+            sites.push_back(&bop);
+          sites.push_back(&bop);
+          sites.push_back(&bop);
+          return true;
+        }
+      }
       return false;
     }
     if ((isa<arith::AddFOp, arith::SubFOp, arith::MulFOp>(bop) ||
@@ -256,7 +350,7 @@ static bool streamLoop(Operation &space, scf::ForOp loop,
     }
     if (&bop == redComb)
       continue;
-    if (counterCoordinates.contains(&bop))
+    if (counterCoordinates.contains(&bop) || rampCoordinates.contains(&bop))
       continue;
     if (auto random = dyn_cast<iblock::PhiloxUniform>(bop)) {
       vecF32.insert(random.getValue());

@@ -5,7 +5,7 @@ from compilerinfra import Compiler
 from conftest import resolve_compiler_library
 import intentdsl as I
 from examples.attention.forward import sliding_window_attention
-from examples.elementwise.ops import transpose
+from examples.elementwise.ops import dropout, transpose
 from examples.indexing.ops import cumsum, embedding, embedding_bag_rows, nonzero
 from examples.recurrences.ops import causal_convolution
 from examples.reductions.ops import (
@@ -297,5 +297,24 @@ def test_causal_window_fold_and_pointwise_silu():
     assert "vec_bitselect_sv(" in pkg["source"]
     assert "__bang_band_scalar(" in pkg["source"]
     assert "__bang_bxor_scalar(" in pkg["source"]
+
+
+def test_stream_i32_hash_and_half_select_vectorization():
+    canonical = I.canonical_ir(dropout, dimensions={"M": 64, "N": 1024})
+    shapes = [(64, 1024), (64, 1024), None, None, None]
+    with Compiler(resolve_compiler_library()) as base:
+        opts = _mlu370_options(shapes)
+        with base.derive({"exits": {"bangc": {"options": opts}}}) as cc:
+            dsa_ir = cc.compile(
+                canonical, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            pkg = json.loads(cc.compile(canonical, exit="bangc"))
+    assert "dsa.member_ramp" in dsa_ir
+    assert "owner_batch_0" in dsa_ir
+    assert "i32_ramp(" in pkg["source"]
+    assert "__bang_bxor(" in pkg["source"]
+    assert "__bang_mul_scalar(" in pkg["source"]
+    assert "vec_bitselect_vs(" in pkg["source"]
+
 
 

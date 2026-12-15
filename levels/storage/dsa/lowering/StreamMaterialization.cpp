@@ -9,6 +9,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
 
 #include "Dialect.h.inc"
@@ -204,8 +205,11 @@ struct Apply : StripPattern<Map> {
     Value output = annotation == CacheAccess::WriteExp
                        ? startAt(b, loc, strip.buffers.f32Cache, strip.start)
                        : strip.slot(b, op, elem);
-    Value scratch = strip.scratch;
-    if (elem.isBF16())
+    Value scratch;
+    if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::Log2Op, math::SqrtOp,
+            arith::DivFOp>(*op))
+      scratch = strip.scratch;
+    else if (elem.isBF16())
       scratch = view(b, loc, strip.buffers.pool, strip.buffers.scratchOffset, elem);
     SmallVector<Value> inputs(args.getOperands());
     if constexpr (std::is_same_v<Map, math::LogOp>) {
@@ -278,13 +282,91 @@ struct Compare : StripPattern<arith::CmpFOp> {
   }
 };
 
+template <typename CastOp>
+struct IndexRamp : StripPattern<CastOp> {
+  using StripPattern<CastOp>::StripPattern;
+  LogicalResult matchAndRewrite(CastOp op, typename CastOp::Adaptor,
+                                ConversionPatternRewriter &b) const override {
+    if (!op->hasAttr("dsa.stream_offsets") || !op.getType().isInteger(32))
+      return failure();
+    const auto &strip = this->strip;
+    Location loc = op.getLoc();
+    Value base = strip.start;
+    if (op.getIn() != strip.iv) {
+      auto add = op.getIn().template getDefiningOp<arith::AddIOp>();
+      if (!add || (add.getLhs() != strip.iv && add.getRhs() != strip.iv))
+        return failure();
+      Value outer = add.getLhs() == strip.iv ? add.getRhs() : add.getLhs();
+      base = b.create<arith::AddIOp>(loc, i64(b, loc, b.getRemappedValue(outer)),
+                                     strip.start);
+    }
+    Value dst = strip.slot(b, op, b.getI32Type());
+    b.create<MemberRampOp>(loc, dst, base, strip.lanes);
+    b.create<FenceOp>(loc, FenceScope::Compute);
+    b.replaceOp(op, dst);
+    return success();
+  }
+};
+
 struct Select : StripPattern<arith::SelectOp> {
   using StripPattern::StripPattern;
   LogicalResult matchAndRewrite(arith::SelectOp op, OpAdaptor args,
                                 ConversionPatternRewriter &b) const override {
     Location loc = op.getLoc();
-    Value dst = strip.slot(b, op, op.getType());
+    Type elem = op.getType();
+    Value dst = strip.slot(b, op, elem);
     if (isa<MemRefType>(args.getCondition().getType())) {
+      if (elem.isF16() || elem.isBF16()) {
+        auto offsets =
+            op->getAttrOfType<DenseI64ArrayAttr>("dsa.stream_offsets");
+        unsigned nextSlot = 0;
+        auto widenArm = [&](Value arm) -> Value {
+          if (!isa<MemRefType>(arm.getType()))
+            return b.create<arith::ExtFOp>(loc, b.getF32Type(), arm);
+          Value wide = view(b, loc, strip.buffers.pool, offsets[nextSlot++],
+                            b.getF32Type());
+          auto extMap = b.create<LocalMapOp>(
+              loc, wide, strip.lanes, strip.lanes, b.getUnitAttr(),
+              DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, Value{},
+              ValueRange{arm});
+          {
+            OpBuilder::InsertionGuard g(b);
+            Block *entry = b.createBlock(&extMap.getBody());
+            Value in = entry->addArgument(elem, loc);
+            emitLocalYield(b, loc,
+                           b.create<arith::ExtFOp>(loc, b.getF32Type(), in));
+          }
+          return wide;
+        };
+        Value yesF32 = widenArm(args.getTrueValue());
+        Value noF32 = widenArm(args.getFalseValue());
+        Value selF32 = view(b, loc, strip.buffers.pool, offsets[nextSlot++],
+                            b.getF32Type());
+        maskApply(b, loc, strip, selF32,
+                  ValueRange{args.getCondition(), yesF32, noF32},
+                  [&](ValueRange values) -> Value {
+                    Value mask =
+                        b.create<arith::TruncIOp>(loc, b.getI1Type(), values[0]);
+                    return b.create<arith::SelectOp>(loc, mask, values[1],
+                                                     values[2]);
+                  });
+        Value narrowScratch;
+        if (elem.isBF16())
+          narrowScratch = view(b, loc, strip.buffers.pool,
+                               strip.buffers.scratchOffset, elem);
+        auto trMap = b.create<LocalMapOp>(
+            loc, dst, strip.lanes, strip.lanes, b.getUnitAttr(),
+            DenseI64ArrayAttr{}, DenseI64ArrayAttr{}, narrowScratch,
+            ValueRange{selF32});
+        {
+          OpBuilder::InsertionGuard g(b);
+          Block *entry = b.createBlock(&trMap.getBody());
+          Value in = entry->addArgument(b.getF32Type(), loc);
+          emitLocalYield(b, loc, b.create<arith::TruncFOp>(loc, elem, in));
+        }
+        b.replaceOp(op, dst);
+        return success();
+      }
       maskApply(b, loc, strip, dst, args.getOperands(), [&](ValueRange values) -> Value {
         Value mask = b.create<arith::TruncIOp>(loc, b.getI1Type(), values[0]);
         return b.create<arith::SelectOp>(loc, mask, values[1], values[2]);
@@ -586,16 +668,33 @@ LogicalResult materializeStreamStrip(scf::ForOp loop, const StreamBuffers &buffe
     return true;
   });
   RewritePatternSet patterns(b.getContext());
-  patterns.add<ReadStrip, WriteStrip, GeneratePhilox, Compare, Select, Apply<arith::AddFOp>, Apply<arith::SubFOp>,
-               Apply<arith::MulFOp>, Apply<arith::DivFOp>, Apply<arith::ExtFOp>,
-               Apply<arith::TruncFOp>, Apply<math::ExpOp>, Apply<math::Exp2Op>,
-               Apply<math::LogOp>, Apply<math::Log2Op>, Apply<math::SqrtOp>>(
-      b.getContext(), strip);
+  patterns.add<ReadStrip, WriteStrip, GeneratePhilox, Compare, Select,
+               IndexRamp<arith::IndexCastOp>, IndexRamp<arith::IndexCastUIOp>,
+               Apply<arith::AddIOp>, Apply<arith::SubIOp>, Apply<arith::MulIOp>,
+               Apply<arith::AndIOp>, Apply<arith::XOrIOp>,
+               Apply<arith::ShRSIOp>, Apply<arith::ShLIOp>,
+               Apply<arith::SIToFPOp>, Apply<arith::AddFOp>,
+               Apply<arith::SubFOp>, Apply<arith::MulFOp>, Apply<arith::DivFOp>,
+               Apply<arith::NegFOp>, Apply<arith::ExtFOp>,
+               Apply<arith::TruncFOp>, Apply<math::AbsFOp>, Apply<math::ExpOp>,
+               Apply<math::Exp2Op>, Apply<math::LogOp>, Apply<math::Log2Op>,
+               Apply<math::SqrtOp>>(b.getContext(), strip);
   patterns.add<Reduce<arith::AddFOp>, Reduce<arith::MaxNumFOp>>(
       b.getContext(), strip, 2);
   patterns.add<MergeMoments, AdjustMember>(b.getContext(), strip);
   if (failed(applyFullConversion(stripLoop.getOperation(), target, std::move(patterns))))
     return failure();
+  bool erased;
+  do {
+    erased = false;
+    for (Operation &dead :
+         llvm::make_early_inc_range(stripLoop.getBody()->without_terminator())) {
+      if (isOpTriviallyDead(&dead)) {
+        b.eraseOp(&dead);
+        erased = true;
+      }
+    }
+  } while (erased);
   if (cacheAccess(loop) == CacheAccess::PublishExp) {
     b.setInsertionPointAfter(stripLoop);
     b.create<FenceOp>(loc, FenceScope::Compute);
