@@ -1,3 +1,4 @@
+#include "intentdsl/levels/execution/block/ir/OwnerStrip.h"
 #include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/Supply.h"
@@ -918,12 +919,490 @@ struct PromoteLocalRowCompact : OpRewritePattern<scf::ForOp> {
   int64_t alignment;
   mutable unsigned compactId = 0;
 };
+
+bool isReadOnlyIndependentView(func::FuncOp fn, BlockArgument base) {
+  if (!hasIndependentView(fn, base))
+    return false;
+  for (Operation *user : base.getUsers()) {
+    if (isa<memref::LoadOp>(user))
+      continue;
+    StringRef name = user->getName().getStringRef();
+    if (name == "block.owner_space" || name == "block.slice_read" ||
+        name == "block.lane_splat")
+      continue;
+    if (auto addr = dyn_cast<LinearAddressOp>(user)) {
+      bool writeUse = false;
+      for (Operation *u2 : addr->getUsers()) {
+        if (auto tr = dyn_cast<TransferOp>(u2))
+          writeUse |= tr.getDestination() == addr.getAddress();
+        else if (auto str = dyn_cast<StridedTransferOp>(u2))
+          writeUse |= str.getDestination() == addr.getAddress();
+        else if (!isa<LoadElementOp>(u2))
+          writeUse = true;
+      }
+      if (!writeUse)
+        continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+bool isLinearLoopIv(Value expr, Value iv) {
+  if (expr == iv)
+    return true;
+  if (auto add = expr.getDefiningOp<arith::AddIOp>())
+    return (add.getLhs() == iv && matchPattern(add.getRhs(), m_Zero())) ||
+           (add.getRhs() == iv && matchPattern(add.getLhs(), m_Zero()));
+  return false;
+}
+
+bool isLoopRemConst(Value expr, Value iv, int64_t width) {
+  if (auto rem = expr.getDefiningOp<arith::RemUIOp>())
+    return isLinearLoopIv(rem.getLhs(), iv) &&
+           getConstantIntValue(rem.getRhs()) == width;
+  if (auto rem = expr.getDefiningOp<arith::RemSIOp>())
+    return isLinearLoopIv(rem.getLhs(), iv) &&
+           getConstantIntValue(rem.getRhs()) == width;
+  if (llvm::isPowerOf2_64(uint64_t(width)))
+    if (auto mask = expr.getDefiningOp<arith::AndIOp>())
+      return isLinearLoopIv(mask.getLhs(), iv) &&
+             getConstantIntValue(mask.getRhs()) == width - 1;
+  return false;
+}
+
+bool isLoopDivConst(Value expr, Value iv, int64_t width) {
+  if (auto div = expr.getDefiningOp<arith::DivUIOp>())
+    return isLinearLoopIv(div.getLhs(), iv) &&
+           getConstantIntValue(div.getRhs()) == width;
+  if (auto div = expr.getDefiningOp<arith::DivSIOp>())
+    return isLinearLoopIv(div.getLhs(), iv) &&
+           getConstantIntValue(div.getRhs()) == width;
+  if (llvm::isPowerOf2_64(uint64_t(width)))
+    if (auto shr = expr.getDefiningOp<arith::ShRUIOp>())
+      return isLinearLoopIv(shr.getLhs(), iv) &&
+             getConstantIntValue(shr.getRhs()) ==
+                 int64_t(llvm::Log2_64(uint64_t(width)));
+  return false;
+}
+
+struct StageTiledScalarRead : OpRewritePattern<memref::LoadOp> {
+  StageTiledScalarRead(Block &owners, Operation *anchor, LocalMemory &memory,
+                       int64_t &remaining, int64_t alignment)
+      : OpRewritePattern(anchor->getContext()), owners(owners), anchor(anchor),
+        memory(memory), remaining(remaining), alignment(alignment) {}
+
+  LogicalResult matchAndRewrite(memref::LoadOp read,
+                                PatternRewriter &b) const override {
+    auto loop = dyn_cast<scf::ForOp>(read->getParentOp());
+    if (!loop || loop->getBlock() != &owners ||
+        loop->hasAttr("dsa.vector_stream") ||
+        loop->hasAttr("dsa.stream_tile") || !read.getType().isIntOrFloat() ||
+        !matchPattern(loop.getLowerBound(), m_Zero()) ||
+        !matchPattern(loop.getStep(), m_One()))
+      return failure();
+    auto tripOpt = getConstantIntValue(loop.getUpperBound());
+    if (!tripOpt || *tripOpt <= 1)
+      return failure();
+    int64_t trip = *tripOpt;
+
+    auto fn = read->getParentOfType<func::FuncOp>();
+    auto base = dyn_cast<BlockArgument>(read.getMemref());
+    if (!base || base.getOwner() != &fn.front() ||
+        !isReadOnlyIndependentView(fn, base))
+      return failure();
+    unsigned slot = base.getArgNumber();
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.shape");
+    auto strides =
+        fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.strides");
+    auto coords = read.getIndices();
+    size_t rank = coords.size();
+    if (!shape || !strides || rank < 2 || shape.size() != rank ||
+        strides.size() != rank || strides[rank - 1] != 1)
+      return failure();
+    int64_t width = shape[rank - 1];
+    if (width <= 0 || trip % width != 0)
+      return failure();
+    int64_t height = trip / width;
+    if (height < 2)
+      return failure();
+
+    Value iv = loop.getInductionVar();
+    if (!isLoopRemConst(coords[rank - 1], iv, width))
+      return failure();
+    std::optional<size_t> outerAxis;
+    for (size_t d = 0; d + 1 < rank; ++d) {
+      if (loop.isDefinedOutsideOfLoop(coords[d]))
+        continue;
+      if (outerAxis || !isLoopDivConst(coords[d], iv, width))
+        return failure();
+      outerAxis = d;
+    }
+    if (!outerAxis || height > shape[*outerAxis] ||
+        strides[*outerAxis] < width)
+      return failure();
+
+    Type type = read.getType();
+    int64_t elemBytes = type.getIntOrFloatBitWidth() / 8;
+    if (elemBytes <= 0 ||
+        uint64_t(strides[*outerAxis]) >
+            uint64_t(INT32_MAX) / uint64_t(elemBytes) ||
+        trip > remaining / elemBytes || trip * elemBytes < alignment)
+      return failure();
+    int64_t paddedTrip = llvm::alignTo(trip, int64_t(64));
+    int64_t bytes = llvm::alignTo(paddedTrip * elemBytes, alignment);
+    if (bytes > remaining)
+      return failure();
+
+    SmallVector<memref::LoadOp, 2> uses;
+    for (Operation &op : loop.getBody()->without_terminator())
+      if (auto other = dyn_cast<memref::LoadOp>(op);
+          other && other.getMemref() == base && other.getIndices() == coords)
+        uses.push_back(other);
+    if (uses.empty())
+      return failure();
+
+    remaining -= bytes;
+    Location loc = read.getLoc();
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPoint(anchor);
+    memory.privateBuffer("tiled_read_" + std::to_string(tiledId++), type,
+                         paddedTrip);
+    auto localType = MemRefType::get({paddedTrip}, type, AffineMap{},
+                                     b.getStringAttr("private"));
+    Value local = b.create<LocalAllocOp>(loc, localType, paddedTrip);
+
+    b.setInsertionPoint(loop);
+    auto number = [&](int64_t v) -> Value {
+      return b.create<arith::ConstantIntOp>(loc, v, 64);
+    };
+    auto toI64 = [&](Value v) -> Value {
+      return b.create<arith::IndexCastOp>(loc, b.getI64Type(), v);
+    };
+    if (paddedTrip > trip && isa<FloatType>(type)) {
+      Value zeroElem = b.create<arith::ConstantOp>(loc, b.getZeroAttr(type));
+      b.create<LocalFillOp>(loc, local, number(paddedTrip), zeroElem);
+      b.create<FenceOp>(loc, FenceScope::Compute);
+    }
+    SmallVector<Value> startCoords, strideVals;
+    Value zero64 = number(0);
+    for (size_t d = 0; d < rank; ++d) {
+      startCoords.push_back(
+          (d == *outerAxis || d == rank - 1) ? zero64 : toI64(coords[d]));
+      strideVals.push_back(number(strides[d]));
+    }
+    auto extType = MemRefType::get({ShapedType::kDynamic}, type, AffineMap{},
+                                   b.getStringAttr("external"));
+    Value src = b.create<LinearAddressOp>(loc, extType, base, startCoords,
+                                          strideVals);
+    b.create<StridedTransferOp>(loc, local, src, number(width), number(width),
+                                number(strides[*outerAxis]),
+                                number(height - 1), false);
+    b.create<FenceOp>(loc, FenceScope::Transfer);
+
+    SmallVector<Operation *, 4> maybeDead;
+    auto recordDead = [&](Value v) {
+      if (Operation *def = v.getDefiningOp();
+          def && def->getBlock() == loop.getBody()) {
+        maybeDead.push_back(def);
+        for (Value opnd : def->getOperands())
+          if (Operation *sub = opnd.getDefiningOp();
+              sub && sub->getBlock() == loop.getBody())
+            maybeDead.push_back(sub);
+      }
+    };
+    recordDead(coords[rank - 1]);
+    recordDead(coords[*outerAxis]);
+
+    for (memref::LoadOp ld : uses) {
+      b.setInsertionPoint(ld);
+      Value lane = b.create<arith::IndexCastOp>(loc, b.getI64Type(), iv);
+      b.replaceOpWithNewOp<LoadElementOp>(ld, type, local, lane);
+    }
+    for (Operation *dead : maybeDead)
+      if (dead && dead->use_empty() && isMemoryEffectFree(dead))
+        b.eraseOp(dead);
+    return success();
+  }
+
+  Block &owners;
+  Operation *anchor;
+  LocalMemory &memory;
+  int64_t &remaining;
+  int64_t alignment;
+  mutable unsigned tiledId = 0;
+};
+
+struct StageDynamicStripScalarRead : OpRewritePattern<memref::LoadOp> {
+  StageDynamicStripScalarRead(Block &owners, Operation *anchor,
+                              LocalMemory &memory, int64_t &remaining,
+                              int64_t alignment)
+      : OpRewritePattern(anchor->getContext()), owners(owners), anchor(anchor),
+        memory(memory), remaining(remaining), alignment(alignment) {}
+
+  LogicalResult matchAndRewrite(memref::LoadOp read,
+                                PatternRewriter &b) const override {
+    auto loop = dyn_cast<scf::ForOp>(read->getParentOp());
+    if (!loop || loop->getBlock() != &owners ||
+        loop->hasAttr("dsa.vector_stream") ||
+        loop->hasAttr("dsa.stream_tile") || !read.getType().isIntOrFloat() ||
+        !matchPattern(loop.getLowerBound(), m_Zero()) ||
+        !matchPattern(loop.getStep(), m_One()) ||
+        getConstantIntValue(loop.getUpperBound()).has_value())
+      return failure();
+
+    auto fn = read->getParentOfType<func::FuncOp>();
+    auto base = dyn_cast<BlockArgument>(read.getMemref());
+    if (!base || base.getOwner() != &fn.front() ||
+        !isReadOnlyIndependentView(fn, base))
+      return failure();
+    unsigned slot = base.getArgNumber();
+    auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.shape");
+    auto strides =
+        fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.strides");
+    auto coords = read.getIndices();
+    size_t rank = coords.size();
+    if (!shape || !strides || rank < 1 || shape.size() != rank ||
+        strides.size() != rank || strides[rank - 1] != 1 ||
+        shape[rank - 1] <= 0)
+      return failure();
+    for (size_t d = 0; d + 1 < rank; ++d)
+      if (!loop.isDefinedOutsideOfLoop(coords[d]))
+        return failure();
+
+    Value iv = loop.getInductionVar();
+    Value baseOffset;
+    if (coords[rank - 1] != iv) {
+      auto add = coords[rank - 1].getDefiningOp<arith::AddIOp>();
+      if (!add)
+        return failure();
+      if (add.getLhs() == iv && loop.isDefinedOutsideOfLoop(add.getRhs()))
+        baseOffset = add.getRhs();
+      else if (add.getRhs() == iv && loop.isDefinedOutsideOfLoop(add.getLhs()))
+        baseOffset = add.getLhs();
+      else
+        return failure();
+    }
+
+    Type type = read.getType();
+    int64_t elemBytes = type.getIntOrFloatBitWidth() / 8;
+    constexpr int64_t chunkElems = 256;
+    if (elemBytes <= 0 || chunkElems > remaining / elemBytes)
+      return failure();
+    int64_t bytes = llvm::alignTo(chunkElems * elemBytes, alignment);
+    if (bytes > remaining)
+      return failure();
+
+    SmallVector<memref::LoadOp, 2> uses;
+    for (Operation &op : loop.getBody()->without_terminator())
+      if (auto other = dyn_cast<memref::LoadOp>(op);
+          other && other.getMemref() == base && other.getIndices() == coords)
+        uses.push_back(other);
+    if (uses.empty())
+      return failure();
+
+    remaining -= bytes;
+    Location loc = read.getLoc();
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPoint(anchor);
+    memory.privateBuffer("dynamic_read_" + std::to_string(stripId++), type,
+                         chunkElems);
+    auto localType = MemRefType::get({chunkElems}, type, AffineMap{},
+                                     b.getStringAttr("private"));
+    Value local = b.create<LocalAllocOp>(loc, localType, chunkElems);
+
+    b.setInsertionPoint(uses.front());
+    Type i64 = b.getI64Type();
+    Value iv64 = b.create<arith::IndexCastOp>(loc, i64, iv);
+    Value ub64 = b.create<arith::IndexCastOp>(loc, i64, loop.getUpperBound());
+    Value mask = b.create<arith::ConstantIntOp>(loc, chunkElems - 1, 64);
+    Value zero64 = b.create<arith::ConstantIntOp>(loc, 0, 64);
+    Value remSlot = b.create<arith::AndIOp>(loc, iv64, mask);
+    Value isStart = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                            remSlot, zero64);
+    auto extType = MemRefType::get({ShapedType::kDynamic}, type, AffineMap{},
+                                   b.getStringAttr("external"));
+    b.create<scf::IfOp>(loc, isStart, [&](OpBuilder &thenB, Location loc) {
+      Value left = thenB.create<arith::SubIOp>(loc, ub64, iv64);
+      Value chunkVal = thenB.create<arith::ConstantIntOp>(loc, chunkElems, 64);
+      Value cnt = thenB.create<arith::MinUIOp>(loc, left, chunkVal);
+      Value startOff =
+          baseOffset
+              ? thenB
+                    .create<arith::AddIOp>(
+                        loc,
+                        thenB.create<arith::IndexCastOp>(loc, i64, baseOffset),
+                        iv64)
+                    .getResult()
+              : iv64;
+      SmallVector<Value> addrCoords, strideVals;
+      for (size_t d = 0; d + 1 < rank; ++d) {
+        addrCoords.push_back(
+            thenB.create<arith::IndexCastOp>(loc, i64, coords[d]));
+        strideVals.push_back(
+            thenB.create<arith::ConstantIntOp>(loc, strides[d], 64));
+      }
+      addrCoords.push_back(startOff);
+      strideVals.push_back(thenB.create<arith::ConstantIntOp>(loc, 1, 64));
+      Value src = thenB.create<LinearAddressOp>(loc, extType, base, addrCoords,
+                                                strideVals);
+      thenB.create<TransferOp>(loc, local, src, cnt, false);
+      thenB.create<FenceOp>(loc, FenceScope::Transfer);
+      thenB.create<scf::YieldOp>(loc);
+    });
+
+    Operation *deadCoordOp = coords[rank - 1].getDefiningOp();
+    for (memref::LoadOp ld : uses) {
+      b.setInsertionPoint(ld);
+      b.replaceOpWithNewOp<LoadElementOp>(ld, type, local, remSlot);
+    }
+    if (deadCoordOp && deadCoordOp->getBlock() == loop.getBody() &&
+        deadCoordOp->use_empty() && isMemoryEffectFree(deadCoordOp))
+      b.eraseOp(deadCoordOp);
+    return success();
+  }
+
+  Block &owners;
+  Operation *anchor;
+  LocalMemory &memory;
+  int64_t &remaining;
+  int64_t alignment;
+  mutable unsigned stripId = 0;
+};
+
+struct PromoteLocalMoments : OpRewritePattern<scf::ForOp> {
+  PromoteLocalMoments(Block &owners, Operation *anchor, LocalMemory &memory,
+                      int64_t &remaining, int64_t alignment)
+      : OpRewritePattern(anchor->getContext()), owners(owners), anchor(anchor),
+        memory(memory), remaining(remaining), alignment(alignment) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &b) const override {
+    if (loop->getBlock() != &owners || !loop->hasAttr("block.moments") ||
+        loop->hasAttr("dsa.vector_stream") ||
+        loop->hasAttr("dsa.stream_tile") || loop.getNumResults() != 3 ||
+        !loop.getResult(0).getType().isInteger(32) ||
+        !loop.getResult(1).getType().isF32() ||
+        !loop.getResult(2).getType().isF32() ||
+        !matchPattern(loop.getLowerBound(), m_Zero()) ||
+        !matchPattern(loop.getStep(), m_One()) ||
+        !matchPattern(loop.getInitArgs()[0], m_Zero()) ||
+        !matchPattern(loop.getInitArgs()[1], m_PosZeroFloat()) ||
+        !matchPattern(loop.getInitArgs()[2], m_PosZeroFloat()))
+      return failure();
+    auto tripOpt = getConstantIntValue(loop.getUpperBound());
+    if (!tripOpt || *tripOpt < 64)
+      return failure();
+    int64_t trip = *tripOpt;
+    int64_t paddedTrip = llvm::alignTo(trip, int64_t(64));
+
+    Value sample = block::momentSample(*loop.getBody());
+    auto terms = block::momentTerms(loop);
+    if (!sample || terms.empty())
+      return failure();
+
+    arith::ExtFOp momentExt = sample.getDefiningOp<arith::ExtFOp>();
+    LoadElementOp loadOp =
+        momentExt ? momentExt.getIn().getDefiningOp<LoadElementOp>()
+                  : sample.getDefiningOp<LoadElementOp>();
+    if (!loadOp || loadOp->getBlock() != loop.getBody())
+      return failure();
+    auto laneCast = loadOp.getIndex().getDefiningOp<arith::IndexCastOp>();
+    if (!laneCast || laneCast.getIn() != loop.getInductionVar())
+      return failure();
+    auto localAlloc = loadOp->getOperand(0).getDefiningOp<LocalAllocOp>();
+    if (!localAlloc ||
+        !loop.isDefinedOutsideOfLoop(localAlloc.getResult()) ||
+        int64_t(localAlloc.getElements()) < paddedTrip)
+      return failure();
+    Type elemTy = loadOp.getType();
+    if (momentExt) {
+      if (!(elemTy.isF16() || elemTy.isBF16()) ||
+          !momentExt.getType().isF32() || !loadOp.getValue().hasOneUse())
+        return failure();
+    } else if (!elemTy.isF32()) {
+      return failure();
+    }
+    if (!llvm::all_of(loop.getBody()->without_terminator(),
+                      [&](Operation &op) {
+                        return &op == loadOp.getOperation() ||
+                               llvm::is_contained(terms, &op) ||
+                               isMemoryEffectFree(&op);
+                      }))
+      return failure();
+
+    int64_t samplesBytes =
+        elemTy.isF32() ? 0 : llvm::alignTo(paddedTrip * 4, alignment);
+    int64_t scratchBytes = llvm::alignTo(2 * paddedTrip * 4, alignment);
+    if (samplesBytes + scratchBytes > remaining)
+      return failure();
+    remaining -= (samplesBytes + scratchBytes);
+
+    unsigned curId = momentId++;
+    Location loc = loop.getLoc();
+    Type f32 = b.getF32Type();
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPoint(anchor);
+    Value samplesF32;
+    if (!elemTy.isF32()) {
+      memory.privateBuffer("tiled_moment_samples_" + std::to_string(curId), f32,
+                           paddedTrip);
+      samplesF32 = b.create<LocalAllocOp>(
+          loc,
+          MemRefType::get({paddedTrip}, f32, AffineMap{},
+                          b.getStringAttr("private")),
+          paddedTrip);
+    }
+    memory.privateBuffer("tiled_moment_scratch_" + std::to_string(curId), f32,
+                         2 * paddedTrip);
+    Value momentScratch = b.create<LocalAllocOp>(
+        loc,
+        MemRefType::get({2 * paddedTrip}, f32, AffineMap{},
+                        b.getStringAttr("private")),
+        2 * paddedTrip);
+
+    b.setInsertionPoint(loop);
+    auto number = [&](int64_t v) -> Value {
+      return b.create<arith::ConstantIntOp>(loc, v, 64);
+    };
+    Value f32Input = localAlloc.getResult();
+    if (!elemTy.isF32()) {
+      emitLocalMap(b, *momentExt, samplesF32, number(paddedTrip), true,
+                   ValueRange{f32Input});
+      b.create<FenceOp>(loc, FenceScope::Compute);
+      f32Input = samplesF32;
+    }
+    auto summaryType =
+        b.getTupleType({b.getI32Type(), b.getF32Type(), b.getF32Type()});
+    Value summary = b.create<MomentStripOp>(loc, summaryType, f32Input,
+                                            momentScratch, number(trip));
+    b.create<FenceOp>(loc, FenceScope::Compute);
+    SmallVector<Value, 3> fields;
+    for (auto [pos, resTy] : llvm::enumerate(loop.getResultTypes()))
+      fields.push_back(b.create<MomentFieldOp>(loc, resTy, summary,
+                                               b.getI64IntegerAttr(pos)));
+    b.replaceOp(loop, fields);
+    return success();
+  }
+
+  Block &owners;
+  Operation *anchor;
+  LocalMemory &memory;
+  int64_t &remaining;
+  int64_t alignment;
+  mutable unsigned momentId = 0;
+};
 } // namespace
 
 void addScalarRowStripPatterns(mlir::RewritePatternSet &patterns, mlir::scf::ForOp jobs,
                                mlir::Value row, int64_t rows, LocalMemory &memory,
                                int64_t &remaining, int64_t alignment) {
   patterns.add<StageRepeatedRowRead>(jobs, memory, remaining, alignment);
+  patterns.add<StageTiledScalarRead>(*jobs.getBody(), jobs.getOperation(),
+                                     memory, remaining, alignment);
+  patterns.add<StageDynamicStripScalarRead>(*jobs.getBody(),
+                                            jobs.getOperation(), memory,
+                                            remaining, alignment);
   patterns.add<PublishOwnerRow>(jobs, row, rows, memory, remaining, alignment);
 }
 
@@ -936,6 +1415,8 @@ void promoteLocalRowScans(mlir::scf::ForOp jobs, mlir::Value row, int64_t rows,
                                           numerical);
   patterns.add<PromoteLocalRowCompact>(jobs, row, rows, memory, remaining,
                                        alignment);
+  patterns.add<PromoteLocalMoments>(*jobs.getBody(), jobs.getOperation(),
+                                    memory, remaining, alignment);
   walkAndApplyPatterns(jobs, FrozenRewritePatternSet(std::move(patterns)));
 }
 
@@ -967,7 +1448,16 @@ LogicalResult stagePairedStripWrites(func::FuncOp fn, Operation &space,
   // declared in bang_device_functions_decls.h.
   patterns.add<PublishPairedStrips>(space.getRegion(0).front(), axes, extents, anchor,
                                     memory, remaining, caps.alignment);
+  patterns.add<StageTiledScalarRead>(space.getRegion(0).front(), anchor, memory,
+                                     remaining, caps.alignment);
+  patterns.add<StageDynamicStripScalarRead>(space.getRegion(0).front(), anchor,
+                                            memory, remaining, caps.alignment);
   walkAndApplyPatterns(&space, FrozenRewritePatternSet(std::move(patterns)));
+  RewritePatternSet momentPatterns(fn.getContext());
+  momentPatterns.add<PromoteLocalMoments>(space.getRegion(0).front(), anchor,
+                                          memory, remaining, caps.alignment);
+  walkAndApplyPatterns(&space,
+                       FrozenRewritePatternSet(std::move(momentPatterns)));
   return remaining == before ? success() : memory.bind(fn, true);
 }
 } // namespace intentdsl::dsa

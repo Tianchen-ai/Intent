@@ -4,7 +4,9 @@
 #include "Plan.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 
 using namespace mlir;
 using namespace compilerinfra;
@@ -232,14 +234,113 @@ LogicalResult memberStorage(func::FuncOp fn, const TargetProfile &p,
   if (status.wasInterrupted())
     return space.emitError(
         "member state exceeds local capacity or disagrees with placement");
+  int64_t budget = std::min(caps->budget, caps->capacity);
+  int64_t scratchElems = 0;
+  space.walk([&](Operation *op) {
+    if (op->getNumResults() != 1 ||
+        !isa<RankedTensorType>(op->getResult(0).getType()))
+      return;
+    int64_t tiles = f32ScratchTilesFor(*op, *caps, p);
+    if (!tiles)
+      return;
+    int64_t k = kir::memberExtent(fn, op->getResult(0), "block.shape");
+    if (k > 0)
+      scratchElems = std::max<int64_t>(
+          scratchElems,
+          tiles * llvm::alignTo(std::max<int64_t>(64, k), int64_t(64)));
+  });
+  int64_t scratchBytes =
+      scratchElems ? llvm::alignTo(scratchElems * 4, alignment) : 0;
+  if (peak + scratchBytes > budget) {
+    scratchElems = 0;
+    scratchBytes = 0;
+  }
+
+  int64_t accumLanes = 0;
+  if (caps->asynchronous) {
+    space.walk([&](scf::ForOp loop) {
+      if (!loop->hasAttr("kir.reassociate") || loop.getNumResults() != 1 ||
+          !matchPattern(loop.getLowerBound(), m_Zero()) ||
+          !matchPattern(loop.getStep(), m_One()))
+        return;
+      auto resTy = dyn_cast<RankedTensorType>(loop.getResult(0).getType());
+      if (!resTy || !resTy.getElementType().isF32())
+        return;
+      int64_t width = kir::memberExtent(fn, loop.getResult(0), "block.shape");
+      if (width < 32 || width % 32 != 0)
+        return;
+      auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+      auto addOp = yield.getOperand(0).getDefiningOp<arith::AddFOp>();
+      if (!addOp || addOp->getBlock() != loop.getBody() || !addOp->hasOneUse())
+        return;
+      Value iterArg = loop.getRegionIterArgs()[0];
+      if (!iterArg.hasOneUse())
+        return;
+      Value other = addOp.getLhs() == iterArg   ? addOp.getRhs()
+                    : addOp.getRhs() == iterArg ? addOp.getLhs()
+                                                : Value{};
+      Operation *slice = other ? other.getDefiningOp() : nullptr;
+      if (!slice || slice->getName().getStringRef() != "block.slice_read" ||
+          slice->getBlock() != loop.getBody() || !slice->hasOneUse() ||
+          slice->hasAttr("dsa.stream"))
+        return;
+      auto viewArg = dyn_cast<BlockArgument>(slice->getOperand(0));
+      if (!viewArg || viewArg.getOwner() != &fn.front() ||
+          !cast<MemRefType>(viewArg.getType()).getElementType().isF32())
+        return;
+      auto axisAttr = slice->getAttrOfType<IntegerAttr>("axis");
+      auto strides = fn.getArgAttrOfType<DenseI64ArrayAttr>(
+          viewArg.getArgNumber(), "block.strides");
+      if (!axisAttr || !strides ||
+          axisAttr.getInt() != int64_t(strides.size()) - 1 ||
+          strides[axisAttr.getInt()] != 1)
+        return;
+      for (Operation &bodyOp : loop.getBody()->without_terminator()) {
+        if (&bodyOp == slice || &bodyOp == addOp.getOperation())
+          continue;
+        if (bodyOp.getNumRegions() != 0 ||
+            llvm::any_of(bodyOp.getOperandTypes(),
+                         llvm::IsaPred<RankedTensorType>) ||
+            llvm::any_of(bodyOp.getResultTypes(),
+                         llvm::IsaPred<RankedTensorType>) ||
+            (!isMemoryEffectFree(&bodyOp) && !isa<memref::LoadOp>(bodyOp)))
+          return;
+      }
+      accumLanes = std::max(accumLanes, width);
+    });
+  }
+  int64_t accumBytes =
+      accumLanes ? llvm::alignTo(16 * accumLanes * 4, alignment) +
+                       llvm::alignTo(accumLanes * 4, alignment)
+                 : 0;
+  if (peak + scratchBytes + accumBytes > budget) {
+    accumLanes = 0;
+    accumBytes = 0;
+  }
+
   if (required) {
-    *required = peak;
+    *required = peak + scratchBytes + accumBytes;
     return success();
   }
   auto size = b.getI64IntegerAttr(peak);
-  if (assign)
+  auto expectedScratch =
+      scratchElems ? b.getI64IntegerAttr(scratchElems) : IntegerAttr{};
+  auto expectedAccum =
+      accumLanes ? b.getI64IntegerAttr(accumLanes) : IntegerAttr{};
+  if (assign) {
     space.setAttr("dsa.member_bytes", size);
-  return success(space.getAttr("dsa.member_bytes") == size);
+    if (expectedScratch)
+      space.setAttr("dsa.member_scratch", expectedScratch);
+    else
+      space.removeAttr("dsa.member_scratch");
+    if (expectedAccum)
+      space.setAttr("dsa.async_accum_lanes", expectedAccum);
+    else
+      space.removeAttr("dsa.async_accum_lanes");
+  }
+  return success(space.getAttr("dsa.member_bytes") == size &&
+                 space.getAttr("dsa.member_scratch") == expectedScratch &&
+                 space.getAttr("dsa.async_accum_lanes") == expectedAccum);
 }
 
 int64_t privateBytes(func::FuncOp fn, const TargetProfile &p) {

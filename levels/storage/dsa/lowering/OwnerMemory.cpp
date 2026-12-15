@@ -57,6 +57,12 @@ LogicalResult ownerMemory(LocalMemory &b, func::FuncOp fn,
   auto memberBytes = extent(s, "dsa.member_bytes");
   if (memberBytes)
     b.privateBuffer("members", b.getI8Type(), memberBytes);
+  if (auto scratchElems = extent(s, "dsa.member_scratch"))
+    b.privateBuffer("member_scratch", f32, scratchElems);
+  if (auto accumLanes = extent(s, "dsa.async_accum_lanes")) {
+    b.privateBuffer("accum_stage", f32, 16 * accumLanes);
+    b.privateBuffer("accum_partial", f32, accumLanes);
+  }
   auto panel = s.getAttrOfType<DenseI64ArrayAttr>("dsa.panel_scratch");
   if (panel) {
     auto t = s.getAttrOfType<TypeAttr>("dsa.panel_element").getValue();

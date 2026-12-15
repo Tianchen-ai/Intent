@@ -86,19 +86,6 @@ bool canStepVectorize(Operation &op, const llvm::DenseSet<Value> &scalars) {
   return false;
 }
 
-int64_t f32ScratchTilesFor(Operation &op, const LocalSupply &caps,
-                           const compilerinfra::TargetProfile &profile) {
-  if (isa<math::ExpOp, math::Exp2Op, math::LogOp, arith::MinimumFOp>(op))
-    return 1;
-  if (isa<math::SqrtOp, arith::DivFOp>(op)) {
-    if (caps.approxScratch)
-      if (auto bytes = caps.approxScratch(&op, profile))
-        return llvm::divideCeil(*bytes, int64_t(sizeof(float)));
-    return 6;
-  }
-  return 0;
-}
-
 std::pair<Value, Value> divModConst(OpBuilder &at, Location loc, Value x,
                                     int64_t d) {
   Value zero = at.create<arith::ConstantIntOp>(loc, 0, 64);

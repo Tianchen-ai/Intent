@@ -5,7 +5,8 @@ from compilerinfra import Compiler
 from conftest import resolve_compiler_library
 import intentdsl as I
 from examples.elementwise.ops import transpose
-from examples.indexing.ops import cumsum, embedding, nonzero
+from examples.indexing.ops import cumsum, embedding, embedding_bag_rows, nonzero
+from examples.reductions.ops import batch_norm_training
 
 
 @I.kernel
@@ -27,6 +28,9 @@ def _nonzero_i32(
 def _mlu370_options(shapes, **extra):
     args = []
     for shape in shapes:
+        if shape is None:
+            args.append(None)
+            continue
         strides = [1] * len(shape)
         for i in range(len(shape) - 2, -1, -1):
             strides[i] = strides[i + 1] * shape[i + 1]
@@ -139,5 +143,69 @@ def test_tiled_transpose_and_batched_indexed_gather():
             s_pkg = json.loads(s_cc.compile(small_ir, exit="bangc"))
         assert "gather_ids" not in s_dsa
         assert s_pkg["grid"] == [7, 1, 1]
+
+
+def test_tiled_moments_and_async_bag_accumulation():
+    with Compiler(resolve_compiler_library()) as base:
+        for b_dim, c_dim, s_dim, dt in [
+            (4, 16, 128, I.f16),
+            (3, 19, 65, I.bf16),
+            (5, 7, 64, I.f32),
+        ]:
+            bn_ir = I.canonical_ir(
+                batch_norm_training,
+                dimensions={"B": b_dim, "C": c_dim, "S": s_dim, "Element": dt},
+            )
+            bn_opts = _mlu370_options(
+                [
+                    (b_dim, c_dim, s_dim),
+                    (c_dim,),
+                    (c_dim,),
+                    (c_dim,),
+                    (c_dim,),
+                    (b_dim, c_dim, s_dim),
+                    (c_dim,),
+                    (c_dim,),
+                    None,
+                    None,
+                ]
+            )
+            with base.derive({"exits": {"bangc": {"options": bn_opts}}}) as bn_cc:
+                bn_dsa = bn_cc.compile(
+                    bn_ir, exit="bangc", through="dsa@supplied", text=True
+                ).decode()
+                bn_pkg = json.loads(bn_cc.compile(bn_ir, exit="bangc"))
+            assert "dsa.strided_transfer" in bn_dsa
+            assert "dsa.moment_strip" in bn_dsa
+            assert "welford_row(" in bn_pkg["source"]
+
+        eb_ir = I.canonical_ir(
+            embedding_bag_rows,
+            dimensions={"V": 32768, "D": 256, "T": 65536, "O": 4097, "B": 4096},
+        )
+        eb_shapes = [(32768, 256), (65536,), (4097,), (4096, 256)]
+        fast_opts = _mlu370_options(eb_shapes, fpmath_mode="fast")
+        with base.derive({"exits": {"bangc": {"options": fast_opts}}}) as fast_cc:
+            fast_dsa = fast_cc.compile(
+                eb_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            fast_pkg = json.loads(fast_cc.compile(eb_ir, exit="bangc"))
+        assert "dynamic_read_0" in fast_dsa
+        assert "accum_stage" in fast_dsa
+        assert "dsa.column_sum" in fast_dsa
+        assert "__memcpy_async(" in fast_pkg["source"]
+        assert "reciprocal_product(" in fast_pkg["source"]
+
+        strict_opts = _mlu370_options(eb_shapes)
+        with base.derive({"exits": {"bangc": {"options": strict_opts}}}) as strict_cc:
+            strict_dsa = strict_cc.compile(
+                eb_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            strict_pkg = json.loads(strict_cc.compile(eb_ir, exit="bangc"))
+        assert "dynamic_read_0" in strict_dsa
+        assert "accum_stage" in strict_dsa
+        assert "dsa.column_sum" in strict_dsa
+        assert "certified_div_rn(" in strict_pkg["source"]
+
 
 

@@ -16,8 +16,12 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
   }
   auto streamBytes = space.getAttrOfType<IntegerAttr>("dsa.stream_bytes");
   auto memberBytes = space.getAttrOfType<IntegerAttr>("dsa.member_bytes");
+  auto memberScratch = space.getAttrOfType<IntegerAttr>("dsa.member_scratch");
+  auto asyncAccum = space.getAttrOfType<IntegerAttr>("dsa.async_accum_lanes");
   int64_t available = budget - (streamBytes ? streamBytes.getInt() : 0) -
-                      (memberBytes ? memberBytes.getInt() : 0);
+                      (memberBytes ? memberBytes.getInt() : 0) -
+                      (memberScratch ? memberScratch.getInt() * 4 : 0) -
+                      (asyncAccum ? asyncAccum.getInt() * 17 * 4 : 0);
   llvm::SmallDenseSet<Operation *> deferred;
   int64_t scratch = 0;
   for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
@@ -146,8 +150,7 @@ mlir::LogicalResult ownerVectors(mlir::func::FuncOp fn, bool assign,
     if (name == "slice_read" && op->hasAttr("dsa.stream"))
       mode = MemberMode::StreamView;
     if (name == "lane_splat" && op->getResult(0).hasOneUse() &&
-        (*op->getResult(0).getUsers().begin())->getName().getStringRef() ==
-            "arith.mulf" &&
+        isa<arith::MulFOp, arith::DivFOp>(*op->getResult(0).getUsers().begin()) &&
         intentdsl::kir::memberExtent(fn, op->getResult(0), "block.shape") %
                 32 ==
             0)

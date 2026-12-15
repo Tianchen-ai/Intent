@@ -10,6 +10,8 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -68,6 +70,7 @@ bool hasMembers(Operation *op) {
 struct Placement {
   func::FuncOp fn;
   Value members, scratch, scalar, slab, stream, deferred;
+  Value memberScratch, accumStage, accumPartial;
   DenseMap<Value, Value> privateRows;
   DenseMap<Operation *, Value> transferred;
   DenseMap<Operation *, SmallVector<int64_t>> widths;
@@ -224,19 +227,29 @@ struct MapFragment : PlacedPattern<Map> {
       slot = p.slot(b, op);
     }
     SmallVector<Value> inputs(args.getOperands());
-    if constexpr (std::is_same_v<Map, arith::MulFOp>) {
+    if constexpr (std::is_same_v<Map, arith::MulFOp> ||
+                  std::is_same_v<Map, arith::DivFOp>) {
       for (auto [i, source] : llvm::enumerate(op->getOperands()))
         if (auto splat = source.template getDefiningOp<OrderedLaneSplat>();
             splat && mode(splat) == MemberMode::BroadcastMultiplier)
           inputs[i] = b.getRemappedValue(splat.getScalar());
       if (llvm::none_of(inputs, [](Value v) { return isa<MemRefType>(v.getType()); })) {
-        Value product = b.create<arith::MulFOp>(loc, inputs[0], inputs[1]);
-        b.create<LocalFillOp>(loc, slot, lanes, product);
+        Value scalarVal = std::is_same_v<Map, arith::MulFOp>
+                              ? b.create<arith::MulFOp>(loc, inputs[0], inputs[1]).getResult()
+                              : b.create<arith::DivFOp>(loc, inputs[0], inputs[1]).getResult();
+        b.create<LocalFillOp>(loc, slot, lanes, scalarVal);
         b.replaceOp(op, slot);
         return success();
       }
     }
-    emitLocalMap(b, *op, slot, lanes, width % 32 == 0, inputs);
+    Value scratch;
+    if constexpr (std::is_same_v<Map, arith::DivFOp> ||
+                  std::is_same_v<Map, math::SqrtOp> ||
+                  std::is_same_v<Map, math::ExpOp> ||
+                  std::is_same_v<Map, math::Exp2Op> ||
+                  std::is_same_v<Map, math::LogOp>)
+      scratch = p.memberScratch;
+    emitLocalMap(b, *op, slot, lanes, width % 32 == 0, inputs, {}, scratch);
     b.replaceOp(op, slot);
     return success();
   }
@@ -292,6 +305,137 @@ struct Carry : PlacedPattern<scf::ForOp> {
     auto offsets = op->getAttrOfType<DenseI64ArrayAttr>("dsa.member_offsets");
     auto seeds = op->getAttrOfType<DenseI64ArrayAttr>("dsa.carry_seed_lanes");
     auto originalYield = cast<scf::YieldOp>(op.getBody()->getTerminator());
+    if (placement.accumStage && placement.accumPartial && !placement.slab &&
+        placement.privateRows.empty() && op->hasAttr("kir.reassociate") &&
+        op.getNumResults() == 1 &&
+        matchPattern(op.getLowerBound(), m_Zero()) &&
+        matchPattern(op.getStep(), m_One())) {
+      auto resTy = dyn_cast<RankedTensorType>(op.getResult(0).getType());
+      if (resTy && resTy.getElementType().isF32()) {
+        int64_t width = placement.width(op, 0);
+        auto addOp = originalYield.getOperand(0).getDefiningOp<arith::AddFOp>();
+        Value iterArg = op.getRegionIterArgs()[0];
+        Value other = addOp && addOp->getBlock() == op.getBody() &&
+                              addOp->hasOneUse() && iterArg.hasOneUse()
+                          ? (addOp.getLhs() == iterArg
+                                 ? addOp.getRhs()
+                                 : (addOp.getRhs() == iterArg ? addOp.getLhs()
+                                                              : Value{}))
+                          : Value{};
+        auto slice =
+            other ? other.getDefiningOp<OrderedSliceRead>() : OrderedSliceRead{};
+        auto viewArg =
+            slice ? dyn_cast<BlockArgument>(slice.getView()) : BlockArgument{};
+        func::FuncOp function = placement.fn;
+        auto strides = viewArg && viewArg.getOwner() == &function.front()
+                           ? placement.layout(viewArg, "block.strides")
+                           : DenseI64ArrayAttr{};
+        bool legalBody =
+            width >= 32 && width % 32 == 0 && slice &&
+            slice->getBlock() == op.getBody() && slice->hasOneUse() &&
+            !placement.transferred.contains(slice.getOperation()) &&
+            !slice->hasAttr("dsa.padded_lanes") && strides &&
+            int64_t(slice.getAxis()) == int64_t(strides.size()) - 1 &&
+            strides[slice.getAxis()] == 1 &&
+            cast<MemRefType>(viewArg.getType()).getElementType().isF32();
+        if (legalBody) {
+          for (Operation &bodyOp : op.getBody()->without_terminator()) {
+            if (&bodyOp == slice.getOperation() ||
+                &bodyOp == addOp.getOperation())
+              continue;
+            if (hasMembers(&bodyOp)) {
+              legalBody = false;
+              break;
+            }
+            if (isMemoryEffectFree(&bodyOp) ||
+                isa<LoadElementOp, scf::IfOp>(bodyOp))
+              continue;
+            if (auto ld = dyn_cast<memref::LoadOp>(bodyOp);
+                ld && !placement.isLocal(ld.getMemref()) &&
+                !placement.transferred.contains(ld.getOperation()))
+              continue;
+            legalBody = false;
+            break;
+          }
+        }
+        if (legalBody) {
+          Value whole0 = placement.slot(b, loc, offsets[0], b.getF32Type());
+          int64_t seed = seeds && seeds[0] ? seeds[0] : width;
+          b.create<FenceOp>(loc, FenceScope::Compute);
+          b.create<TransferOp>(loc, whole0, args.getInitArgs()[0],
+                               number(b, loc, seed), false);
+          b.create<FenceOp>(loc, FenceScope::Transfer);
+          constexpr int64_t kChunk = 16;
+          Value c0 = b.create<arith::ConstantIndexOp>(loc, 0);
+          Value c1 = b.create<arith::ConstantIndexOp>(loc, 1);
+          Value cStep = b.create<arith::ConstantIndexOp>(loc, kChunk);
+          Value ub = args.getUpperBound();
+          b.create<scf::ForOp>(
+              loc, c0, ub, cStep, ValueRange{},
+              [&](OpBuilder &outer, Location loc, Value start, ValueRange) {
+                Value rem = outer.create<arith::SubIOp>(loc, ub, start);
+                Value chunk = outer.create<arith::MinUIOp>(loc, rem, cStep);
+                Value widthVal = number(outer, loc, width);
+                outer.create<scf::ForOp>(
+                    loc, c0, chunk, c1, ValueRange{},
+                    [&](OpBuilder &inner, Location loc, Value k, ValueRange) {
+                      Value curIv = inner.create<arith::AddIOp>(loc, start, k);
+                      IRMapping map;
+                      op.getBody()->walk([&](Operation *nested) {
+                        for (Value operand : nested->getOperands())
+                          if (!op.getRegion().isAncestor(
+                                  operand.getParentRegion()))
+                            map.map(operand, b.getRemappedValue(operand));
+                      });
+                      map.map(op.getInductionVar(), curIv);
+                      for (Operation &bodyOp :
+                           op.getBody()->without_terminator()) {
+                        if (&bodyOp == slice.getOperation() ||
+                            &bodyOp == addOp.getOperation())
+                          continue;
+                        inner.clone(bodyOp, map);
+                      }
+                      SmallVector<Value> sliceIndices;
+                      for (Value idx : slice.getIndices())
+                        sliceIndices.push_back(map.lookupOrDefault(idx));
+                      Value global = placement.external(
+                          inner, loc, b.getRemappedValue(slice.getView()),
+                          sliceIndices, slice.getAxis());
+                      Value dstRow = address(inner, loc, placement.accumStage,
+                                             "private", asI64(inner, loc, k),
+                                             widthVal);
+                      inner.create<TransferOp>(loc, dstRow, global, widthVal,
+                                               true);
+                      inner.create<scf::YieldOp>(loc);
+                    });
+                outer.create<FenceOp>(loc, FenceScope::Transfer);
+                Value isOne = outer.create<arith::CmpIOp>(
+                    loc, arith::CmpIPredicate::eq, chunk, c1);
+                outer.create<scf::IfOp>(
+                    loc, isOne,
+                    [&](OpBuilder &thenB, Location loc) {
+                      emitLocalMap(thenB, *addOp, whole0, widthVal, true,
+                                   ValueRange{whole0, placement.accumStage});
+                      thenB.create<FenceOp>(loc, FenceScope::Compute);
+                      thenB.create<scf::YieldOp>(loc);
+                    },
+                    [&](OpBuilder &elseB, Location loc) {
+                      elseB.create<ColumnSumOp>(loc, placement.accumPartial,
+                                                placement.accumStage,
+                                                asI64(elseB, loc, chunk),
+                                                widthVal);
+                      emitLocalMap(elseB, *addOp, whole0, widthVal, true,
+                                   ValueRange{whole0, placement.accumPartial});
+                      elseB.create<FenceOp>(loc, FenceScope::Compute);
+                      elseB.create<scf::YieldOp>(loc);
+                    });
+                outer.create<scf::YieldOp>(loc);
+              });
+          b.replaceOp(op, ValueRange{whole0});
+          return success();
+        }
+      }
+    }
     SmallVector<Value> init, whole(op.getNumResults()), temporary(op.getNumResults());
     SmallVector<int64_t> widths(op.getNumResults());
     unsigned next = 0;
@@ -563,7 +707,9 @@ LogicalResult materializeFragmentOwnerSchedule(
   };
   Placement placement{fn, alloc("members"), alloc("pool_scratch"),
                       alloc("pool_scratch"), alloc("slab"), alloc("streams"),
-                      alloc("deferred"), DenseMap<Value, Value>{},
+                      alloc("deferred"), alloc("member_scratch"),
+                      alloc("accum_stage"), alloc("accum_partial"),
+                      DenseMap<Value, Value>{},
                       DenseMap<Operation *, Value>{},
                       DenseMap<Operation *, SmallVector<int64_t>>{}};
   Value keyBuffer, matching, counts, bases, reserved;
