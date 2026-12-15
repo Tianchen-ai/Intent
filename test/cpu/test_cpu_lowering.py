@@ -1850,3 +1850,35 @@ def test_depthwise_conv2d_unit_stride_owner_group():
         if os.environ.get("INTENT_MOJO"):
             out_m = I.jit(examples.depthwise_conv2d, backend="mojo", library=library)(x, weight, bias)
             torch.testing.assert_close(out_m.float(), ref.float(), atol=atol, rtol=1e-2)
+
+
+def test_mojo_batched_gemm_selects_amx_brgemm():
+    """Verify matrix-work only credits AMX throughput to matrix engines, not vector BF16/VNNI dot."""
+    library, Compiler = _require_compiler()
+    import examples
+
+    with Compiler(library) as base:
+        if not base.doctor().get("mojo", {}).get("onednn", {}).get("available"):
+            pytest.skip("requires Mojo oneDNN runtime")
+        bg_opts = {
+            "arch": "x86_64",
+            "vector_bits": 512,
+            "vector_registers": 32,
+            "workers": 8,
+            "calibration": "x86",
+            "l1_cache_bytes": 49152,
+            "l2_cache_bytes": 2097152,
+            "avx512_bf16": True,
+            "amx_bf16": True,
+            "onednn_runtime": True,
+            "arguments": [
+                {"shape": [4, 128, 256], "strides": [32768, 256, 1], "alias_group": 0},
+                {"shape": [4, 256, 192], "strides": [49152, 192, 1], "alias_group": 1},
+                {"shape": [4, 128, 192], "strides": [24576, 192, 1], "alias_group": 2},
+            ],
+        }
+        with base.derive({"exits": {"mojo": {"options": bg_opts}}}) as cc_bg:
+            _, receipt = cc_bg.compile_runtime(I.canonical_ir(examples.batched_gemm), exit="mojo")
+            structures = [d["structure"] for d in receipt["decisions"]]
+            assert any("onednn-brgemm-bf16" in s for s in structures)
+

@@ -3,7 +3,7 @@ namespace CI_UNIT_NAMESPACE {
 using namespace compilerinfra;
 void matrixCost(Unit &u) {
   u.costModels.push_back(
-      {{"matrix-work", u.qualify("matrix-partition"), "3",
+      {{"matrix-work", u.qualify("matrix-partition"), "4",
         [](mlir::Operation *op, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -54,12 +54,22 @@ void matrixCost(Unit &u) {
             ops /= 4.;
           } else if (t.size() == 6) {
             const auto &impl = caps->contracts[t[5]];
+            auto engine = impl.selectedEngine();
+            bool usesMatrixUnit =
+                engine == intentdsl::cpu::MatrixEngine::Brgemm ||
+                engine == intentdsl::cpu::MatrixEngine::MatrixBFloat;
             if (impl.dtype == "s8")
-              ops /= ctx.target.features.count("amx_int8") ? 16. : 4.;
+              ops /= (usesMatrixUnit && ctx.target.features.count("amx_int8"))
+                         ? 16.
+                         : 4.;
             else if (impl.dtype == "bf16")
-              ops /= ctx.target.features.count("amx_bf16") ? 8. : 2.;
+              ops /= (usesMatrixUnit && ctx.target.features.count("amx_bf16"))
+                         ? 8.
+                         : 2.;
             else if (impl.dtype == "f16")
-              ops /= ctx.target.features.count("amx_fp16") ? 8. : 1.;
+              ops /= (usesMatrixUnit && ctx.target.features.count("amx_fp16"))
+                         ? 8.
+                         : 1.;
           }
           double packBytes = 0, translationBytes = 0, scatteredBytes = 0;
           double widenOps = 0;
