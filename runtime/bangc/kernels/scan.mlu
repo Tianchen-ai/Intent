@@ -1,11 +1,22 @@
 template <class T>
 __mlu_func__ void tile_prefix(T *dst, const T *src, T *tmp, int lanes,
                               int live) {
-  __memcpy(dst, src, lanes * sizeof(T), NRAM2NRAM);
+  if (live < lanes) {
+    __bang_write_value(dst, lanes, (T)0);
+    __sync_compute();
+  }
+  __memcpy(dst, src, live * sizeof(T), NRAM2NRAM);
+  __sync_io();
+  if (live <= 1)
+    return;
+  __bang_write_value(tmp, lanes, (T)0);
+  __sync_compute();
   for (int stride = 1; stride < live; stride *= 2) {
-    __bang_write_value(tmp, lanes, (T)0);
     __memcpy(tmp + stride, dst, (live - stride) * sizeof(T), NRAM2NRAM);
+    __sync_io();
     __bang_add(tmp, tmp, dst, lanes);
+    __sync_compute();
     __memcpy(dst + stride, tmp + stride, (live - stride) * sizeof(T), NRAM2NRAM);
+    __sync_io();
   }
 }

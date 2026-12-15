@@ -285,6 +285,11 @@ def PhiloxStripOp : Inst<"philox_strip",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$destination,
          Arg<AnyMemRef, "", [MemWrite]>:$scratch,
          UI64:$seed, I64:$base, I64:$length), (outs)>;
+def InclusiveScanOp : Inst<"inclusive_scan",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$destination,
+         Arg<AnyMemRef, "", [MemRead]>:$source,
+         Arg<AnyMemRef, "", [MemWrite]>:$scratch,
+         I64:$lanes, I64:$live), (outs)>;
 
 def SegmentedProductOp : Inst<"segmented_product",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$output,

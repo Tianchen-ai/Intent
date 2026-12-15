@@ -3,6 +3,7 @@
 #include "intentdsl/exits/bangc/ir/Dialect.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
 #include "intentdsl/levels/algorithm/kir/ir/Domain.h"
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -266,6 +267,72 @@ struct ConvertPanelPrimitive : OpConversionPattern<Source> {
 private:
   const TargetProfile &profile;
   StringRef implementation;
+};
+
+struct VectorInclusiveScan : OpConversionPattern<dsa::InclusiveScanOp> {
+  VectorInclusiveScan(TypeConverter &converter, MLIRContext *ctx,
+                      const TargetProfile &profile)
+      : OpConversionPattern(converter, ctx, 2), profile(profile) {}
+
+  LogicalResult matchAndRewrite(dsa::InclusiveScanOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    constexpr StringLiteral impl = "exits/bangc::inclusive-scan";
+    if (auto error = profile.checkImplementation(impl))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    Type elem = cast<MemRefType>(args.getDestination().getType()).getElementType();
+    if (elem.isF32()) {
+      NumericalOptions opts = profile.numerical;
+      if (auto *fmp = profile.services.get<intentdsl::kir::FastMathPolicy>())
+        opts.defaultFastMath = opts.defaultFastMath | fmp->defaultFlags;
+      if (!hasFastMath(op, arith::FastMathFlags::reassoc | arith::FastMathFlags::nsz, opts) ||
+          !allowsSubnormalFlush(op, opts))
+        return b.notifyMatchFailure(op, "f32 tree scan requires reassoc, nsz, and FTZ");
+    } else if (!elem.isSignlessInteger(32)) {
+      return b.notifyMatchFailure(op, "unsupported inclusive scan element type");
+    }
+    auto scan = b.create<ScanSumOp>(op.getLoc(), args.getDestination(),
+                                    args.getSource(), args.getScratch(),
+                                    args.getLanes(), args.getLive());
+    scan->setDiscardableAttrs(op->getDiscardableAttrDictionary());
+    scan->setAttr("ci.implementation", b.getStringAttr(impl));
+    bindPatternRuntimeSource(b, *op, profile, impl);
+    b.eraseOp(op);
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
+
+struct ScalarInclusiveScan : OpConversionPattern<dsa::InclusiveScanOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(dsa::InclusiveScanOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Type elem = cast<MemRefType>(args.getDestination().getType()).getElementType();
+    if (!elem.isF32() && !elem.isSignlessInteger(32))
+      return b.notifyMatchFailure(op, "unsupported scalar scan element type");
+    Location loc = op.getLoc();
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value step = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value end = b.create<arith::IndexCastOp>(loc, b.getIndexType(), args.getLive());
+    Value seed = elem.isF32()
+                     ? Value(b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0f)))
+                     : Value(b.create<arith::ConstantIntOp>(loc, 0, 32));
+    b.create<scf::ForOp>(
+        loc, zero, end, step, ValueRange{seed},
+        [&](OpBuilder &body, Location loc, Value iv, ValueRange carry) {
+          Value idx = body.create<arith::IndexCastOp>(loc, body.getI64Type(), iv);
+          Value val = body.create<LoadScalarOp>(loc, elem, args.getSource(), idx);
+          Value next = elem.isF32()
+                           ? Value(body.create<arith::AddFOp>(loc, carry[0], val))
+                           : Value(body.create<arith::AddIOp>(loc, carry[0], val));
+          body.create<StoreScalarOp>(loc, args.getDestination(), idx, next);
+          body.create<scf::YieldOp>(loc, next);
+        });
+    b.eraseOp(op);
+    return success();
+  }
 };
 
 bool isBf16Cast(Operation *op) {
@@ -544,6 +611,7 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::CountEncodedKeysOp::getOperationName());
   illegal(dsa::KeyHistogramOp::getOperationName());
   illegal(dsa::PhiloxStripOp::getOperationName());
+  illegal(dsa::InclusiveScanOp::getOperationName());
   illegal(dsa::ReserveTicketBatchOp::getOperationName());
   illegal(dsa::LocalFillOp::getOperationName());
   illegal(dsa::TransposePanelOp::getOperationName());
@@ -624,6 +692,16 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
         *converter, patterns.getContext(), profile, "exits/bangc::philox4x32-linear");
   };
   u.patterns.push_back({std::move(philoxStrip), COMPILERINFRA_SOURCE});
+  PatternContribution inclusiveScan;
+  inclusiveScan.name = "lower-inclusive-scan";
+  inclusiveScan.at = "bangc@callable";
+  inclusiveScan.kind = PatternKind::Conversion;
+  inclusiveScan.populate = [](RewritePatternSet &patterns, TypeConverter *converter,
+                              const TargetProfile &profile) {
+    patterns.add<VectorInclusiveScan>(*converter, patterns.getContext(), profile);
+    patterns.add<ScalarInclusiveScan>(*converter, patterns.getContext());
+  };
+  u.patterns.push_back({std::move(inclusiveScan), COMPILERINFRA_SOURCE});
   for (StringRef name : {"arith.extf", "arith.truncf"}) {
     gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {
       return !isBf16Cast(site);

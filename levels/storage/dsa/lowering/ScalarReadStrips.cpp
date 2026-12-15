@@ -1,12 +1,14 @@
 #include "intentdsl/levels/storage/dsa/ir/LocalMemory.h"
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/Supply.h"
+#include "compilerinfra/Contract.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -162,7 +164,10 @@ struct PublishOwnerRow : OpRewritePattern<memref::StoreOp> {
 
   LogicalResult matchAndRewrite(memref::StoreOp store,
                                 PatternRewriter &b) const override {
-    auto loop = dyn_cast<scf::ForOp>(store->getParentOp());
+    Operation *parent = store->getParentOp();
+    while (isa_and_nonnull<scf::IfOp>(parent))
+      parent = parent->getParentOp();
+    auto loop = dyn_cast_or_null<scf::ForOp>(parent);
     auto type = store.getValue().getType();
     auto indices = store.getIndices();
     auto base = dyn_cast<BlockArgument>(store.getMemref());
@@ -171,21 +176,30 @@ struct PublishOwnerRow : OpRewritePattern<memref::StoreOp> {
     auto sweep = loop ? dyn_cast<scf::ForOp>(loop->getParentOp()) : scf::ForOp();
     if (!sweep || (sweep != owners && sweep->getParentOp() != owners) ||
         !type.isIntOrFloat() || indices.size() != 2 ||
-        indices.back() != loop.getInductionVar() || !base ||
+        loop.isDefinedOutsideOfLoop(indices.back()) || !base ||
         base.getOwner() != &fn.front() ||
         !hasIndependentView(fn, base))
       return failure();
     auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(base.getArgNumber(), "block.shape");
     auto layout = fn.getArgAttrOfType<DenseI64ArrayAttr>(base.getArgNumber(), "block.strides");
+    auto trip = getConstantIntValue(loop.getUpperBound());
     if (!shape || shape.size() != 2 || shape[1] < 256 ||
         !layout || layout.asArrayRef() != ArrayRef<int64_t>{shape[1], 1} ||
         !matchPattern(loop.getLowerBound(), m_Zero()) ||
         !matchPattern(loop.getStep(), m_One()) ||
-        getConstantIntValue(loop.getUpperBound()) != shape[1])
+        !trip || *trip <= 0)
+      return failure();
+    bool fullSequentialWrite = store->getParentOp() == loop.getOperation() &&
+                               indices.back() == loop.getInductionVar() &&
+                               *trip == shape[1];
+    if (indices.back() == loop.getInductionVar() && *trip != shape[1] &&
+        store->getParentOp() == loop.getOperation())
       return failure();
     // Each participant owns a distinct residue class of rows. A nested
     // sweep may update its own row repeatedly or publish rows in that class.
     Value coordinate = indices.front();
+    if (!loop.isDefinedOutsideOfLoop(coordinate))
+      return failure();
     if (coordinate == row) {
       if (shape[0] != rows)
         return failure();
@@ -216,12 +230,13 @@ struct PublishOwnerRow : OpRewritePattern<memref::StoreOp> {
       return failure();
 
     remaining -= bytes;
+    int64_t padded = bytes / elementBytes;
     Location loc = store.getLoc();
     OpBuilder::InsertionGuard guard(b);
     b.setInsertionPoint(owners);
-    memory.privateBuffer("resident_write_" + std::to_string(base.getArgNumber()), type, width);
-    auto localType = MemRefType::get({width}, type, AffineMap{}, b.getStringAttr("private"));
-    Value local = b.create<LocalAllocOp>(loc, localType, width);
+    memory.privateBuffer("resident_write_" + std::to_string(base.getArgNumber()), type, padded);
+    auto localType = MemRefType::get({padded}, type, AffineMap{}, b.getStringAttr("private"));
+    Value local = b.create<LocalAllocOp>(loc, localType, padded);
     auto i64 = [&](Value index) -> Value {
       return b.create<arith::IndexCastOp>(loc, b.getI64Type(), index);
     };
@@ -230,14 +245,17 @@ struct PublishOwnerRow : OpRewritePattern<memref::StoreOp> {
     auto external = MemRefType::get({ShapedType::kDynamic}, type, AffineMap{},
                                    b.getStringAttr("external"));
     Value destination = b.create<LinearAddressOp>(loc, external, base, i64(coordinate), pitch);
-    if (previous) {
+    if (previous || !fullSequentialWrite) {
       b.create<TransferOp>(loc, local, destination, pitch, false);
       b.create<FenceOp>(loc, FenceScope::Transfer);
-      b.setInsertionPoint(previous);
-      b.replaceOpWithNewOp<LoadElementOp>(previous, type, local, i64(loop.getInductionVar()));
+      if (previous) {
+        b.setInsertionPoint(previous);
+        b.replaceOpWithNewOp<LoadElementOp>(previous, type, local,
+                                            i64(previous.getIndices().back()));
+      }
     }
     b.setInsertionPoint(store);
-    b.replaceOpWithNewOp<StoreElementOp>(store, local, i64(loop.getInductionVar()), store.getValue());
+    b.replaceOpWithNewOp<StoreElementOp>(store, local, i64(indices.back()), store.getValue());
     b.setInsertionPointAfter(loop);
     b.create<TransferOp>(loc, destination, local, pitch, false);
     b.create<FenceOp>(loc, FenceScope::Transfer);
@@ -370,6 +388,147 @@ struct PublishPairedStrips : OpRewritePattern<memref::StoreOp> {
   int64_t &remaining;
   int64_t alignment;
 };
+
+struct PromoteLocalInclusiveScan : OpRewritePattern<scf::ForOp> {
+  PromoteLocalInclusiveScan(scf::ForOp jobs, LocalMemory &memory,
+                            int64_t &remaining, int64_t alignment,
+                            const compilerinfra::NumericalOptions &numerical)
+      : OpRewritePattern(jobs.getContext()), jobs(jobs), memory(memory),
+        remaining(remaining), alignment(alignment), numerical(numerical) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &b) const override {
+    auto sweep = dyn_cast<scf::ForOp>(loop->getParentOp());
+    if (!sweep || (sweep != jobs && sweep->getParentOp() != jobs) ||
+        loop.getNumRegionIterArgs() != 1 ||
+        !matchPattern(loop.getLowerBound(), m_Zero()) ||
+        !matchPattern(loop.getStep(), m_One()))
+      return failure();
+    auto liveAttr = getConstantIntValue(loop.getUpperBound());
+    if (!liveAttr || *liveAttr <= 0 || *liveAttr > INT32_MAX)
+      return failure();
+    int64_t live = *liveAttr;
+    Type type = loop.getResult(0).getType();
+    Value init = loop.getInitArgs()[0];
+    if (type.isSignlessInteger(32)) {
+      if (!matchPattern(init, m_Zero()))
+        return failure();
+    } else if (type.isF32()) {
+      if (!matchPattern(init, m_AnyZeroFloat()))
+        return failure();
+    } else {
+      return failure();
+    }
+
+    auto yield = dyn_cast<scf::YieldOp>(loop.getBody()->getTerminator());
+    if (!yield || yield.getNumOperands() != 1)
+      return failure();
+    Value sum = yield.getOperand(0);
+    Operation *addOp = sum.getDefiningOp();
+    if (!addOp || addOp->getBlock() != loop.getBody())
+      return failure();
+    if (type.isSignlessInteger(32)) {
+      if (!isa<arith::AddIOp>(addOp))
+        return failure();
+    } else {
+      if (!isa<arith::AddFOp>(addOp) ||
+          !compilerinfra::hasFastMath(
+              addOp, arith::FastMathFlags::reassoc | arith::FastMathFlags::nsz,
+              numerical) ||
+          !compilerinfra::allowsSubnormalFlush(addOp, numerical))
+        return failure();
+    }
+
+    Value carry = loop.getRegionIterArgs()[0];
+    if (!carry.hasOneUse())
+      return failure();
+    Value elem = addOp->getOperand(0) == carry
+                     ? addOp->getOperand(1)
+                     : (addOp->getOperand(1) == carry ? addOp->getOperand(0)
+                                                      : Value{});
+    auto load = elem ? elem.getDefiningOp<LoadElementOp>() : LoadElementOp{};
+    if (!load || load->getBlock() != loop.getBody())
+      return failure();
+    auto isIvIndex = [&](Value idx) {
+      auto cast = idx.getDefiningOp<arith::IndexCastOp>();
+      return cast && cast.getIn() == loop.getInductionVar();
+    };
+    if (!isIvIndex(load.getIndex()) ||
+        !loop.isDefinedOutsideOfLoop(load.getSource()))
+      return failure();
+    auto srcAlloc = load.getSource().getDefiningOp<LocalAllocOp>();
+    if (!srcAlloc)
+      return failure();
+
+    StoreElementOp store;
+    for (Operation &op : loop.getBody()->without_terminator()) {
+      if (&op == load.getOperation())
+        continue;
+      if (auto s = dyn_cast<StoreElementOp>(op)) {
+        if (store)
+          return failure();
+        store = s;
+        continue;
+      }
+      if (!isMemoryEffectFree(&op) || op.getNumRegions() != 0)
+        return failure();
+    }
+    if (!store || store.getValue() != sum || !isIvIndex(store.getIndex()) ||
+        !loop.isDefinedOutsideOfLoop(store.getDestination()))
+      return failure();
+    auto dstAlloc = store.getDestination().getDefiningOp<LocalAllocOp>();
+    if (!dstAlloc || dstAlloc == srcAlloc)
+      return failure();
+
+    int64_t alignElems = std::max<int64_t>(1, alignment / 4);
+    int64_t lanes = llvm::alignTo(live, alignElems);
+    if (int64_t(srcAlloc.getElements()) < live ||
+        int64_t(dstAlloc.getElements()) < lanes)
+      return failure();
+    int64_t scratchBytes = llvm::alignTo(lanes * 4, alignment);
+    if (scratchBytes > remaining)
+      return failure();
+    remaining -= scratchBytes;
+
+    Location loc = loop.getLoc();
+    auto fn = loop->getParentOfType<func::FuncOp>();
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPoint(jobs);
+    memory.privateBuffer("scan_scratch_" + std::to_string(scratchId++), type,
+                         lanes);
+    auto scratchType =
+        MemRefType::get({lanes}, type, AffineMap{}, b.getStringAttr("private"));
+    Value scratch = b.create<LocalAllocOp>(loc, scratchType, lanes);
+
+    b.setInsertionPoint(loop);
+    auto number = [&](int64_t n) -> Value {
+      return b.create<arith::ConstantIntOp>(loc, n, 64);
+    };
+    auto scan = b.create<InclusiveScanOp>(loc, dstAlloc, srcAlloc, scratch,
+                                          number(lanes), number(live));
+    if (type.isF32()) {
+      compilerinfra::propagateNumericalFlags({addOp}, scan,
+                                             numerical.defaultFastMath);
+      if (auto dm = fn->getAttr("denormal-fp-math"))
+        scan->setAttr("denormal-fp-math", dm);
+    }
+    if (loop.getResult(0).use_empty()) {
+      b.eraseOp(loop);
+    } else {
+      Value total =
+          b.create<LoadElementOp>(loc, type, dstAlloc, number(live - 1));
+      b.replaceOp(loop, total);
+    }
+    return success();
+  }
+
+  scf::ForOp jobs;
+  LocalMemory &memory;
+  int64_t &remaining;
+  int64_t alignment;
+  compilerinfra::NumericalOptions numerical;
+  mutable unsigned scratchId = 0;
+};
 } // namespace
 
 void addScalarRowStripPatterns(mlir::RewritePatternSet &patterns, mlir::scf::ForOp jobs,
@@ -377,6 +536,15 @@ void addScalarRowStripPatterns(mlir::RewritePatternSet &patterns, mlir::scf::For
                                int64_t &remaining, int64_t alignment) {
   patterns.add<StageRepeatedRowRead>(jobs, memory, remaining, alignment);
   patterns.add<PublishOwnerRow>(jobs, row, rows, memory, remaining, alignment);
+}
+
+void promoteLocalRowScans(mlir::scf::ForOp jobs, LocalMemory &memory,
+                          int64_t &remaining, int64_t alignment,
+                          const compilerinfra::NumericalOptions &numerical) {
+  RewritePatternSet patterns(jobs.getContext());
+  patterns.add<PromoteLocalInclusiveScan>(jobs, memory, remaining, alignment,
+                                          numerical);
+  walkAndApplyPatterns(jobs, FrozenRewritePatternSet(std::move(patterns)));
 }
 
 LogicalResult stagePairedStripWrites(func::FuncOp fn, Operation &space,

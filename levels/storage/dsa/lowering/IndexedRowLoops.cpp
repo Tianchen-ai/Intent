@@ -4,6 +4,7 @@
 #include "intentdsl/levels/storage/dsa/ir/OwnerSchedule.h"
 #include "intentdsl/levels/storage/dsa/ir/Supply.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -23,6 +24,8 @@
 namespace intentdsl::dsa {
 void addScalarRowStripPatterns(mlir::RewritePatternSet &, mlir::scf::ForOp,
                                mlir::Value, int64_t, LocalMemory &, int64_t &, int64_t);
+void promoteLocalRowScans(mlir::scf::ForOp, LocalMemory &, int64_t &, int64_t,
+                          const compilerinfra::NumericalOptions &);
 namespace {
 using namespace mlir;
 
@@ -596,6 +599,10 @@ LogicalResult stageIndexedRowLoops(func::FuncOp fn, scf::ForOp jobs, Value row,
   llvm::consumeError(std::move(philoxUnavailable));
   addScalarRowStripPatterns(patterns, jobs, row, rows, memory, remaining, caps.alignment);
   walkAndApplyPatterns(jobs, FrozenRewritePatternSet(std::move(patterns)));
+  compilerinfra::NumericalOptions opts = profile.numerical;
+  if (auto *fmp = profile.services.get<intentdsl::kir::FastMathPolicy>())
+    opts.defaultFastMath = opts.defaultFastMath | fmp->defaultFlags;
+  promoteLocalRowScans(jobs, memory, remaining, caps.alignment, opts);
   if (remaining == initial)
     return success();
   return memory.bind(fn, true);
