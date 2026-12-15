@@ -6,7 +6,7 @@ from conftest import resolve_compiler_library
 import intentdsl as I
 from examples.elementwise.ops import transpose
 from examples.indexing.ops import cumsum, embedding, embedding_bag_rows, nonzero
-from examples.reductions.ops import batch_norm_training
+from examples.reductions.ops import batch_norm_training, rms_norm_weight_grad
 
 
 @I.kernel
@@ -206,6 +206,28 @@ def test_tiled_moments_and_async_bag_accumulation():
         assert "accum_stage" in strict_dsa
         assert "dsa.column_sum" in strict_dsa
         assert "certified_div_rn(" in strict_pkg["source"]
+
+
+def test_batched_column_schedule_prefetch():
+    with Compiler(resolve_compiler_library()) as base:
+        for m_dim, n_dim in [(4096, 4096), (103, 257)]:
+            wg_ir = I.canonical_ir(
+                rms_norm_weight_grad,
+                dimensions={"*M": (m_dim,), "N": n_dim, "Element": I.bf16},
+            )
+            wg_opts = _mlu370_options(
+                [(m_dim, n_dim), (m_dim, n_dim), (m_dim,), (n_dim,)]
+            )
+            with base.derive({"exits": {"bangc": {"options": wg_opts}}}) as wg_cc:
+                wg_dsa = wg_cc.compile(
+                    wg_ir, exit="bangc", through="dsa@supplied", text=True
+                ).decode()
+                wg_pkg = json.loads(wg_cc.compile(wg_ir, exit="bangc"))
+            assert wg_dsa.count("dsa.strided_transfer") == 2
+            assert "column_row_0" in wg_dsa
+            assert "dsa.column_sum" in wg_dsa
+            assert "__bang_sumpool(" in wg_pkg["source"]
+
 
 
 
