@@ -1785,3 +1785,68 @@ def test_weft_csr_spmv_cyclic_and_unmasked_simd():
     out_w = torch.full((R,), -7.0, dtype=torch.float32)
     I.jit(_csr_spmv, backend="weft", library=library)(offsets, indices, vals, vec, outputs=[out_w])
     torch.testing.assert_close(out_w, ref, atol=1e-4, rtol=1e-4)
+
+
+def test_depthwise_conv2d_unit_stride_owner_group():
+    """Verify depthwise_conv2d selects unit-stride W axis=3 on Weft/Mojo and coalesces 8-wide Mojo masked loads."""
+    library, Compiler = _require_compiler()
+    import examples
+
+    args = [
+        {"shape": [8, 128, 56, 56], "strides": [401408, 3136, 56, 1], "alias_group": 0},
+        {"shape": [128, 3, 3], "strides": [9, 3, 1], "alias_group": 1},
+        {"shape": [128], "strides": [1], "alias_group": 2},
+        {"shape": [8, 128, 56, 56], "strides": [401408, 3136, 56, 1], "alias_group": 3},
+    ]
+    base_opts = {
+        "arch": "x86_64",
+        "vector_bits": 256,
+        "vector_registers": 32,
+        "workers": 8,
+        "calibration": "x86",
+        "l1_cache_bytes": 49152,
+        "l2_cache_bytes": 2097152,
+        "arguments": args,
+    }
+    src = I.canonical_ir(examples.depthwise_conv2d)
+    with Compiler(library) as base:
+        weft_opts = {
+            **base_opts,
+            "vector_bits": 512,
+            "weft_version": "0.2.0",
+            "weft_brgemm_available": True,
+            "weft_brgemm_runtime": "SEQ",
+        }
+        with base.derive({"exits": {"weft": {"options": weft_opts}}}) as cc_w:
+            w_tasked = cc_w.compile(src, exit="weft", through="cpu@tasked", text=True).decode()
+            assert "cpu.innermost_owner = 3 : i64" in w_tasked
+
+        with base.derive({"exits": {"mojo": {"options": base_opts}}}) as cc_m:
+            m_tasked = cc_m.compile(src, exit="mojo", through="cpu@tasked", text=True).decode()
+            assert "cpu.innermost_owner = 3 : i64" in m_tasked
+            pkg, _ = cc_m.compile_runtime(src, exit="mojo")
+            source = json.loads(pkg)["source"]
+            assert source.count("masked_load[8]") == 9
+            assert "masked_load[2]" not in source
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
+    torch.manual_seed(31)
+    for dt, (b, c, h, w, k) in (
+        (torch.float32, (2, 7, 1, 1, 3)),
+        (torch.float32, (3, 5, 7, 13, 3)),
+        (torch.float32, (2, 8, 17, 52, 5)),
+        (torch.float16, (4, 16, 24, 24, 3)),
+    ):
+        x = (torch.randn((b, c, h, w)) * 0.5).to(dt)
+        weight = (torch.randn((c, k, k)) * 0.5).to(dt)
+        bias = (torch.randn((c,)) * 0.25).to(dt)
+        ref = torch.nn.functional.conv2d(
+            x.float(), weight.float().unsqueeze(1), bias.float(), padding=k // 2, groups=c
+        ).to(dt)
+        atol = 1e-2 if dt != torch.float32 else 1e-5
+        out_w = I.jit(examples.depthwise_conv2d, backend="weft", library=library)(x, weight, bias)
+        torch.testing.assert_close(out_w.float(), ref.float(), atol=atol, rtol=1e-2)
+        if os.environ.get("INTENT_MOJO"):
+            out_m = I.jit(examples.depthwise_conv2d, backend="mojo", library=library)(x, weight, bias)
+            torch.testing.assert_close(out_m.float(), ref.float(), atol=atol, rtol=1e-2)

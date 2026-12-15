@@ -29,7 +29,11 @@ LogicalResult materializeProductFold(Operation &, const CallFacts &, bool stackP
 namespace {
 using OwnerBindings = MutableArrayRef<IRMapping>;
 struct Projection {
+  func::FuncOp fn;
   bool sharedOwnerProof;
+  bool maskedContiguousLoads;
+  bool alignedNoPitch;
+  int64_t innermostExtent;
   size_t arithmeticLanes;
   Value alignedOwner;
   const DenseMap<Value, Value> &privateBuffers;
@@ -112,9 +116,74 @@ Value packLanes(OpBuilder &b, Location loc, ArrayRef<Value> lanes, Type elemType
   return b.create<vector::FromElementsOp>(loc, type, lanes);
 }
 
+bool isUnitStepValues(ArrayRef<Value> vals, unsigned depth = 0) {
+  if (vals.size() <= 1 || depth > 8)
+    return false;
+  Value base = vals.front();
+  int64_t baseOff = 0;
+  if (auto add0 = base.getDefiningOp<arith::AddIOp>()) {
+    if (auto c = getConstantIntValue(add0.getRhs())) {
+      base = add0.getLhs();
+      baseOff = *c;
+    } else if (auto c = getConstantIntValue(add0.getLhs())) {
+      base = add0.getRhs();
+      baseOff = *c;
+    }
+  }
+  bool directRamp = llvm::all_of(
+      llvm::enumerate(vals.drop_front()), [&](auto entry) {
+        int64_t want = baseOff + int64_t(entry.index()) + 1;
+        auto add = entry.value().template getDefiningOp<arith::AddIOp>();
+        if (!add)
+          return false;
+        return (add.getLhs() == base &&
+                getConstantIntValue(add.getRhs()) == want) ||
+               (add.getRhs() == base &&
+                getConstantIntValue(add.getLhs()) == want);
+      });
+  if (directRamp)
+    return true;
+  auto allSame = [](ArrayRef<Value> vs) {
+    return llvm::all_of(vs.drop_front(),
+                        [&](Value v) { return v == vs.front(); });
+  };
+  if (llvm::all_of(vals,
+                   [](Value v) { return bool(v.getDefiningOp<arith::AddIOp>()); })) {
+    SmallVector<Value, 16> lhs, rhs;
+    for (Value v : vals) {
+      auto op = v.getDefiningOp<arith::AddIOp>();
+      lhs.push_back(op.getLhs());
+      rhs.push_back(op.getRhs());
+    }
+    return (allSame(rhs) && isUnitStepValues(lhs, depth + 1)) ||
+           (allSame(lhs) && isUnitStepValues(rhs, depth + 1));
+  }
+  if (llvm::all_of(vals,
+                   [](Value v) { return bool(v.getDefiningOp<arith::SubIOp>()); })) {
+    SmallVector<Value, 16> lhs, rhs;
+    for (Value v : vals) {
+      auto op = v.getDefiningOp<arith::SubIOp>();
+      lhs.push_back(op.getLhs());
+      rhs.push_back(op.getRhs());
+    }
+    return allSame(rhs) && isUnitStepValues(lhs, depth + 1);
+  }
+  return false;
+}
+
 Value packMembers(OpBuilder &b, Location loc, Value source, OwnerBindings members) {
   SmallVector<Value> lanes = projectValues(ValueRange{source}, members);
   if (source.getType().isIndex()) {
+    if (isUnitStepValues(lanes)) {
+      Value base64 =
+          b.create<arith::IndexCastOp>(loc, b.getI64Type(), lanes.front());
+      auto vecIdx = VectorType::get({int64_t(lanes.size())}, b.getIndexType());
+      auto vecI64 = VectorType::get({int64_t(lanes.size())}, b.getI64Type());
+      Value splatBase = b.create<vector::BroadcastOp>(loc, vecI64, base64);
+      Value stepIdx = b.create<vector::StepOp>(loc, vecIdx);
+      Value stepVec = b.create<arith::IndexCastOp>(loc, vecI64, stepIdx);
+      return b.create<arith::AddIOp>(loc, splatBase, stepVec);
+    }
     for (Value &lane : lanes) {
       Operation *hoistBefore = nullptr;
       if (Block *insBlock = b.getInsertionBlock()) {
@@ -334,6 +403,155 @@ bool projectPrivateBufferAccess(OpBuilder &b, Operation *op,
   return true;
 }
 
+bool projectContiguousExternalMemory(OpBuilder &b, Operation *op,
+                                     OwnerBindings members,
+                                     const Projection &projection) {
+  size_t width = projection.arithmeticLanes;
+  func::FuncOp fn = projection.fn;
+  if (!projection.maskedContiguousLoads || width <= 1 ||
+      members.size() % width != 0 || !fn)
+    return false;
+  auto validElem = [](Type t) {
+    return t.isF32() || t.isF16() || t.isBF16() || t.isSignlessInteger(32) ||
+           t.isSignlessInteger(64);
+  };
+  auto isContigIndices = [&](Value mem, ValueRange indices,
+                             OwnerBindings packet) {
+    auto arg = dyn_cast<BlockArgument>(mem);
+    if (!arg || arg.getOwner() != &fn.front() || indices.empty() ||
+        dimOfCpuView(fn, mem, "cpu.strides", indices.size() - 1) !=
+            1)
+      return false;
+    if (!llvm::all_of(indices.drop_back(),
+                      [&](Value idx) { return isShared(idx, packet); }))
+      return false;
+    SmallVector<Value> lastVals =
+        projectValues(ValueRange{indices.back()}, packet);
+    return isUnitStepValues(lastVals);
+  };
+
+  Location loc = op->getLoc();
+  if (auto branch = dyn_cast<scf::IfOp>(op)) {
+    if (branch.getNumResults() != 1 || !branch.elseBlock() ||
+        !validElem(branch.getResult(0).getType()))
+      return false;
+    if (!llvm::all_of(branch.elseBlock()->without_terminator(),
+                      [](Operation &inst) {
+                        return isa<arith::ConstantOp>(inst);
+                      }))
+      return false;
+    Value elseVal = branch.elseYield().getOperand(0);
+    if (!elseVal.getDefiningOp<arith::ConstantOp>() &&
+        !isShared(elseVal, members))
+      return false;
+    memref::LoadOp theLoad;
+    for (Operation &inst : branch.thenBlock()->without_terminator()) {
+      if (isa<arith::ConstantOp>(inst))
+        continue;
+      if (auto ld = dyn_cast<memref::LoadOp>(inst); !theLoad && ld) {
+        theLoad = ld;
+        continue;
+      }
+      return false;
+    }
+    if (!theLoad || branch.thenYield().getOperand(0) != theLoad.getResult())
+      return false;
+    for (size_t offset = 0; offset < members.size(); offset += width)
+      if (!isContigIndices(theLoad.getMemref(), theLoad.getIndices(),
+                           members.slice(offset, width)))
+        return false;
+    Type elem = branch.getResult(0).getType();
+    auto vecTy = VectorType::get({int64_t(width)}, elem);
+    auto map = AffineMap::getMinorIdentityMap(theLoad.getIndices().size(), 1,
+                                              b.getContext());
+    for (size_t offset = 0; offset < members.size(); offset += width) {
+      auto packet = members.slice(offset, width);
+      Value mask = packMembers(b, loc, branch.getCondition(), packet);
+      Value pad;
+      if (auto cst = elseVal.getDefiningOp<arith::ConstantOp>())
+        pad = b.clone(*cst)->getResult(0);
+      else
+        pad = packet.front().lookupOrDefault(elseVal);
+      SmallVector<Value> coords;
+      for (Value idx : theLoad.getIndices())
+        coords.push_back(packet.front().lookupOrDefault(idx));
+      Value mem = packet.front().lookupOrDefault(theLoad.getMemref());
+      Value vec = b.create<vector::TransferReadOp>(
+          loc, vecTy, mem, coords, map, pad, mask,
+          b.getBoolArrayAttr({false}));
+      for (auto [lane, member] : llvm::enumerate(packet))
+        member.map(branch.getResult(0),
+                   b.create<vector::ExtractOp>(loc, vec, int64_t(lane)));
+    }
+    return true;
+  }
+
+  if (auto load = dyn_cast<memref::LoadOp>(op)) {
+    Type elem = load.getType();
+    if (!validElem(elem))
+      return false;
+    for (size_t offset = 0; offset < members.size(); offset += width)
+      if (!isContigIndices(load.getMemref(), load.getIndices(),
+                           members.slice(offset, width)))
+        return false;
+    auto vecTy = VectorType::get({int64_t(width)}, elem);
+    auto map = AffineMap::getMinorIdentityMap(load.getIndices().size(), 1,
+                                              b.getContext());
+    bool inBounds =
+        projection.alignedNoPitch &&
+        load.getIndices().back() == projection.alignedOwner &&
+        dimOfCpuView(projection.fn, load.getMemref(), "cpu.shape",
+                     load.getIndices().size() - 1) >=
+            projection.innermostExtent;
+    Value pad = b.create<arith::ConstantOp>(loc, b.getZeroAttr(elem));
+    for (size_t offset = 0; offset < members.size(); offset += width) {
+      auto packet = members.slice(offset, width);
+      SmallVector<Value> coords;
+      for (Value idx : load.getIndices())
+        coords.push_back(packet.front().lookupOrDefault(idx));
+      Value mem = packet.front().lookupOrDefault(load.getMemref());
+      Value vec = b.create<vector::TransferReadOp>(
+          loc, vecTy, mem, coords, map, pad, Value(),
+          b.getBoolArrayAttr({inBounds}));
+      for (auto [lane, member] : llvm::enumerate(packet))
+        member.map(load.getResult(),
+                   b.create<vector::ExtractOp>(loc, vec, int64_t(lane)));
+    }
+    return true;
+  }
+
+  if (auto store = dyn_cast<memref::StoreOp>(op)) {
+    Type elem = store.getValue().getType();
+    if (!validElem(elem))
+      return false;
+    for (size_t offset = 0; offset < members.size(); offset += width)
+      if (!isContigIndices(store.getMemref(), store.getIndices(),
+                           members.slice(offset, width)))
+        return false;
+    auto map = AffineMap::getMinorIdentityMap(store.getIndices().size(), 1,
+                                              b.getContext());
+    bool inBounds =
+        projection.alignedNoPitch &&
+        store.getIndices().back() == projection.alignedOwner &&
+        dimOfCpuView(projection.fn, store.getMemref(), "cpu.shape",
+                     store.getIndices().size() - 1) >=
+            projection.innermostExtent;
+    for (size_t offset = 0; offset < members.size(); offset += width) {
+      auto packet = members.slice(offset, width);
+      Value vec = packMembers(b, loc, store.getValue(), packet);
+      SmallVector<Value> coords;
+      for (Value idx : store.getIndices())
+        coords.push_back(packet.front().lookupOrDefault(idx));
+      Value mem = packet.front().lookupOrDefault(store.getMemref());
+      b.create<vector::TransferWriteOp>(loc, Type{}, vec, mem, coords, map,
+                                        Value(),
+                                        b.getBoolArrayAttr({inBounds}));
+    }
+    return true;
+  }
+  return false;
+}
+
 void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings members,
                     Projection projection);
 
@@ -397,6 +615,7 @@ void projectMembers(OpBuilder &b, ArrayRef<Operation *> ops, OwnerBindings membe
     }
     if (projection.arithmeticLanes > 1 &&
         ((projection.arithmeticLanes == 16 && projectWideDot(b, op, members)) ||
+         projectContiguousExternalMemory(b, op, members, projection) ||
          projectScalarVector(b, op, members, projection.arithmeticLanes)))
       continue;
     Location loc = op->getLoc();
@@ -596,12 +815,68 @@ void projectOwnerGroup(func::FuncOp fn, Operation &space, const RowMachine &mach
   }
   // Region-local tiles keep their own vectors. Pack the remaining scalar
   // replay across a native register's worth of owners at a time.
+  bool contiguousScalarGroup = false;
+  if (machine.maskedContiguousLoads && !pitch && machine.ownerVectorLanes > 1 &&
+      privateBuffers.empty() && !bufferedGroup) {
+    bool pureScalar = true;
+    bool hasContigStore = false;
+    auto unitStepOnStart = [&](auto &self, Value v) -> bool {
+      if (v == start)
+        return true;
+      if (auto add = v.getDefiningOp<arith::AddIOp>())
+        return (self(self, add.getLhs()) && add.getRhs() != start) ||
+               (self(self, add.getRhs()) && add.getLhs() != start);
+      if (auto sub = v.getDefiningOp<arith::SubIOp>())
+        return self(self, sub.getLhs()) && sub.getRhs() != start;
+      return false;
+    };
+    for (Operation *rootOp : ops) {
+      rootOp->walk([&](Operation *nested) {
+        if (isa<scf::WhileOp, memref::AllocaOp, BufferLoad, BufferStore,
+                OrderedOwnerAtomic, OrderedSliceRead, OrderedSliceWrite,
+                OwnerLane>(nested) ||
+            nested->hasAttr("cpu.group_once") ||
+            nested->hasAttr("cpu.interleaved_score_window")) {
+          pureScalar = false;
+          return WalkResult::interrupt();
+        }
+        for (Type t : nested->getResultTypes())
+          if (isa<ShapedType>(t)) {
+            pureScalar = false;
+            return WalkResult::interrupt();
+          }
+        for (Value opr : nested->getOperands())
+          if (isa<ShapedType>(opr.getType()) && !isa<MemRefType>(opr.getType())) {
+            pureScalar = false;
+            return WalkResult::interrupt();
+          }
+        if (auto st = dyn_cast<memref::StoreOp>(nested)) {
+          auto arg = dyn_cast<BlockArgument>(st.getMemref());
+          if (!arg || arg.getOwner() != &fn.front() ||
+              st->getParentOp() != &space || st.getIndices().empty() ||
+              dimOfCpuView(fn, st.getMemref(), "cpu.strides",
+                           st.getIndices().size() - 1) != 1 ||
+              !unitStepOnStart(unitStepOnStart, st.getIndices().back())) {
+            pureScalar = false;
+            return WalkResult::interrupt();
+          }
+          hasContigStore = true;
+        }
+        return WalkResult::advance();
+      });
+      if (!pureScalar)
+        break;
+    }
+    contiguousScalarGroup = pureScalar && hasContigStore;
+  }
   size_t arithmeticLanes =
-      (bufferedGroup && space.hasAttr("cpu.owner_packet")) || !privateBuffers.empty()
+      (bufferedGroup && space.hasAttr("cpu.owner_packet")) ||
+              !privateBuffers.empty() || contiguousScalarGroup
           ? std::gcd<int64_t>(lanes, machine.ownerVectorLanes)
           : 0;
   projectMembers(b, ops, members,
-                 {bufferedGroup, arithmeticLanes, pitch ? Value{} : start,
+                 {fn, bufferedGroup, machine.maskedContiguousLoads, !pitch,
+                  extent, arithmeticLanes, pitch ? Value{} : start,
                   privateBuffers});
   for (auto *op : llvm::reverse(ops))
     op->erase();

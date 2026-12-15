@@ -287,8 +287,9 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
                            })
                            .wasInterrupted();
 
-  auto evaluateCandidate = [&](BlockArgument h, int64_t groupVal,
-                               Value quotient) -> std::optional<OwnerReuse> {
+  auto evaluateCandidate =
+      [&](BlockArgument h, int64_t groupVal,
+          Value quotient) -> std::optional<std::pair<OwnerReuse, double>> {
     if (groupVal < 2)
       return {};
     auto axis = h.getArgNumber();
@@ -355,6 +356,7 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
         return {};
     }
     double bytes = 0;
+    double stridedBytes = 0.;
     for (auto loop : body.getOps<scf::ForOp>()) {
       if (!sameInterval(loop.getLowerBound(), h, quotient, alignedBatch) ||
           !sameInterval(loop.getUpperBound(), h, quotient, alignedBatch) ||
@@ -399,84 +401,154 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
           return self(self, sub.getLhs()) && sameInterval(sub.getRhs(), h, {});
         return false;
       };
+      auto evalBound = [&](Value v) -> std::optional<int64_t> {
+        if (auto cOp = v.getDefiningOp<arith::ConstantIndexOp>())
+          return cOp.value();
+        if (auto cOp = v.getDefiningOp<arith::ConstantOp>())
+          if (auto ia = dyn_cast<IntegerAttr>(cOp.getValue()))
+            return ia.getInt();
+        if (auto dOp = v.getDefiningOp<memref::DimOp>())
+          if (auto ax = dOp.getConstantIndex())
+            if (auto *sh = facts.shapeOf(dOp.getSource());
+                sh && *ax < sh->size())
+              return (*sh)[*ax].getAsInteger();
+        return std::nullopt;
+      };
+      auto tripOf = [&](scf::ForOp f) -> std::optional<double> {
+        auto lb = evalBound(f.getLowerBound());
+        auto ub = evalBound(f.getUpperBound());
+        auto st = evalBound(f.getStep());
+        if (lb && ub && st && *st > 0 && *ub > *lb)
+          return double((*ub - *lb + *st - 1) / *st);
+        return std::nullopt;
+      };
+      double topTrip = 1.0;
+      bool badTopBounds = false;
       for (auto loop : body.getOps<scf::ForOp>()) {
         if (!sameBound(loop.getLowerBound()) ||
             !sameBound(loop.getUpperBound()) ||
             !sameBound(loop.getStep())) {
-          bytes = 0;
+          badTopBounds = true;
           break;
         }
-        loop.walk([&](Operation *op) {
-          if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
-            if (!sameInterval(ifOp.getCondition(), h, Value{})) {
-              ifOp.walk([&](Operation *inner) {
-                if (isa<memref::LoadOp, memref::StoreOp>(inner))
-                  hasDivergentMemIf = true;
-              });
-            }
-            return;
-          }
-          double weight = (isa<scf::ForOp>(op->getParentOp()) &&
-                           op->getParentOp() != loop.getOperation())
-                              ? 8.0
-                              : 1.0;
-          if (auto ld = dyn_cast<memref::LoadOp>(op)) {
-            double elemB = ld.getType().getIntOrFloatBitWidth() / 8.0;
-            if (auto guard = dyn_cast<scf::IfOp>(ld->getParentOp());
-                machine.maskedContiguousLoads && guard &&
-                !sameInterval(guard.getCondition(), h, {}) &&
-                !ld.getIndices().empty() &&
-                unitTrailingStride(ld.getMemref()) &&
-                unitStep(unitStep, ld.getIndices().back()) &&
-                llvm::all_of(ld.getIndices().drop_back(),
-                             [&](Value i) { return sameInterval(i, h, {}); })) {
-              contiguousWindowBytes += elemB * weight;
-            }
-            if (!isPrivateAlloca(ld.getMemref()) &&
-                !writeSites.contains(ld.getMemref()) &&
-                llvm::all_of(ld.getIndices(), [&](Value v) {
-                  return sameInterval(v, h, quotient);
-                })) {
-              bytes += elemB * weight;
-            } else if (!isPrivateAlloca(ld.getMemref()) &&
-                       !ld.getIndices().empty() &&
-                       ld.getIndices().back() == h &&
-                       unitTrailingStride(ld.getMemref()) &&
-                       llvm::all_of(ld.getIndices().drop_back(), [&](Value v) {
-                         return sameInterval(v, h, Value{});
-                       })) {
-              bytes += elemB * weight;
-            }
-          } else if (auto st = dyn_cast<memref::StoreOp>(op)) {
-            if (!isPrivateAlloca(st.getMemref()) &&
-                !st.getIndices().empty() && st.getIndices().back() == h &&
-                unitTrailingStride(st.getMemref()) &&
-                llvm::all_of(st.getIndices().drop_back(), [&](Value v) {
-                  return sameInterval(v, h, Value{});
-                })) {
-              bytes +=
-                  (st.getValue().getType().getIntOrFloatBitWidth() / 8.0) *
-                  weight;
-            }
-          }
-        });
+        if (auto tr = tripOf(loop))
+          topTrip = std::max(topTrip, *tr);
       }
+      if (badTopBounds)
+        return {};
+      auto fn = space->getParentOfType<func::FuncOp>();
+      auto stridedFraction = [&](Value view, ValueRange indices,
+                                 double elemB) -> double {
+        auto ba = dyn_cast<BlockArgument>(view);
+        if (!ba || !fn || ba.getOwner() != &fn.front() ||
+            ba.getArgNumber() >= facts.arguments.size())
+          return 0.;
+        auto *obj = facts.arguments[ba.getArgNumber()].getAsObject();
+        auto *st = obj ? obj->getArray("strides") : nullptr;
+        if (!st || st->size() != indices.size())
+          return 0.;
+        double maxStride = 1.;
+        for (auto [ax, idx] : llvm::enumerate(indices))
+          if (!sameInterval(idx, h, Value{}))
+            maxStride = std::max(
+                maxStride,
+                std::abs(double((*st)[ax].getAsInteger().value_or(0))));
+        return std::clamp((maxStride - 1.) * elemB / (15. * sizeof(float)), 0.,
+                          1.);
+      };
+      auto innerWeight = [&](Operation *op) -> double {
+        double w = 1.0;
+        bool inTopLoop = false;
+        for (Operation *p = op->getParentOp(); p && p != space;
+             p = p->getParentOp()) {
+          if (auto f = dyn_cast<scf::ForOp>(p)) {
+            if (f->getBlock() == &body) {
+              inTopLoop = true;
+            } else {
+              w *= tripOf(f).value_or(8.0);
+            }
+          }
+        }
+        return inTopLoop ? w : (w / topTrip);
+      };
+      body.walk([&](Operation *op) {
+        if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
+          if (!sameInterval(ifOp.getCondition(), h, Value{})) {
+            ifOp.walk([&](Operation *inner) {
+              if (isa<memref::LoadOp, memref::StoreOp>(inner))
+                hasDivergentMemIf = true;
+            });
+          }
+          return;
+        }
+        if (!isa<memref::LoadOp, memref::StoreOp>(op))
+          return;
+        double weight = innerWeight(op);
+        if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+          if (isPrivateAlloca(ld.getMemref()))
+            return;
+          double elemB = ld.getType().getIntOrFloatBitWidth() / 8.0;
+          auto guard = dyn_cast<scf::IfOp>(ld->getParentOp());
+          bool unitContig = !ld.getIndices().empty() &&
+                            unitTrailingStride(ld.getMemref()) &&
+                            unitStep(unitStep, ld.getIndices().back()) &&
+                            llvm::all_of(ld.getIndices().drop_back(),
+                                         [&](Value i) {
+                                           return sameInterval(i, h, {});
+                                         });
+          if (guard && !sameInterval(guard.getCondition(), h, {}) &&
+              unitContig) {
+            contiguousWindowBytes +=
+                elemB * weight * (machine.maskedContiguousLoads ? 1.0 : 0.5);
+          } else if (!writeSites.contains(ld.getMemref()) &&
+                     llvm::all_of(ld.getIndices(), [&](Value v) {
+                       return sameInterval(v, h, quotient);
+                     })) {
+            bytes += elemB * weight;
+          } else if (!guard && unitContig) {
+            bytes += elemB * weight;
+          }
+          if (double frac =
+                  stridedFraction(ld.getMemref(), ld.getIndices(), elemB);
+              frac > 0.)
+            stridedBytes += elemB * weight * frac;
+        } else if (auto st = dyn_cast<memref::StoreOp>(op)) {
+          if (isPrivateAlloca(st.getMemref()))
+            return;
+          double elemB = st.getValue().getType().getIntOrFloatBitWidth() / 8.0;
+          if (!st.getIndices().empty() && unitTrailingStride(st.getMemref()) &&
+              unitStep(unitStep, st.getIndices().back()) &&
+              llvm::all_of(st.getIndices().drop_back(), [&](Value v) {
+                return sameInterval(v, h, Value{});
+              })) {
+            bytes += elemB * weight;
+          }
+          if (double frac =
+                  stridedFraction(st.getMemref(), st.getIndices(), elemB);
+              frac > 0.)
+            stridedBytes += elemB * weight * frac;
+        }
+      });
       if (hasDivergentMemIf)
         bytes *= 0.25;
       bytes += contiguousWindowBytes;
     }
     if (bytes <= 0)
       return {};
-    return OwnerReuse{axis, groupVal, *extent, bytes, quotient, repeatable,
-                      disjointPublications};
+    return std::make_pair(
+        OwnerReuse{axis, groupVal, *extent, bytes, quotient, repeatable,
+                   disjointPublications},
+        stridedBytes);
   };
 
-  auto scoreOf = [](const OwnerReuse &r) -> double {
+  auto scoreOf = [](const OwnerReuse &r, double stridedBytes) -> double {
     int64_t bestBatch = 1;
     for (int64_t w : {2, 4, 8, 16})
       if (r.supports(w, w) || r.supports(w, 2 * w))
         bestBatch = w;
-    return bestBatch > 1 ? double(bestBatch) * r.readBytes : 0.0;
+    if (bestBatch <= 1)
+      return 0.0;
+    return double(bestBatch) * std::max(1e-6, r.readBytes - 0.5 * stridedBytes);
   };
 
   std::optional<OwnerReuse> best;
@@ -490,10 +562,10 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
         d.hasAttr("cpu.owner_group_quotient"))
       continue;
     if (auto cand = evaluateCandidate(h, group.value(), d.getResult(0))) {
-      double sc = scoreOf(*cand);
+      double sc = scoreOf(cand->first, cand->second);
       if (sc > bestScore) {
         bestScore = sc;
-        best = cand;
+        best = cand->first;
       }
     }
   }
@@ -505,10 +577,10 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
     if (!ext || *ext < 2)
       continue;
     if (auto cand = evaluateCandidate(h, *ext, Value{})) {
-      double sc = scoreOf(*cand);
+      double sc = scoreOf(cand->first, cand->second);
       if (sc > bestScore) {
         bestScore = sc;
-        best = cand;
+        best = cand->first;
       }
     }
   }

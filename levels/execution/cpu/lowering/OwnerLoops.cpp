@@ -221,35 +221,43 @@ void fuseReadOnlyPointLoops(func::FuncOp fn, Operation &task, Operation &space,
 
 void unrollShortWindow(Operation &space, unsigned budget) {
   auto &body = space.getRegion(0).front();
-  for (auto loop : llvm::make_early_inc_range(body.getOps<scf::ForOp>())) {
-    auto hi = getConstantIntValue(loop.getUpperBound());
-    if (getConstantIntValue(loop.getLowerBound()) != 0 ||
-        getConstantIntValue(loop.getStep()) != 1 || !hi || *hi < 2 || *hi > 16)
-      continue;
-    // Unrolling a small fixed window exposes constant tap coordinates to
-    // the target compiler. Retain the source accumulator and guard order.
-    auto variesWithTap = [&](auto &self, Value value) -> bool {
-      if (value == loop.getInductionVar())
-        return true;
-      Operation *def = value.getDefiningOp();
-      return def && loop->isAncestor(def) &&
-             def->getName().getDialectNamespace() == "arith" &&
-             llvm::any_of(def->getOperands(),
-                          [&](Value operand) { return self(self, operand); });
-    };
-    bool guardedTap = false;
-    unsigned ops = 0;
-    loop.walk([&](Operation *op) {
-      ++ops;
-      if (auto load = dyn_cast<memref::LoadOp>(op))
-        guardedTap |= isa<scf::IfOp>(load->getParentOp()) &&
-                      llvm::any_of(load.getIndices(), [&](Value index) {
-                        return variesWithTap(variesWithTap, index);
-                      });
-    });
-    if (!guardedTap || ops * *hi > budget)
-      continue;
-    (void)loopUnrollByFactor(loop, *hi);
+  unsigned used = 0;
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (auto loop : llvm::make_early_inc_range(body.getOps<scf::ForOp>())) {
+      auto hi = getConstantIntValue(loop.getUpperBound());
+      if (getConstantIntValue(loop.getLowerBound()) != 0 ||
+          getConstantIntValue(loop.getStep()) != 1 || !hi || *hi < 2 || *hi > 16)
+        continue;
+      // Unrolling a small fixed window exposes constant tap coordinates to
+      // the target compiler. Retain the source accumulator and guard order.
+      auto variesWithTap = [&](auto &self, Value value) -> bool {
+        if (value == loop.getInductionVar())
+          return true;
+        Operation *def = value.getDefiningOp();
+        return def && loop->isAncestor(def) &&
+               def->getName().getDialectNamespace() == "arith" &&
+               llvm::any_of(def->getOperands(),
+                            [&](Value operand) { return self(self, operand); });
+      };
+      bool guardedTap = false;
+      unsigned ops = 0;
+      loop.walk([&](Operation *op) {
+        ++ops;
+        if (auto load = dyn_cast<memref::LoadOp>(op))
+          guardedTap |= isa<scf::IfOp>(load->getParentOp()) &&
+                        llvm::any_of(load.getIndices(), [&](Value index) {
+                          return variesWithTap(variesWithTap, index);
+                        });
+      });
+      unsigned added = ops * (*hi - 1);
+      if (!guardedTap || ops * *hi > budget || used + added > budget)
+        continue;
+      used += added;
+      (void)loopUnrollByFactor(loop, *hi);
+      changed = true;
+    }
   }
 }
 

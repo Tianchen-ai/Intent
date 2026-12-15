@@ -460,8 +460,8 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
       bool guarded = isa<scf::IfOp>(op.getParentOp());
       if (uniform && guarded)
         return reject(&op, "guarded uniform access requires a scalar branch");
-      if (guarded && count && *count < 2 * width &&
-          !machine.maskedContiguousLoads)
+      if (guarded && count &&
+          (*count < 4 || (*count < 2 * width && !machine.maskedContiguousLoads)))
         return reject(&op, "a short guarded range would scalarize memory in every strip");
       if (machine.scalarizesMaskedReads && loop->hasAttr("cpu.segment_member") &&
           !plan.full && !plan.reductions.empty() && !indices.empty() &&

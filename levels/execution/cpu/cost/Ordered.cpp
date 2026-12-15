@@ -126,11 +126,48 @@ namespace {
 // Packing owners into SIMD lanes can turn a contiguous reduction stream into
 // a gather. Interpolate the measured stride-1 and stride-16 FP32 read costs
 // in physical bytes; following iterations can reuse the lines in private cache.
-double stridedFoldBytes(mlir::scf::ForOp loop, mlir::Value owner,
+bool isReassocFp32Fold(mlir::scf::ForOp loop) {
+  using namespace mlir;
+  if (loop.getNumResults() != 1 || !loop.getResult(0).getType().isF32())
+    return false;
+  if (loop->hasAttr("kir.reassociate"))
+    return true;
+  auto yield = dyn_cast<scf::YieldOp>(loop.getBody()->getTerminator());
+  if (!yield || yield.getNumOperands() != 1)
+    return false;
+  if (auto add = yield.getOperand(0).getDefiningOp<arith::AddFOp>())
+    return bitEnumContainsAll(add.getFastmath(), arith::FastMathFlags::reassoc);
+  return false;
+}
+
+double stridedAccessFraction(mlir::func::FuncOp fn, mlir::Operation &space,
+                             const intentdsl::cpu::OwnerReuse &shared,
+                             mlir::Value memref, mlir::ValueRange indices,
+                             double element,
+                             const intentdsl::CallFacts &facts) {
+  using namespace mlir;
+  auto slot = dyn_cast<BlockArgument>(memref);
+  if (!slot || !fn || slot.getOwner() != &fn.front() ||
+      slot.getArgNumber() >= facts.arguments.size() || indices.empty())
+    return 0.;
+  auto *view = facts.arguments[slot.getArgNumber()].getAsObject();
+  auto *strides = view ? view->getArray("strides") : nullptr;
+  if (!strides || strides->size() != indices.size())
+    return 0.;
+  double maxStride = 1.;
+  for (auto [axis, idx] : llvm::enumerate(indices))
+    if (!intentdsl::cpu::invariantOwnerValue(idx, space, shared))
+      maxStride = std::max(
+          maxStride,
+          std::abs(double((*strides)[axis].getAsInteger().value_or(0))));
+  return std::clamp((maxStride - 1.) * element / (15. * sizeof(float)), 0., 1.);
+}
+
+double stridedFoldBytes(mlir::scf::ForOp loop, mlir::Operation &space,
+                        const intentdsl::cpu::OwnerReuse &shared,
                         const intentdsl::CallFacts &facts) {
   using namespace mlir;
-  if (!loop->hasAttr("kir.reassociate") || loop.getNumResults() != 1 ||
-      !loop.getResult(0).getType().isF32() ||
+  if (!isReassocFp32Fold(loop) ||
       intentdsl::cpu::detail::staticIndexValue(loop.getStep(), facts) != 1)
     return 0.;
   auto lo =
@@ -139,30 +176,48 @@ double stridedFoldBytes(mlir::scf::ForOp loop, mlir::Value owner,
       intentdsl::cpu::detail::staticIndexValue(loop.getUpperBound(), facts);
   if (!lo || !hi || *hi <= *lo)
     return 0.;
+  auto fn = loop->getParentOfType<func::FuncOp>();
+  auto tripOf = [&](scf::ForOp f) -> std::optional<double> {
+    auto step = intentdsl::cpu::detail::staticIndexValue(f.getStep(), facts);
+    auto lb =
+        intentdsl::cpu::detail::staticIndexValue(f.getLowerBound(), facts);
+    auto ub =
+        intentdsl::cpu::detail::staticIndexValue(f.getUpperBound(), facts);
+    if (!step || *step <= 0 || !lb || !ub || *ub <= *lb)
+      return std::nullopt;
+    return double((*ub - *lb + *step - 1) / *step);
+  };
   double bytes = 0.;
-  for (auto load : loop.getBody()->getOps<memref::LoadOp>()) {
-    auto indices = load.getIndices();
-    auto slot = dyn_cast<BlockArgument>(load.getMemref());
-    if (!slot ||
-        slot.getOwner() != &loop->getParentOfType<func::FuncOp>().front() ||
-        slot.getArgNumber() >= facts.arguments.size() || indices.empty() ||
-        indices.back() != loop.getInductionVar() ||
-        llvm::count(indices, owner) != 1)
-      continue;
-    auto *view = facts.arguments[slot.getArgNumber()].getAsObject();
-    auto *strides = view ? view->getArray("strides") : nullptr;
-    if (!strides || strides->size() != indices.size() ||
-        strides->back().getAsInteger() != 1)
-      continue;
-    auto axis = llvm::find(indices, owner) - indices.begin();
-    double stride =
-        std::abs(double((*strides)[axis].getAsInteger().value_or(0)));
+  loop.walk([&](Operation *op) {
+    Value mem;
+    ValueRange indices;
+    if (auto load = dyn_cast<memref::LoadOp>(op)) {
+      mem = load.getMemref();
+      indices = load.getIndices();
+    } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
+      mem = store.getMemref();
+      indices = store.getIndices();
+    } else {
+      return;
+    }
     double element =
-        cast<MemRefType>(slot.getType()).getElementTypeBitWidth() / 8.;
+        cast<MemRefType>(mem.getType()).getElementTypeBitWidth() / 8.;
     double fraction =
-        std::clamp((stride - 1.) * element / (15. * sizeof(float)), 0., 1.);
-    bytes += (double(*hi) - *lo) * element * fraction;
-  }
+        stridedAccessFraction(fn, space, shared, mem, indices, element, facts);
+    if (fraction <= 0.)
+      return;
+    double trips = 1.;
+    for (Operation *p = op->getParentOp(); p && p != &space;
+         p = p->getParentOp()) {
+      if (auto f = dyn_cast<scf::ForOp>(p)) {
+        if (auto tr = tripOf(f))
+          trips *= *tr;
+        else
+          return;
+      }
+    }
+    bytes += trips * element * fraction;
+  });
   return bytes;
 }
 
@@ -198,7 +253,7 @@ double meanKeySpan(const intentdsl::cpu::ScoreCachePlan &panel,
 } // namespace
 void ownerCost(Unit &u) {
   u.costModels.push_back(
-      {{"ordered-tasks", u.qualify("ordered-owners"), "17",
+      {{"ordered-tasks", u.qualify("ordered-owners"), "18",
         [](mlir::Operation *o, const StructuralCandidate &c,
            CostContext &ctx) -> llvm::Expected<CostEstimate> {
           auto f = ctx.target.services.get<intentdsl::CallFacts>();
@@ -555,11 +610,11 @@ void ownerCost(Unit &u) {
               }
               return std::nullopt;
             };
+            bool hasReassocFold = false;
             for (auto loop : o->getRegion(0).front().getOps<mlir::scf::ForOp>()) {
               if (together && !panel) {
-                stridedBytes += stridedFoldBytes(
-                    loop, o->getRegion(0).front().getArgument(shared->axis),
-                    *f);
+                hasReassocFold |= isReassocFp32Fold(loop);
+                stridedBytes += stridedFoldBytes(loop, *o, *shared, *f);
                 loop.walk([&](mlir::scf::ForOp inner) {
                   if (!inner.getBody()->getOps<mlir::scf::ForOp>().empty() ||
                       inner.getNumResults() == 0 ||
@@ -605,6 +660,21 @@ void ownerCost(Unit &u) {
                   if (k > 0 && k < 64)
                     regCarryFloats += k;
                 }
+              }
+            }
+            if (together && !panel && hasReassocFold) {
+              auto fn = o->getParentOfType<mlir::func::FuncOp>();
+              for (auto store :
+                   o->getRegion(0).front().getOps<mlir::memref::StoreOp>()) {
+                double element =
+                    mlir::cast<mlir::MemRefType>(store.getMemref().getType())
+                        .getElementTypeBitWidth() /
+                    8.;
+                stridedBytes +=
+                    element * stridedAccessFraction(fn, *o, *shared,
+                                                    store.getMemref(),
+                                                    store.getIndices(), element,
+                                                    *f);
               }
             }
             regCarryFloats = std::max(regCarryFloats, innerVecFloats);
