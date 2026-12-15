@@ -1728,3 +1728,60 @@ def test_segmented_ragged_gemm_matrix_contract():
             out_m = init.clone()
             I.jit(ragged_gemm, backend="mojo", library=library)(tokens, ends, banks, outputs=[out_m])
             torch.testing.assert_close(out_m.float(), ref.float(), atol=atol, rtol=1e-2)
+
+
+def test_weft_csr_spmv_cyclic_and_unmasked_simd():
+    """Verify Weft csr_spmv emits cyclic dynamic schedule plus unmasked SIMD subview/lookup main+tail."""
+    library, Compiler = _require_compiler()
+    from examples.indexing.ops import _csr_spmv
+
+    args = [
+        {"shape": [4097], "strides": [1], "alias_group": 0},
+        {"shape": [262144], "strides": [1], "alias_group": 1},
+        {"shape": [262144], "strides": [1], "alias_group": 2},
+        {"shape": [4096], "strides": [1], "alias_group": 3},
+        {"shape": [4096], "strides": [1], "alias_group": 4},
+    ]
+    opts = {
+        "arch": "x86_64",
+        "vector_bits": 512,
+        "vector_registers": 32,
+        "workers": 8,
+        "calibration": "x86",
+        "l1_cache_bytes": 49152,
+        "l2_cache_bytes": 2097152,
+        "weft_version": "0.2.0",
+        "weft_brgemm_available": True,
+        "weft_brgemm_runtime": "SEQ",
+        "arguments": args,
+    }
+    with Compiler(library) as base:
+        src = I.canonical_ir(_csr_spmv)
+        with base.derive({"exits": {"weft": {"options": opts}}}) as cc_w:
+            pkg, _ = cc_w.compile_runtime(src, exit="weft")
+            data = json.loads(pkg)
+            assert "weft_kernel.subview" in data["task"]
+            assert "weft_kernel.lookup" in data["task"]
+            assert "schedule(dynamic, 1)" in data["host"]
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("weft_core")
+    torch.manual_seed(29)
+    lengths = [0, 1, 7, 15, 16, 17, 31, 32, 33, 0, 513] + [i % 19 for i in range(117)]
+    R = len(lengths)
+    C = 256
+    offsets_list = [0]
+    for length in lengths:
+        offsets_list.append(offsets_list[-1] + length)
+    Z = offsets_list[-1]
+    offsets = torch.tensor(offsets_list, dtype=torch.int32)
+    indices = torch.randint(0, C, (Z,), dtype=torch.int32)
+    vals = (torch.randn((Z,)) * 0.25).to(torch.float32)
+    vec = (torch.randn((C,)) * 0.25).to(torch.float32)
+    ref = torch.empty((R,), dtype=torch.float32)
+    for r in range(R):
+        lo, hi = offsets_list[r], offsets_list[r + 1]
+        ref[r] = 0.0 if lo == hi else (vals[lo:hi] * vec[indices[lo:hi].long()]).sum()
+    out_w = torch.full((R,), -7.0, dtype=torch.float32)
+    I.jit(_csr_spmv, backend="weft", library=library)(offsets, indices, vals, vec, outputs=[out_w])
+    torch.testing.assert_close(out_w, ref, atol=1e-4, rtol=1e-4)

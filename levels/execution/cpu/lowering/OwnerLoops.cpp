@@ -707,6 +707,8 @@ void planSharedRegions(Operation &space, const RowMachine &caps) {
   });
 }
 
+bool hasVariableOwnerTrip(func::FuncOp fn, Operation &space);
+
 struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OwnerLoops)
   OwnerLoops(const CallFacts &facts, const RowMachine &caps)
@@ -730,6 +732,29 @@ struct OwnerLoops : PassWrapper<OwnerLoops, OperationPass<ModuleOp>> {
       fuseReadOnlyPointLoops(fn, task, space, caps, facts);
       planSharedRegions(space, caps);
       vectorizeOwnerLoop(fn, space, facts, caps);
+      if (!space.hasAttr("cpu.worker_grain") &&
+          !space.hasAttr("cpu.fold_tile") &&
+          !taskInterval(space.getRegion(0).front()) &&
+          hasVariableOwnerTrip(fn, space)) {
+        auto count = space.getAttrOfType<IntegerAttr>("cpu.column_partitions");
+        if (!count)
+          count = space.getAttrOfType<IntegerAttr>("cpu.owners");
+        auto width = space.getAttrOfType<IntegerAttr>("cpu.owner_batch");
+        auto span = space.getAttrOfType<IntegerAttr>("cpu.task_owner_span");
+        if (!span)
+          span = space.getAttrOfType<IntegerAttr>("cpu.grain");
+        if (count && width && width.getInt() >= 1 && span) {
+          int64_t batch = width.getInt();
+          int64_t owners = count.getInt(), grain = span.getInt();
+          if (!space.hasAttr("cpu.owner_pitch") && owners >= 2 * batch) {
+            int64_t target = std::max(batch, owners / 64);
+            grain = std::min(grain, ((target + batch - 1) / batch) * batch);
+          }
+          Builder b(fn.getContext());
+          space.setAttr("cpu.worker_grain", b.getI64IntegerAttr(grain));
+          space.setAttr("cpu.cyclic_workers", b.getBoolAttr(owners > grain));
+        }
+      }
     }
   }
 };

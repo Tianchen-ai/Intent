@@ -670,7 +670,9 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
   intentdsl::cpu::HostBuilder host(b, loc);
   Value z0 = host.index(0), c1 = host.index(1);
   Value countVal = host.index(owners), tileVal = host.index(hostGrain);
-  bool dynamic = lowerer.anyTightenedCausalLoop;
+  auto cyclicWorkers = space.getAttrOfType<BoolAttr>("cpu.cyclic_workers");
+  bool dynamic = lowerer.anyTightenedCausalLoop ||
+                 (cyclicWorkers && cyclicWorkers.getValue());
   Value chunksVal =
       dynamic ? host.index((owners + hostGrain - 1) / hostGrain) : Value{};
   Value parallelIf = b.create<arith::AndIOp>(
@@ -730,7 +732,7 @@ static LogicalResult lowerWeftOrdered(Operation &task, OpBuilder &b,
       b.getNamedAttr("has_num_threads", b.getBoolAttr(!managed)),
       b.getNamedAttr("has_if_cond", b.getBoolAttr(!managed)),
       b.getNamedAttr("has_or_reduction", b.getBoolAttr(false))};
-  if (!workerGrain)
+  if (!workerGrain || dynamic)
     ompAttrs.push_back(b.getNamedAttr("chunk_size", b.getI64IntegerAttr(1)));
   if (privateColumns)
     ompAttrs.push_back(b.getNamedAttr("private_columns", privateColumns));

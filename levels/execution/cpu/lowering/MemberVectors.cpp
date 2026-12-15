@@ -278,7 +278,7 @@ std::optional<StripPlan> planStrip(scf::ForOp loop, func::FuncOp fn,
   };
   auto lo = staticCpuIndexVal(fn, loop.getLowerBound());
   auto hi = staticCpuIndexVal(fn, loop.getUpperBound());
-  if (loop->hasAttr("cpu.panel_engine") ||
+  if (loop->hasAttr("cpu.panel_engine") || loop->hasAttr("cpu.scalar_tail") ||
       !loop.getInductionVar().getType().isIndex() ||
       staticCpuIndexVal(fn, loop.getStep()) != 1 ||
       (!lo && !loop->hasAttr("cpu.segment_member")) ||
@@ -1144,6 +1144,64 @@ struct VectorizeMemberStrip : OpRewritePattern<scf::ForOp> {
 
     shared::hoistOwnerScalars(loop, [](Operation *) { return false; });
     Location loc = loop.getLoc();
+    bool splitSegmentTail =
+        !machine.maskedContiguousLoads && !machine.scalarizesMaskedReads &&
+        !plan->full && loop->hasAttr("cpu.segment_member") &&
+        !plan->reductions.empty() && !plan->momentSample && !plan->prefix;
+    if (splitSegmentTail) {
+      std::optional<int64_t> minRampExtent;
+      loop.walk([&](memref::LoadOp load) {
+        auto indices = load.getIndices();
+        if (!indices.empty() && plan->lane(indices.back()) == Lane::Ramp) {
+          int64_t ext = dimOfCpuView(fn, load.getMemref(), "cpu.shape",
+                                     indices.size() - 1);
+          if (ext > 0)
+            minRampExtent =
+                minRampExtent ? std::min(*minRampExtent, ext) : ext;
+        }
+      });
+      rw.setInsertionPoint(loop);
+      Value loVal = loop.getLowerBound(), hiVal = loop.getUpperBound();
+      Value zeroIdx = rw.create<arith::ConstantIndexOp>(loc, 0);
+      Value stepW = rw.create<arith::ConstantIndexOp>(loc, plan->width);
+      Value hasPosSpan = rw.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::sgt, hiVal, loVal);
+      Value rawSpan = rw.create<arith::SubIOp>(loc, hiVal, loVal);
+      Value span = rw.create<arith::SelectOp>(loc, hasPosSpan, rawSpan, zeroIdx);
+      Value fullTrips = rw.create<arith::DivUIOp>(loc, span, stepW);
+      Value fullSpan = rw.create<arith::MulIOp>(loc, fullTrips, stepW);
+      if (minRampExtent) {
+        Value nonneg = rw.create<arith::CmpIOp>(
+            loc, arith::CmpIPredicate::sge, loVal, zeroIdx);
+        Value lim = rw.create<arith::ConstantIndexOp>(loc, *minRampExtent);
+        Value within = rw.create<arith::CmpIOp>(
+            loc, arith::CmpIPredicate::sle, hiVal, lim);
+        Value safe = rw.create<arith::AndIOp>(loc, nonneg, within);
+        fullSpan = rw.create<arith::SelectOp>(loc, safe, fullSpan, zeroIdx);
+      }
+      Value fullEnd = rw.create<arith::AddIOp>(loc, loVal, fullSpan);
+
+      rw.setInsertionPointAfter(loop);
+      auto tailLoop = rw.create<scf::ForOp>(loc, fullEnd, hiVal, loop.getStep(),
+                                            loop.getResults());
+      tailLoop->setAttr("cpu.scalar_tail", rw.getUnitAttr());
+      if (auto reassoc = loop->getAttr("kir.reassociate"))
+        tailLoop->setAttr("kir.reassociate", reassoc);
+      if (!tailLoop.getBody()->empty() &&
+          tailLoop.getBody()->back().hasTrait<OpTrait::IsTerminator>())
+        rw.eraseOp(&tailLoop.getBody()->back());
+      IRMapping tailMap;
+      tailMap.map(loop.getBody()->getArguments(),
+                  tailLoop.getBody()->getArguments());
+      rw.setInsertionPointToStart(tailLoop.getBody());
+      for (Operation &bodyOp : *loop.getBody())
+        rw.clone(bodyOp, tailMap);
+      for (auto [oldRes, tailRes] :
+           llvm::zip_equal(loop.getResults(), tailLoop.getResults()))
+        rw.replaceAllUsesExcept(oldRes, tailRes, tailLoop);
+      rw.modifyOpInPlace(loop, [&] { loop.getUpperBoundMutable().assign(fullEnd); });
+      plan->full = true;
+    }
     auto strip = shared::stripMineOwner(rw, loop, plan->width);
     auto points = strip.points;
     // Carries outside the strip retain their original types. The points
