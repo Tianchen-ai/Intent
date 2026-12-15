@@ -254,6 +254,25 @@ struct ConvertPanelPrimitive : OpConversionPattern<Source> {
           loc, args.getInput(), args.getMagnitudeScratch(),
           args.getFlagScratch(), args.getElements(), args.getScratchElements());
     } else {
+      if constexpr (std::is_same_v<Source, dsa::MemberRampOp>) {
+        if (!cast<MemRefType>(args.getDestination().getType())
+                 .getElementType()
+                 .isSignlessInteger(32))
+          return b.notifyMatchFailure(op, "expected i32 member ramp destination");
+      } else if constexpr (std::is_same_v<Source, dsa::StableFilterOp>) {
+        Type dstElem =
+            cast<MemRefType>(args.getDestination().getType()).getElementType();
+        Type srcElem =
+            cast<MemRefType>(args.getPayload().getType()).getElementType();
+        Type predElem =
+            cast<MemRefType>(args.getPredicate().getType()).getElementType();
+        Type scratchElem =
+            cast<MemRefType>(args.getScratch().getType()).getElementType();
+        if (!dstElem.isSignlessInteger(32) || !srcElem.isSignlessInteger(32) ||
+            !scratchElem.isSignlessInteger(32) ||
+            (!predElem.isF32() && !predElem.isSignlessInteger(32)))
+          return b.notifyMatchFailure(op, "unsupported stable filter types");
+      }
       native = b.template create<Target>(loc, op->getResultTypes(),
                                          args.getOperands());
     }
@@ -331,6 +350,83 @@ struct ScalarInclusiveScan : OpConversionPattern<dsa::InclusiveScanOp> {
           body.create<scf::YieldOp>(loc, next);
         });
     b.eraseOp(op);
+    return success();
+  }
+};
+
+struct ScalarMemberRamp : OpConversionPattern<dsa::MemberRampOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(dsa::MemberRampOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Type elem = cast<MemRefType>(args.getDestination().getType()).getElementType();
+    if (!elem.isSignlessInteger(32))
+      return b.notifyMatchFailure(op, "unsupported scalar member ramp type");
+    Location loc = op.getLoc();
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value step = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value end = b.create<arith::IndexCastOp>(loc, b.getIndexType(), args.getLive());
+    b.create<scf::ForOp>(
+        loc, zero, end, step, ValueRange{},
+        [&](OpBuilder &body, Location loc, Value iv, ValueRange) {
+          Value idx = body.create<arith::IndexCastOp>(loc, body.getI64Type(), iv);
+          Value sum = body.create<arith::AddIOp>(loc, args.getFirst(), idx);
+          Value val = body.create<arith::TruncIOp>(loc, elem, sum);
+          body.create<StoreScalarOp>(loc, args.getDestination(), idx, val);
+          body.create<scf::YieldOp>(loc);
+        });
+    b.eraseOp(op);
+    return success();
+  }
+};
+
+struct ScalarStableFilter : OpConversionPattern<dsa::StableFilterOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(dsa::StableFilterOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    Type dstElem =
+        cast<MemRefType>(args.getDestination().getType()).getElementType();
+    Type srcElem =
+        cast<MemRefType>(args.getPayload().getType()).getElementType();
+    Type predElem =
+        cast<MemRefType>(args.getPredicate().getType()).getElementType();
+    if (!dstElem.isSignlessInteger(32) || !srcElem.isSignlessInteger(32) ||
+        (!predElem.isF32() && !predElem.isSignlessInteger(32)))
+      return b.notifyMatchFailure(op, "unsupported scalar stable filter types");
+    Location loc = op.getLoc();
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value step = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value end = b.create<arith::IndexCastOp>(loc, b.getIndexType(), args.getLive());
+    Value seed = b.create<arith::ConstantIntOp>(loc, 0, 32);
+    Value predZero =
+        predElem.isF32()
+            ? Value(b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0f)))
+            : seed;
+    auto loop = b.create<scf::ForOp>(
+        loc, zero, end, step, ValueRange{seed},
+        [&](OpBuilder &body, Location loc, Value iv, ValueRange carry) {
+          Value idx = body.create<arith::IndexCastOp>(loc, body.getI64Type(), iv);
+          Value pred = body.create<LoadScalarOp>(loc, predElem, args.getPredicate(), idx);
+          Value keep =
+              predElem.isF32()
+                  ? Value(body.create<arith::CmpFOp>(
+                        loc, arith::CmpFPredicate::UNE, pred, predZero))
+                  : Value(body.create<arith::CmpIOp>(
+                        loc, arith::CmpIPredicate::sgt, pred, predZero));
+          body.create<scf::IfOp>(loc, keep, [&](OpBuilder &thenB, Location loc) {
+            Value item =
+                thenB.create<LoadScalarOp>(loc, srcElem, args.getPayload(), idx);
+            Value outIdx =
+                thenB.create<arith::ExtSIOp>(loc, thenB.getI64Type(), carry[0]);
+            thenB.create<StoreScalarOp>(loc, args.getDestination(), outIdx, item);
+            thenB.create<scf::YieldOp>(loc);
+          });
+          Value delta = body.create<arith::ExtUIOp>(loc, body.getI32Type(), keep);
+          Value next = body.create<arith::AddIOp>(loc, carry[0], delta);
+          body.create<scf::YieldOp>(loc, next);
+        });
+    b.replaceOp(op, loop.getResult(0));
     return success();
   }
 };
@@ -612,6 +708,8 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
   illegal(dsa::KeyHistogramOp::getOperationName());
   illegal(dsa::PhiloxStripOp::getOperationName());
   illegal(dsa::InclusiveScanOp::getOperationName());
+  illegal(dsa::MemberRampOp::getOperationName());
+  illegal(dsa::StableFilterOp::getOperationName());
   illegal(dsa::ReserveTicketBatchOp::getOperationName());
   illegal(dsa::LocalFillOp::getOperationName());
   illegal(dsa::TransposePanelOp::getOperationName());
@@ -702,6 +800,21 @@ void ownerSchedulePatterns(Unit &u, DialectGate &gate) {
     patterns.add<ScalarInclusiveScan>(*converter, patterns.getContext());
   };
   u.patterns.push_back({std::move(inclusiveScan), COMPILERINFRA_SOURCE});
+  PatternContribution stableFilter;
+  stableFilter.name = "lower-stable-filter";
+  stableFilter.at = "bangc@callable";
+  stableFilter.kind = PatternKind::Conversion;
+  stableFilter.populate = [](RewritePatternSet &patterns, TypeConverter *converter,
+                             const TargetProfile &profile) {
+    auto *ctx = patterns.getContext();
+    patterns.add<ConvertPanelPrimitive<dsa::MemberRampOp, MemberRampOp>>(
+        *converter, ctx, profile, "exits/bangc::member-ramp", 2);
+    patterns.add<ScalarMemberRamp>(*converter, ctx, 1);
+    patterns.add<ConvertPanelPrimitive<dsa::StableFilterOp, StableFilterOp>>(
+        *converter, ctx, profile, "exits/bangc::stable-filter", 2);
+    patterns.add<ScalarStableFilter>(*converter, ctx, 1);
+  };
+  u.patterns.push_back({std::move(stableFilter), COMPILERINFRA_SOURCE});
   for (StringRef name : {"arith.extf", "arith.truncf"}) {
     gate.dynamicOps.emplace(name.str(), [](Operation *site, const TargetProfile &) {
       return !isBf16Cast(site);

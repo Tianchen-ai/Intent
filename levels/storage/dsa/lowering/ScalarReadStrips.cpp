@@ -6,6 +6,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -529,6 +530,394 @@ struct PromoteLocalInclusiveScan : OpRewritePattern<scf::ForOp> {
   compilerinfra::NumericalOptions numerical;
   mutable unsigned scratchId = 0;
 };
+
+bool isReadOrPure(Operation *op) {
+  return isMemoryEffectFree(op) || isa<LoadElementOp, memref::LoadOp>(op);
+}
+
+bool sameLaneExpr(Value a, scf::ForOp loopA, Value b, scf::ForOp loopB) {
+  if (a == loopA.getInductionVar() && b == loopB.getInductionVar())
+    return true;
+  if (a == b && loopA.isDefinedOutsideOfLoop(a) &&
+      loopB.isDefinedOutsideOfLoop(b))
+    return true;
+  Operation *da = a.getDefiningOp(), *db = b.getDefiningOp();
+  if (!da || !db || da->getBlock() != loopA.getBody() ||
+      db->getBlock() != loopB.getBody() || !isReadOrPure(da) ||
+      !isReadOrPure(db) || da->getNumRegions() != 0 ||
+      db->getNumRegions() != 0 || da->getName() != db->getName() ||
+      da->getNumResults() != 1 || db->getNumResults() != 1 ||
+      a.getType() != b.getType() ||
+      da->getAttrDictionary() != db->getAttrDictionary() ||
+      da->getNumOperands() != db->getNumOperands())
+    return false;
+  for (auto [oa, ob] : llvm::zip(da->getOperands(), db->getOperands()))
+    if (!sameLaneExpr(oa, loopA, ob, loopB))
+      return false;
+  return true;
+}
+
+struct PromoteLocalRowCompact : OpRewritePattern<scf::ForOp> {
+  PromoteLocalRowCompact(scf::ForOp jobs, Value row, int64_t rows,
+                         LocalMemory &memory, int64_t &remaining,
+                         int64_t alignment)
+      : OpRewritePattern(jobs.getContext()), jobs(jobs), row(row), rows(rows),
+        memory(memory), remaining(remaining), alignment(alignment) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp scatterLoop,
+                                PatternRewriter &b) const override {
+    auto sweep = dyn_cast<scf::ForOp>(scatterLoop->getParentOp());
+    if (!sweep || (sweep != jobs && sweep->getParentOp() != jobs) ||
+        scatterLoop.getNumRegionIterArgs() != 1 ||
+        !scatterLoop.getResult(0).getType().isSignlessInteger(32) ||
+        !scatterLoop.getResult(0).use_empty() ||
+        !matchPattern(scatterLoop.getLowerBound(), m_Zero()) ||
+        !matchPattern(scatterLoop.getStep(), m_One()) ||
+        !matchPattern(scatterLoop.getInitArgs()[0], m_Zero()))
+      return failure();
+    int64_t alignElems = std::max<int64_t>(1, alignment / 4);
+    auto liveAttr = getConstantIntValue(scatterLoop.getUpperBound());
+    if (!liveAttr || *liveAttr < alignElems || *liveAttr > INT32_MAX)
+      return failure();
+    int64_t live = *liveAttr;
+    int64_t lanes = llvm::alignTo(live, alignElems);
+
+    auto yield = dyn_cast<scf::YieldOp>(scatterLoop.getBody()->getTerminator());
+    if (!yield || yield.getNumOperands() != 1)
+      return failure();
+    auto prefixAdd = yield.getOperand(0).getDefiningOp<arith::AddIOp>();
+    if (!prefixAdd || prefixAdd->getBlock() != scatterLoop.getBody())
+      return failure();
+    Value carry = scatterLoop.getRegionIterArgs()[0];
+    if (!carry.hasOneUse())
+      return failure();
+    Value delta = prefixAdd.getLhs() == carry
+                      ? prefixAdd.getRhs()
+                      : (prefixAdd.getRhs() == carry ? prefixAdd.getLhs()
+                                                     : Value{});
+    auto deltaExt = delta ? delta.getDefiningOp<arith::ExtUIOp>()
+                          : arith::ExtUIOp{};
+    if (!deltaExt || deltaExt->getBlock() != scatterLoop.getBody() ||
+        !deltaExt.getIn().getType().isInteger(1))
+      return failure();
+    Value keepBit = deltaExt.getIn();
+
+    StoreElementOp localStore;
+    memref::StoreOp extStore;
+    for (Operation &op : scatterLoop.getBody()->without_terminator()) {
+      if (auto s = dyn_cast<StoreElementOp>(op)) {
+        if (localStore || extStore)
+          return failure();
+        localStore = s;
+        continue;
+      }
+      if (auto s = dyn_cast<memref::StoreOp>(op)) {
+        if (localStore || extStore)
+          return failure();
+        extStore = s;
+        continue;
+      }
+      if (!isReadOrPure(&op) || op.getNumRegions() != 0)
+        return failure();
+    }
+    if (!localStore && !extStore)
+      return failure();
+    for (Operation &op : scatterLoop.getBody()->without_terminator()) {
+      if (auto ld = dyn_cast<LoadElementOp>(op))
+        if (localStore && ld.getSource() == localStore.getDestination())
+          return failure();
+      if (auto ld = dyn_cast<memref::LoadOp>(op))
+        if (extStore && ld.getMemref() == extStore.getMemref())
+          return failure();
+    }
+
+    Value storedValue, slotIndex, extRowCoord;
+    if (localStore) {
+      storedValue = localStore.getValue();
+      auto idxCast = localStore.getIndex().getDefiningOp<arith::IndexCastOp>();
+      if (!idxCast || !idxCast.getIn().getType().isIndex())
+        return failure();
+      slotIndex = idxCast.getIn();
+    } else {
+      if (extStore.getIndices().size() != 2)
+        return failure();
+      storedValue = extStore.getValue();
+      extRowCoord = extStore.getIndices()[0];
+      slotIndex = extStore.getIndices()[1];
+    }
+
+    Value iv = scatterLoop.getInductionVar();
+    auto isPresentCond = [&](Value cond) {
+      if (cond == keepBit)
+        return true;
+      auto cmp = cond.getDefiningOp<arith::CmpIOp>();
+      if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::ne)
+        return false;
+      return (cmp.getLhs() == delta && matchPattern(cmp.getRhs(), m_Zero())) ||
+             (cmp.getRhs() == delta && matchPattern(cmp.getLhs(), m_Zero()));
+    };
+    auto valSel = storedValue.getDefiningOp<arith::SelectOp>();
+    if (!valSel || !isPresentCond(valSel.getCondition()))
+      return failure();
+    auto posCast = valSel.getTrueValue().getDefiningOp<arith::IndexCastOp>();
+    if (!posCast || posCast.getIn() != iv ||
+        !posCast.getType().isSignlessInteger(32))
+      return failure();
+    Value fillVal = valSel.getFalseValue();
+    if (!scatterLoop.isDefinedOutsideOfLoop(fillVal) ||
+        !fillVal.getType().isSignlessInteger(32))
+      return failure();
+
+    auto slotSel = slotIndex.getDefiningOp<arith::SelectOp>();
+    if (!slotSel || !isPresentCond(slotSel.getCondition()))
+      return failure();
+    auto validSub = slotSel.getTrueValue().getDefiningOp<arith::SubIOp>();
+    if (!validSub || !matchPattern(validSub.getRhs(), m_One()))
+      return failure();
+    auto countCast = validSub.getLhs().getDefiningOp<arith::IndexCastOp>();
+    if (!countCast || countCast.getIn() != prefixAdd.getResult())
+      return failure();
+    auto tailAdd = slotSel.getFalseValue().getDefiningOp<arith::AddIOp>();
+    if (!tailAdd)
+      return failure();
+    auto matchTail = [&](Value lhs, Value rhs) -> arith::IndexCastOp {
+      auto missingSub = rhs.getDefiningOp<arith::SubIOp>();
+      auto totalCast = lhs.getDefiningOp<arith::IndexCastOp>();
+      if (!missingSub || missingSub.getLhs() != iv ||
+          missingSub.getRhs() != countCast.getResult() || !totalCast ||
+          !scatterLoop.isDefinedOutsideOfLoop(totalCast.getIn()))
+        return {};
+      return totalCast;
+    };
+    arith::IndexCastOp totalCast = matchTail(tailAdd.getLhs(), tailAdd.getRhs());
+    if (!totalCast)
+      totalCast = matchTail(tailAdd.getRhs(), tailAdd.getLhs());
+    if (!totalCast)
+      return failure();
+
+    auto countLoop = totalCast.getIn().getDefiningOp<scf::ForOp>();
+    if (!countLoop || countLoop->getBlock() != scatterLoop->getBlock() ||
+        !countLoop->isBeforeInBlock(scatterLoop) ||
+        countLoop.getNumRegionIterArgs() != 1 ||
+        !matchPattern(countLoop.getLowerBound(), m_Zero()) ||
+        !matchPattern(countLoop.getStep(), m_One()) ||
+        getConstantIntValue(countLoop.getUpperBound()) != live ||
+        !matchPattern(countLoop.getInitArgs()[0], m_Zero()))
+      return failure();
+    for (Operation &op : countLoop.getBody()->without_terminator())
+      if (!isReadOrPure(&op) || op.getNumRegions() != 0)
+        return failure();
+    auto countYield = dyn_cast<scf::YieldOp>(countLoop.getBody()->getTerminator());
+    if (!countYield || countYield.getNumOperands() != 1)
+      return failure();
+    auto countAdd = countYield.getOperand(0).getDefiningOp<arith::AddIOp>();
+    Value countCarry = countLoop.getRegionIterArgs()[0];
+    if (!countAdd || countAdd->getBlock() != countLoop.getBody() ||
+        !countCarry.hasOneUse())
+      return failure();
+    Value countDelta =
+        countAdd.getLhs() == countCarry
+            ? countAdd.getRhs()
+            : (countAdd.getRhs() == countCarry ? countAdd.getLhs() : Value{});
+    if (!countDelta ||
+        !sameLaneExpr(countDelta, countLoop, delta, scatterLoop))
+      return failure();
+
+    for (Operation *user : countLoop.getResult(0).getUsers()) {
+      if (user == totalCast.getOperation()) {
+        if (!llvm::all_of(totalCast->getUsers(), [&](Operation *u) {
+              return scatterLoop->isProperAncestor(u);
+            }))
+          return failure();
+        continue;
+      }
+      Operation *top = user;
+      while (top && top->getBlock() != scatterLoop->getBlock())
+        top = top->getParentOp();
+      if (!top || !scatterLoop->isBeforeInBlock(top))
+        return failure();
+    }
+
+    auto fn = scatterLoop->getParentOfType<func::FuncOp>();
+    Value dstAlloc;
+    TransferOp preloadTransfer;
+    FenceOp preloadFence;
+    BlockArgument extBase;
+    int64_t dstExtraBytes = 0;
+    if (localStore) {
+      auto alloc = localStore.getDestination().getDefiningOp<LocalAllocOp>();
+      if (!alloc || !scatterLoop.isDefinedOutsideOfLoop(alloc) ||
+          int64_t(alloc.getElements()) < lanes)
+        return failure();
+      TransferOp writeback;
+      for (Operation *user : alloc->getUsers()) {
+        if (user == localStore.getOperation())
+          continue;
+        auto xfer = dyn_cast<TransferOp>(user);
+        if (!xfer || xfer->getBlock() != scatterLoop->getBlock())
+          return failure();
+        if (xfer.getDestination() == alloc.getResult() &&
+            xfer->isBeforeInBlock(scatterLoop) && !preloadTransfer) {
+          preloadTransfer = xfer;
+        } else if (xfer.getSource() == alloc.getResult() &&
+                   scatterLoop->isBeforeInBlock(xfer) && !writeback) {
+          writeback = xfer;
+        } else {
+          return failure();
+        }
+      }
+      if (!writeback)
+        return failure();
+      if (preloadTransfer) {
+        if (auto fence = dyn_cast_or_null<FenceOp>(preloadTransfer->getNextNode());
+            fence && fence.getScope() == FenceScope::Transfer)
+          preloadFence = fence;
+      }
+      dstAlloc = alloc.getResult();
+    } else {
+      extBase = dyn_cast<BlockArgument>(extStore.getMemref());
+      if (!extBase || extBase.getOwner() != &fn.front() ||
+          !extBase.hasOneUse() || !hasIndependentView(fn, extBase) ||
+          !scatterLoop.isDefinedOutsideOfLoop(extRowCoord) || extRowCoord != row)
+        return failure();
+      auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(extBase.getArgNumber(),
+                                                          "block.shape");
+      auto layout = fn.getArgAttrOfType<DenseI64ArrayAttr>(extBase.getArgNumber(),
+                                                           "block.strides");
+      if (!shape || shape.asArrayRef() != ArrayRef<int64_t>{rows, live} ||
+          !layout || layout.asArrayRef() != ArrayRef<int64_t>{live, 1})
+        return failure();
+      dstExtraBytes = llvm::alignTo(lanes * 4, alignment);
+    }
+
+    auto isIvIndex = [&](Value idx) {
+      auto cast = idx.getDefiningOp<arith::IndexCastOp>();
+      return cast && cast.getIn() == iv;
+    };
+    Value directF32Pred;
+    if (auto cmp = keepBit.getDefiningOp<arith::CmpFOp>();
+        cmp && cmp.getPredicate() == arith::CmpFPredicate::UNE) {
+      Value cand = matchPattern(cmp.getRhs(), m_AnyZeroFloat())
+                       ? cmp.getLhs()
+                       : (matchPattern(cmp.getLhs(), m_AnyZeroFloat())
+                              ? cmp.getRhs()
+                              : Value{});
+      auto load = cand ? cand.getDefiningOp<LoadElementOp>() : LoadElementOp{};
+      auto srcAlloc =
+          load && load.getType().isF32() &&
+                  load->getBlock() == scatterLoop.getBody() &&
+                  isIvIndex(load.getIndex()) &&
+                  scatterLoop.isDefinedOutsideOfLoop(load.getSource())
+              ? load.getSource().getDefiningOp<LocalAllocOp>()
+              : LocalAllocOp{};
+      if (srcAlloc && srcAlloc.getResult() != dstAlloc &&
+          int64_t(srcAlloc.getElements()) >= live)
+        directF32Pred = srcAlloc.getResult();
+    }
+
+    int64_t laneBytes = llvm::alignTo(lanes * 4, alignment);
+    int64_t maskBytes = directF32Pred ? 0 : laneBytes;
+    int64_t totalExtra = dstExtraBytes + maskBytes + 2 * laneBytes;
+    if (totalExtra > remaining)
+      return failure();
+    remaining -= totalExtra;
+
+    DenseSet<Operation *> deltaNeeded;
+    if (!directF32Pred) {
+      SmallVector<Operation *> worklist{deltaExt.getOperation()};
+      while (!worklist.empty()) {
+        Operation *cur = worklist.pop_back_val();
+        if (!cur || cur->getBlock() != scatterLoop.getBody() ||
+            !deltaNeeded.insert(cur).second)
+          continue;
+        for (Value operand : cur->getOperands())
+          if (Operation *def = operand.getDefiningOp())
+            worklist.push_back(def);
+      }
+    }
+
+    Location loc = scatterLoop.getLoc();
+    Type i32 = b.getI32Type();
+    auto number = [&](int64_t n) -> Value {
+      return b.create<arith::ConstantIntOp>(loc, n, 64);
+    };
+    auto allocPrivate = [&](StringRef prefix) -> Value {
+      auto name = (prefix + "_" + Twine(compactId)).str();
+      memory.privateBuffer(name, i32, lanes);
+      auto memType = MemRefType::get({lanes}, i32, AffineMap{},
+                                     b.getStringAttr("private"));
+      return b.create<LocalAllocOp>(loc, memType, lanes);
+    };
+
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPoint(jobs);
+    if (!dstAlloc)
+      dstAlloc = allocPrivate("compact_dst");
+    Value maskAlloc = directF32Pred ? Value{} : allocPrivate("compact_mask");
+    Value rampAlloc = allocPrivate("compact_ramp");
+    Value scratchAlloc = allocPrivate("compact_scratch");
+    ++compactId;
+    b.create<MemberRampOp>(loc, rampAlloc, number(0), number(live));
+    b.create<FenceOp>(loc, FenceScope::Compute);
+
+    b.setInsertionPoint(scatterLoop);
+    if (!directF32Pred) {
+      Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+      Value step = b.create<arith::ConstantIndexOp>(loc, 1);
+      Value end = b.create<arith::ConstantIndexOp>(loc, live);
+      b.create<scf::ForOp>(
+          loc, zero, end, step, ValueRange{},
+          [&](OpBuilder &mb, Location loc, Value mIv, ValueRange) {
+            IRMapping mapping;
+            mapping.map(iv, mIv);
+            for (Operation &inst : scatterLoop.getBody()->without_terminator())
+              if (deltaNeeded.contains(&inst))
+                mb.clone(inst, mapping);
+            Value idx64 =
+                mb.create<arith::IndexCastOp>(loc, mb.getI64Type(), mIv);
+            mb.create<StoreElementOp>(loc, maskAlloc, idx64,
+                                      mapping.lookup(delta));
+            mb.create<scf::YieldOp>(loc);
+          });
+      b.create<FenceOp>(loc, FenceScope::All);
+    }
+
+    b.create<LocalFillOp>(loc, dstAlloc, number(lanes), fillVal);
+    b.create<FenceOp>(loc, FenceScope::Compute);
+    auto filter = b.create<StableFilterOp>(
+        loc, i32, dstAlloc, rampAlloc,
+        directF32Pred ? directF32Pred : maskAlloc, scratchAlloc, number(live));
+    b.create<FenceOp>(loc, FenceScope::Compute);
+
+    if (extStore) {
+      Value row64 = b.create<arith::IndexCastOp>(loc, b.getI64Type(), extRowCoord);
+      auto external = MemRefType::get({ShapedType::kDynamic}, i32, AffineMap{},
+                                      b.getStringAttr("external"));
+      Value destination =
+          b.create<LinearAddressOp>(loc, external, extBase, row64, number(live));
+      b.create<TransferOp>(loc, destination, dstAlloc, number(live), false);
+      b.create<FenceOp>(loc, FenceScope::Transfer);
+    }
+
+    b.eraseOp(scatterLoop);
+    if (totalCast && totalCast.use_empty())
+      b.eraseOp(totalCast);
+    b.replaceOp(countLoop, filter.getCount());
+    if (preloadFence)
+      b.eraseOp(preloadFence);
+    if (preloadTransfer)
+      b.eraseOp(preloadTransfer);
+    return success();
+  }
+
+  scf::ForOp jobs;
+  Value row;
+  int64_t rows;
+  LocalMemory &memory;
+  int64_t &remaining;
+  int64_t alignment;
+  mutable unsigned compactId = 0;
+};
 } // namespace
 
 void addScalarRowStripPatterns(mlir::RewritePatternSet &patterns, mlir::scf::ForOp jobs,
@@ -538,12 +927,15 @@ void addScalarRowStripPatterns(mlir::RewritePatternSet &patterns, mlir::scf::For
   patterns.add<PublishOwnerRow>(jobs, row, rows, memory, remaining, alignment);
 }
 
-void promoteLocalRowScans(mlir::scf::ForOp jobs, LocalMemory &memory,
-                          int64_t &remaining, int64_t alignment,
+void promoteLocalRowScans(mlir::scf::ForOp jobs, mlir::Value row, int64_t rows,
+                          LocalMemory &memory, int64_t &remaining,
+                          int64_t alignment,
                           const compilerinfra::NumericalOptions &numerical) {
   RewritePatternSet patterns(jobs.getContext());
   patterns.add<PromoteLocalInclusiveScan>(jobs, memory, remaining, alignment,
                                           numerical);
+  patterns.add<PromoteLocalRowCompact>(jobs, row, rows, memory, remaining,
+                                       alignment);
   walkAndApplyPatterns(jobs, FrozenRewritePatternSet(std::move(patterns)));
 }
 

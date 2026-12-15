@@ -46,6 +46,8 @@ void loadRuntimeSources(TerminalPrinter &p) {
       {"exits/bangc::ieee-sqrt-rn", "runtime/bangc/kernels/ieee_math.mlu"},
       {"exits/bangc::ieee-half-rn", "runtime/bangc/kernels/half.mlu"},
       {"exits/bangc::inclusive-scan", "runtime/bangc/kernels/scan.mlu"},
+      {"exits/bangc::member-ramp", "runtime/bangc/kernels/selection.mlu"},
+      {"exits/bangc::stable-filter", "runtime/bangc/kernels/selection.mlu"},
       {"exits/bangc::moments-reduce", "runtime/bangc/kernels/moments.mlu"},
       {"exits/bangc::moments-merge", "runtime/bangc/kernels/moments.mlu"},
       {"exits/bangc::philox4x32-linear", "runtime/bangc/kernels/philox.mlu"},

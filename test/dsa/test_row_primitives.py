@@ -4,7 +4,23 @@ import json
 from compilerinfra import Compiler
 from conftest import resolve_compiler_library
 import intentdsl as I
-from examples.indexing.ops import cumsum
+from examples.indexing.ops import cumsum, nonzero
+
+
+@I.kernel
+def _nonzero_i32(
+    values: I.In[I.i32, ("M", "N")],
+    indices: I.Out[I.i32, ("M", "N")],
+    counts: I.Out[I.i32, ("M",)],
+):
+    for r in I.parallel(values.dim(0)):
+        keep = values[r, :] != I.i32(0)
+        ones = I.cast(keep, I.i32)
+        ranks = I.cumsum(ones, axis=0, inclusive=False)
+        cols = I.indices(I.domain(0, values.dim(1)))
+        indices[r, :] = I.i32(-1)
+        I.scatter_unique(indices, (r, ranks), I.cast(cols, I.i32), valid=keep)
+        counts[r] = I.sum(ones, axis=0)
 
 
 def _mlu370_options(shapes, **extra):
@@ -47,3 +63,40 @@ def test_fp32_cumsum_propagates_fastmath_to_inclusive_scan():
             strict_pkg = json.loads(strict_cc.compile(canonical, exit="bangc"))
         assert "dsa.inclusive_scan" not in strict_dsa
         assert "tile_prefix(" not in strict_pkg["source"]
+
+
+def test_row_compaction_promotes_to_stable_filter_with_scalar_fallback():
+    with Compiler(resolve_compiler_library()) as base:
+        wide_ir = I.canonical_ir(nonzero, dimensions={"M": 64, "N": 4096})
+        wide_opts = _mlu370_options([(64, 4096), (64, 4096), (64,)])
+        with base.derive({"exits": {"bangc": {"options": wide_opts}}}) as wide_cc:
+            dsa_ir = wide_cc.compile(
+                wide_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            pkg = json.loads(wide_cc.compile(wide_ir, exit="bangc"))
+        assert "dsa.member_ramp" in dsa_ir
+        assert "dsa.stable_filter" in dsa_ir
+        assert "i32_ramp(" in pkg["source"]
+        assert "int " in pkg["source"] and "=filter_i32(" in pkg["source"]
+        assert pkg["source"].count("GDRAM2NRAM") == 1
+
+        i32_ir = I.canonical_ir(_nonzero_i32, dimensions={"M": 4, "N": 64})
+        i32_opts = _mlu370_options([(4, 64), (4, 64), (4,)])
+        with base.derive({"exits": {"bangc": {"options": i32_opts}}}) as i32_cc:
+            i32_dsa = i32_cc.compile(
+                i32_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            i32_pkg = json.loads(i32_cc.compile(i32_ir, exit="bangc"))
+        assert "dsa.stable_filter" in i32_dsa
+        assert "=filter_i32(" in i32_pkg["source"]
+
+        tiny_ir = I.canonical_ir(nonzero, dimensions={"M": 3, "N": 5})
+        tiny_opts = _mlu370_options([(3, 5), (3, 5), (3,)])
+        with base.derive({"exits": {"bangc": {"options": tiny_opts}}}) as tiny_cc:
+            tiny_dsa = tiny_cc.compile(
+                tiny_ir, exit="bangc", through="dsa@supplied", text=True
+            ).decode()
+            tiny_pkg = json.loads(tiny_cc.compile(tiny_ir, exit="bangc"))
+        assert "dsa.stable_filter" not in tiny_dsa
+        assert "=filter_i32(" not in tiny_pkg["source"]
+

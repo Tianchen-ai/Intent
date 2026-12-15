@@ -24,7 +24,8 @@
 namespace intentdsl::dsa {
 void addScalarRowStripPatterns(mlir::RewritePatternSet &, mlir::scf::ForOp,
                                mlir::Value, int64_t, LocalMemory &, int64_t &, int64_t);
-void promoteLocalRowScans(mlir::scf::ForOp, LocalMemory &, int64_t &, int64_t,
+void promoteLocalRowScans(mlir::scf::ForOp, mlir::Value, int64_t, LocalMemory &,
+                          int64_t &, int64_t,
                           const compilerinfra::NumericalOptions &);
 namespace {
 using namespace mlir;
@@ -602,7 +603,7 @@ LogicalResult stageIndexedRowLoops(func::FuncOp fn, scf::ForOp jobs, Value row,
   compilerinfra::NumericalOptions opts = profile.numerical;
   if (auto *fmp = profile.services.get<intentdsl::kir::FastMathPolicy>())
     opts.defaultFastMath = opts.defaultFastMath | fmp->defaultFlags;
-  promoteLocalRowScans(jobs, memory, remaining, caps.alignment, opts);
+  promoteLocalRowScans(jobs, row, rows, memory, remaining, caps.alignment, opts);
   if (remaining == initial)
     return success();
   return memory.bind(fn, true);

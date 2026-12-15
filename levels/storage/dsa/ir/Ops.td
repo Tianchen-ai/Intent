@@ -290,6 +290,16 @@ def InclusiveScanOp : Inst<"inclusive_scan",
          Arg<AnyMemRef, "", [MemRead]>:$source,
          Arg<AnyMemRef, "", [MemWrite]>:$scratch,
          I64:$lanes, I64:$live), (outs)>;
+def MemberRampOp : Inst<"member_ramp",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$destination, I64:$first, I64:$live),
+    (outs)>;
+def StableFilterOp : Inst<"stable_filter",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$destination,
+         Arg<AnyMemRef, "", [MemRead]>:$payload,
+         Arg<AnyMemRef, "", [MemRead]>:$predicate,
+         Arg<AnyMemRef, "", [MemWrite]>:$scratch,
+         I64:$live),
+    (outs I32:$count)>;
 
 def SegmentedProductOp : Inst<"segmented_product",
     (ins Arg<AnyMemRef, "", [MemWrite]>:$output,
