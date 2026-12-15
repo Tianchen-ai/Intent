@@ -320,6 +320,121 @@ struct PrivateTickets : OpConversionPattern<kir::MemberTicket> {
   }
 };
 
+bool isUnitRampTensor(Value value) {
+  while (true) {
+    if (auto cast = value.getDefiningOp<tensor::CastOp>()) {
+      value = cast.getSource();
+      continue;
+    }
+    if (auto bridge = value.getDefiningOp<UnrealizedConversionCastOp>();
+        bridge && bridge.getInputs().size() == 1) {
+      value = bridge.getInputs().front();
+      continue;
+    }
+    break;
+  }
+  auto gen = value.getDefiningOp<tensor::GenerateOp>();
+  if (!gen || gen.getBody().empty() ||
+      gen.getBody().front().getNumArguments() != 1)
+    return false;
+  Block &block = gen.getBody().front();
+  Value iv = block.getArgument(0);
+  auto invariant = [&](Value v) {
+    return v.getParentRegion() != &gen.getBody() ||
+           matchPattern(v, m_Constant());
+  };
+  auto isUnitExpr = [&](auto &self, Value expr) -> bool {
+    if (expr == iv)
+      return true;
+    Operation *def = expr.getDefiningOp();
+    if (!def || def->getParentRegion() != &gen.getBody())
+      return false;
+    if (auto ext = dyn_cast<tensor::ExtractOp>(def))
+      return ext.getIndices().size() == 1 && ext.getIndices().front() == iv &&
+             isUnitRampTensor(ext.getTensor());
+    if (auto cast = dyn_cast<arith::IndexCastOp>(def))
+      return ((cast.getIn().getType().isIndex() &&
+               cast.getType().isSignlessInteger(64)) ||
+              (cast.getIn().getType().isSignlessInteger(64) &&
+               cast.getType().isIndex())) &&
+             self(self, cast.getIn());
+    if (auto cast = dyn_cast<arith::IndexCastUIOp>(def))
+      return ((cast.getIn().getType().isIndex() &&
+               cast.getType().isSignlessInteger(64)) ||
+              (cast.getIn().getType().isSignlessInteger(64) &&
+               cast.getType().isIndex())) &&
+             self(self, cast.getIn());
+    if (auto add = dyn_cast<arith::AddIOp>(def)) {
+      if (!add.getType().isIndex() && !add.getType().isSignlessInteger(64))
+        return false;
+      return (invariant(add.getLhs()) && self(self, add.getRhs())) ||
+             (invariant(add.getRhs()) && self(self, add.getLhs()));
+    }
+    return false;
+  };
+  return isUnitExpr(isUnitExpr, block.back().getOperand(0));
+}
+
+std::array<Value, 4> emitPhiloxQuad(OpBuilder &b, Location loc, Value seed,
+                                    Value ctr, bool wideningMultiply) {
+  auto word = [&](uint32_t v) -> Value {
+    return b.create<arith::ConstantIntOp>(loc, v, 32);
+  };
+  auto shift64 = [&](Value x, unsigned s) -> Value {
+    return b.create<arith::ShRUIOp>(
+        loc, x, b.create<arith::ConstantIntOp>(loc, s, 64));
+  };
+  auto low = [&](Value x) -> Value {
+    return b.create<arith::TruncIOp>(loc, b.getI32Type(), x);
+  };
+  Value x = low(ctr), y = low(shift64(ctr, 32)), z = word(0), w = word(0),
+        k0 = low(seed), k1 = low(shift64(seed, 32));
+  for (unsigned round = 0; round < 10; ++round) {
+    auto product = [&](Value n, uint32_t m) -> std::pair<Value, Value> {
+      if (wideningMultiply) {
+        Value wide = b.create<arith::ExtUIOp>(loc, b.getI64Type(), n);
+        Value factor = b.create<arith::ConstantIntOp>(loc, m, 64);
+        Value full = b.create<arith::MulIOp>(loc, wide, factor);
+        return {low(shift64(full, 32)), low(full)};
+      }
+      auto hi = [&](Value v) -> Value {
+        return b.create<arith::ShRUIOp>(loc, v, word(16));
+      };
+      auto lo = [&](Value v) -> Value {
+        return b.create<arith::AndIOp>(loc, v, word(65535));
+      };
+      auto mul = [&](Value a, uint32_t c) -> Value {
+        return b.create<arith::MulIOp>(loc, a, word(c));
+      };
+      auto add = [&](Value a, Value c) -> Value {
+        return b.create<arith::AddIOp>(loc, a, c);
+      };
+      Value a = hi(n), d = lo(n);
+      Value cross = add(mul(a, m & 65535), hi(mul(d, m & 65535)));
+      Value high = add(add(mul(a, m >> 16), hi(cross)),
+                       hi(add(lo(cross), mul(d, m >> 16))));
+      return {high, mul(n, m)};
+    };
+    auto left = product(x, 0xd2511f53), right = product(z, 0xcd9e8d57);
+    x = b.create<arith::XOrIOp>(loc, right.first,
+                                b.create<arith::XOrIOp>(loc, y, k0));
+    z = b.create<arith::XOrIOp>(loc, left.first,
+                                b.create<arith::XOrIOp>(loc, w, k1));
+    y = right.second;
+    w = left.second;
+    k0 = b.create<arith::AddIOp>(loc, k0, word(0x9e3779b9));
+    k1 = b.create<arith::AddIOp>(loc, k1, word(0xbb67ae85));
+  }
+  Value scale = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0x1p-24f));
+  Value shift8 = word(8);
+  auto toUniform = [&](Value bits) -> Value {
+    Value mant = b.create<arith::ShRUIOp>(loc, bits, shift8);
+    return b.create<arith::MulFOp>(
+        loc, b.create<arith::SIToFPOp>(loc, b.getF32Type(), mant), scale);
+  };
+  return {toUniform(x), toUniform(y), toUniform(z), toUniform(w)};
+}
+
 struct UniformPoints : OpConversionPattern<kir::MemberUniform> {
   UniformPoints(TypeConverter &converter, MLIRContext *ctx, bool wideningMultiply)
       : OpConversionPattern(converter, ctx), wideningMultiply(wideningMultiply) {}
@@ -336,6 +451,80 @@ struct UniformPoints : OpConversionPattern<kir::MemberUniform> {
     Location loc = op.getLoc();
     auto type = mlir::cast<RankedTensorType>(op.getResult().getType());
     auto extent = length(rw, loc, counter);
+    auto space = op->getParentOfType<OrderedOwnerSpace>();
+    auto widthAttr =
+        space ? space->getAttrOfType<IntegerAttr>(CpuMembers::projectionAttr)
+              : IntegerAttr{};
+    int64_t width = widthAttr ? widthAttr.getInt() : 0;
+    if (width >= 16 && width * int64_t(sizeof(float)) <= 16384 &&
+        getConstantIntValue(extent) == width && isUnitRampTensor(counter)) {
+      int64_t activeBlocks = (width + 6) / 4;
+      int64_t paddedBlocks = llvm::alignTo(activeBlocks, 16);
+      auto allocPrivate = [&](int64_t n) -> Value {
+        auto buf = rw.create<memref::AllocaOp>(
+            loc, MemRefType::get({n}, rw.getF32Type()));
+        buf->setAttr("cpu.task_private", rw.getUnitAttr());
+        return buf.getResult();
+      };
+      std::array<Value, 4> lanes = {
+          allocPrivate(paddedBlocks), allocPrivate(paddedBlocks),
+          allocPrivate(paddedBlocks), allocPrivate(paddedBlocks)};
+      Value staged = allocPrivate(4 * activeBlocks);
+
+      Value c0 = rw.create<arith::ConstantIndexOp>(loc, 0);
+      Value c1 = rw.create<arith::ConstantIndexOp>(loc, 1);
+      Value c2 = rw.create<arith::ConstantIndexOp>(loc, 2);
+      Value c3 = rw.create<arith::ConstantIndexOp>(loc, 3);
+      Value c4 = rw.create<arith::ConstantIndexOp>(loc, 4);
+      Value cActive = rw.create<arith::ConstantIndexOp>(loc, activeBlocks);
+      Value cPadded = rw.create<arith::ConstantIndexOp>(loc, paddedBlocks);
+
+      DenseMap<Value, Value> points0;
+      Value base = point(rw, loc, counter, c0, points0);
+      Value c3_64 = rw.create<arith::ConstantIntOp>(loc, 3, 64);
+      Value cMask4 = rw.create<arith::ConstantIntOp>(loc, -4, 64);
+      Value c2_64 = rw.create<arith::ConstantIntOp>(loc, 2, 64);
+      Value shift = rw.create<arith::IndexCastOp>(
+          loc, rw.getIndexType(), rw.create<arith::AndIOp>(loc, base, c3_64));
+      Value alignedBase = rw.create<arith::AndIOp>(loc, base, cMask4);
+
+      rw.create<scf::ForOp>(
+          loc, c0, cPadded, c1, ValueRange{},
+          [&](OpBuilder &b, Location at, Value blk, ValueRange) {
+            Value blk64 = b.create<arith::IndexCastOp>(at, b.getI64Type(), blk);
+            Value byteStep = b.create<arith::ShLIOp>(at, blk64, c2_64);
+            Value blockIdx = b.create<arith::AddIOp>(at, alignedBase, byteStep);
+            Value ctr = b.create<arith::ShRUIOp>(at, blockIdx, c2_64);
+            auto quad = emitPhiloxQuad(b, at, seed, ctr, wideningMultiply);
+            for (unsigned r = 0; r < 4; ++r)
+              b.create<memref::StoreOp>(at, quad[r], lanes[r], ValueRange{blk});
+            b.create<scf::YieldOp>(at);
+          });
+
+      rw.create<scf::ForOp>(
+          loc, c0, cActive, c1, ValueRange{},
+          [&](OpBuilder &b, Location at, Value blk, ValueRange) {
+            Value baseOff = b.create<arith::MulIOp>(at, blk, c4);
+            Value off1 = b.create<arith::AddIOp>(at, baseOff, c1);
+            Value off2 = b.create<arith::AddIOp>(at, baseOff, c2);
+            Value off3 = b.create<arith::AddIOp>(at, baseOff, c3);
+            Value u0 = b.create<memref::LoadOp>(at, lanes[0], ValueRange{blk});
+            Value u1 = b.create<memref::LoadOp>(at, lanes[1], ValueRange{blk});
+            Value u2 = b.create<memref::LoadOp>(at, lanes[2], ValueRange{blk});
+            Value u3 = b.create<memref::LoadOp>(at, lanes[3], ValueRange{blk});
+            b.create<memref::StoreOp>(at, u0, staged, ValueRange{baseOff});
+            b.create<memref::StoreOp>(at, u1, staged, ValueRange{off1});
+            b.create<memref::StoreOp>(at, u2, staged, ValueRange{off2});
+            b.create<memref::StoreOp>(at, u3, staged, ValueRange{off3});
+            b.create<scf::YieldOp>(at);
+          });
+
+      rw.replaceOp(op, generate(rw, loc, type, extent, [&](OpBuilder &b, Value i) {
+        Value idx = b.create<arith::AddIOp>(loc, i, shift);
+        return b.create<memref::LoadOp>(loc, staged, ValueRange{idx}).getResult();
+      }));
+      return success();
+    }
     rw.replaceOp(op, generate(rw, loc, type, extent, [&](OpBuilder &b, Value i) {
       DenseMap<Value, Value> points;
       Value idx = point(b, loc, counter, i, points);
