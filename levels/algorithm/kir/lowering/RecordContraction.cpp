@@ -44,6 +44,13 @@ Value withConstant(Value value, StringRef opcode, int64_t n) {
   return constant(arg(op, 1), n) ? arg(op, 0) : Value{};
 }
 
+Value withCommutativeConstant(Value value, StringRef opcode, int64_t n) {
+  auto *op = asMap(value, opcode, 2);
+  if (constant(arg(op, 1), n))
+    return arg(op, 0);
+  return constant(arg(op, 0), n) ? arg(op, 1) : Value{};
+}
+
 bool sameIndex(Value wrapped, Value index) {
   if (wrapped == index)
     return true;
@@ -141,6 +148,71 @@ struct RecordAccess {
            withConstant(arg(at, 1), "rem", layout.group) == lanes &&
            subgroup(withConstant(withConstant(first(arg(shift, 1), "cast"), "mul",
                                                layout.nibbleBits), "rem", 2));
+  }
+
+  bool isHalf128(Value value) {
+    return withConstant(value, "floordiv", 128) == lanes;
+  }
+
+  bool isQuad32(Value value) {
+    return withConstant(withConstant(value, "floordiv", 32), "rem", 128) ==
+           lanes;
+  }
+
+  bool isLane32(Value value) {
+    return withConstant(value, "rem", 32) == lanes;
+  }
+
+  bool unpackQ6Low(Value value, const BitPlaneSpec &p) {
+    auto *shift =
+        asMap(withCommutativeConstant(value, "bit_and", (1 << p.bitWidth) - 1),
+              "shr", 2);
+    if (!shift)
+      return false;
+    Value qHalf = withCommutativeConstant(first(arg(shift, 1), "cast"), "mul",
+                                          p.shiftUnit);
+    if (!isQuad32(withConstant(qHalf, "floordiv", 2)))
+      return false;
+    auto *at = asMap(byteIndex(arg(shift, 0)), "add", 2);
+    if (!at)
+      return false;
+    Value base = isLane32(arg(at, 1))
+                     ? arg(at, 0)
+                     : (isLane32(arg(at, 0)) ? arg(at, 1) : Value{});
+    auto *sum = asMap(base, "add", 2);
+    if (!sum)
+      return false;
+    auto matchTerms = [&](Value hTerm, Value qTerm) {
+      return isHalf128(
+                 withCommutativeConstant(hTerm, "mul", p.halfStride)) &&
+             isQuad32(withConstant(
+                 withCommutativeConstant(qTerm, "mul", p.quadByteStep), "rem",
+                 2));
+    };
+    return p.baseByte == 0 && p.quadShiftMode == 0 && p.destBitOffset == 0 &&
+           (matchTerms(arg(sum, 0), arg(sum, 1)) ||
+            matchTerms(arg(sum, 1), arg(sum, 0)));
+  }
+
+  bool unpackQ6High(Value value, const BitPlaneSpec &p) {
+    auto *shift =
+        asMap(withCommutativeConstant(value, "bit_and", (1 << p.bitWidth) - 1),
+              "shr", 2);
+    if (!shift)
+      return false;
+    if (!isQuad32(withCommutativeConstant(first(arg(shift, 1), "cast"), "mul",
+                                          p.shiftUnit)))
+      return false;
+    auto *at = asMap(byteIndex(arg(shift, 0)), "add", 2);
+    if (!at)
+      return false;
+    Value base = isLane32(arg(at, 1))
+                     ? arg(at, 0)
+                     : (isLane32(arg(at, 0)) ? arg(at, 1) : Value{});
+    Value halfScaled = withCommutativeConstant(base, "add", p.baseByte);
+    return p.quadByteStep == 0 && p.quadShiftMode == 1 &&
+           isHalf128(
+               withCommutativeConstant(halfScaled, "mul", p.halfStride));
   }
 };
 
@@ -259,53 +331,127 @@ struct FuseRecordFold : RewritePattern {
         inner->getNumOperands() != 1 || item->getAttrOfType<StringAttr>("layout") != "i")
       return b.notifyMatchFailure(store, "group contributions do not form a complete inner loop");
     Value group = inner->getRegion(0).front().getArgument(0);
-    auto *scaled = asMap(arg(item, 1), "mul", 2);
-    auto *delta = asMap(arg(scaled, 1), "sub", 2);
-    auto *pos = asMap(arg(delta, 0), "mul", 2), *neg = asMap(arg(delta, 1), "mul", 2);
-    auto *positive = asMap(sumInput(first(arg(pos, 1), "cast")), "mul", 2);
-    auto *negative = asMap(sumInput(first(arg(neg, 1), "cast")), "mul", 2);
-    auto *product = asMap(arg(positive, 0), "mul", 2);
-    Value codes = arg(positive, 1);
-    if (!sameIndex(arg(item, 2), group) || !codes || arg(negative, 1) != codes)
-      return b.notifyMatchFailure(store, "gain and correction do not share integer codes");
-    auto *groupChoice = asMap(arg(product, 0), "select", 3);
-    Value j = withConstant(arg(groupChoice, 0), "lt", Q4KRecord::halfGroups);
-    Value lanes = withConstant(j, "floordiv", Q4KRecord::group);
-    auto *laneRange = asOp(arg(asOp(lanes, "kir.indices", 1), 0), "kir.domain", 3);
-    if (!constant(arg(laneRange, 0), 0) || !constant(arg(laneRange, 1), Q4KRecord::elements) ||
-        !constant(arg(laneRange, 2), 1))
-      return b.notifyMatchFailure(store, "packed product does not cover one record");
-    auto *encode = quantizedMultiply(codes);
-    Value x = arg(asOp(arg(encode, 0), "kir.view_load", 2), 0);
-    auto *bits = asMap(first(first(arg(pos, 0), "cast"), "bitcast"), "bit_or", 2);
-    Value weights = arg(asOp(first(arg(bits, 0), "cast"), "kir.view_load", 4), 0);
+    if (!sameIndex(arg(item, 2), group))
+      return b.notifyMatchFailure(store, "group store index disagrees with inner loop");
+
     auto port = [&](Value value) -> BlockArgument {
       auto arg = value ? dyn_cast<BlockArgument>(value) : BlockArgument{};
       return arg && arg.getOwner() == &fn.front() ? arg : BlockArgument{};
     };
+
+    Value weights, x, scale, codes, lanes;
+    Operation *encode = nullptr;
+    bool isQ6K = false;
+
+    auto *outerMul = asMap(arg(item, 1), "mul", 2);
+    auto *q6ScalePair = asMap(arg(outerMul, 0), "mul", 2);
+    Value q6Total = sumInput(first(arg(outerMul, 1), "cast"));
+    if (q6ScalePair && q6Total) {
+      isQ6K = true;
+      auto *prodOuter = asMap(q6Total, "mul", 2);
+      auto *prodInner = asMap(arg(prodOuter, 0), "mul", 2);
+      Value centered = arg(prodInner, 0);
+      codes = arg(prodInner, 1);
+      Value subCast = first(arg(prodOuter, 1), "cast");
+      Value subBits = first(subCast, "bitcast");
+      auto *subGather = asOp(subBits, "kir.gather", 4);
+      auto *subIndices = asOp(arg(subGather, 1), "kir.pack", 3);
+      if (!codes || !subCast || !isa<RankedTensorType>(subCast.getType()) ||
+          !cast<RankedTensorType>(subCast.getType())
+               .getElementType()
+               .isSignlessInteger(8) ||
+          !subGather || !constant(arg(subGather, 2), 1) ||
+          arg(subIndices, 0) != row || arg(subIndices, 1) != group)
+        return b.notifyMatchFailure(store, "sub-block scale gather disagrees with Q6_K");
+      weights = arg(subGather, 0);
+      Value subGroup = withCommutativeConstant(arg(subIndices, 2), "add",
+                                               kQ6KSpec.subScaleOffset);
+      lanes = withConstant(subGroup, "floordiv", kQ6KSpec.subBlockElements);
+      auto *laneRange =
+          asOp(arg(asOp(lanes, "kir.indices", 1), 0), "kir.domain", 3);
+      if (!constant(arg(laneRange, 0), 0) ||
+          !constant(arg(laneRange, 1), kQ6KSpec.blockElements) ||
+          !constant(arg(laneRange, 2), 1))
+        return b.notifyMatchFailure(store, "packed product does not cover one Q6_K record");
+      encode = quantizedMultiply(codes);
+      x = arg(asOp(arg(encode, 0), "kir.view_load", 2), 0);
+      RecordAccess access{weights, row, group, lanes, {}};
+      Value dCandidate0 = arg(q6ScalePair, 0), dCandidate1 = arg(q6ScalePair, 1);
+      if (access.half(dCandidate0, kQ6KSpec.superScaleOffset))
+        scale = dCandidate1;
+      else if (access.half(dCandidate1, kQ6KSpec.superScaleOffset))
+        scale = dCandidate0;
+      else
+        return b.notifyMatchFailure(store, "super-block scale disagrees with Q6_K");
+      Value combined = withConstant(centered, "sub", kQ6KSpec.zeroBias);
+      auto *planesOr = asMap(combined, "bit_or", 2);
+      if (!planesOr)
+        return b.notifyMatchFailure(store, "missing Q6_K bit-plane assembly");
+      Value lBits = arg(planesOr, 0);
+      Value hBits =
+          withConstant(arg(planesOr, 1), "shl", kQ6KSpec.planes[1].destBitOffset);
+      if (!hBits) {
+        lBits = arg(planesOr, 1);
+        hBits = withConstant(arg(planesOr, 0), "shl",
+                             kQ6KSpec.planes[1].destBitOffset);
+      }
+      if (!hBits || !access.unpackQ6Low(lBits, kQ6KSpec.planes[0]) ||
+          !access.unpackQ6High(hBits, kQ6KSpec.planes[1]))
+        return b.notifyMatchFailure(store, "packed bit-planes disagree with Q6_K");
+    } else {
+      auto *scaled = outerMul;
+      auto *delta = asMap(arg(scaled, 1), "sub", 2);
+      auto *pos = asMap(arg(delta, 0), "mul", 2),
+           *neg = asMap(arg(delta, 1), "mul", 2);
+      auto *positive = asMap(sumInput(first(arg(pos, 1), "cast")), "mul", 2);
+      auto *negative = asMap(sumInput(first(arg(neg, 1), "cast")), "mul", 2);
+      auto *product = asMap(arg(positive, 0), "mul", 2);
+      codes = arg(positive, 1);
+      if (!codes || arg(negative, 1) != codes)
+        return b.notifyMatchFailure(store, "gain and correction do not share integer codes");
+      auto *groupChoice = asMap(arg(product, 0), "select", 3);
+      Value j = withConstant(arg(groupChoice, 0), "lt", Q4KRecord::halfGroups);
+      lanes = withConstant(j, "floordiv", Q4KRecord::group);
+      auto *laneRange =
+          asOp(arg(asOp(lanes, "kir.indices", 1), 0), "kir.domain", 3);
+      if (!constant(arg(laneRange, 0), 0) ||
+          !constant(arg(laneRange, 1), Q4KRecord::elements) ||
+          !constant(arg(laneRange, 2), 1))
+        return b.notifyMatchFailure(store, "packed product does not cover one record");
+      encode = quantizedMultiply(codes);
+      x = arg(asOp(arg(encode, 0), "kir.view_load", 2), 0);
+      auto *bits =
+          asMap(first(first(arg(pos, 0), "cast"), "bitcast"), "bit_or", 2);
+      weights = arg(asOp(first(arg(bits, 0), "cast"), "kir.view_load", 4), 0);
+      RecordAccess access{weights, row, group, lanes, {}};
+      if (!access.factor(arg(product, 0), false) ||
+          !access.factor(arg(negative, 0), true))
+        return b.notifyMatchFailure(store, "subgroup coefficients disagree with Q4_K");
+      if (!access.unpack(arg(product, 1)))
+        return b.notifyMatchFailure(store, "packed lanes disagree with Q4_K");
+      if (!access.half(arg(pos, 0), Q4KRecord::d) ||
+          !access.half(arg(neg, 0), Q4KRecord::dmin))
+        return b.notifyMatchFailure(store, "record scales disagree with Q4_K");
+      scale = arg(scaled, 0);
+    }
+
     auto wPort = port(weights), xPort = port(x), yPort = port(out);
     if (!wPort || !xPort || !yPort || wPort == xPort || wPort == yPort ||
         xPort == yPort)
       return b.notifyMatchFailure(store, "expected independent activation, record and output views");
     auto wt = dyn_cast<MemRefType>(weights.getType()), xt = dyn_cast<MemRefType>(x.getType());
     auto ot = dyn_cast<MemRefType>(out.getType());
+    int64_t expectedRecordBytes = isQ6K ? kQ6KSpec.recordBytes : Q4KRecord::bytes;
     if (!wt || !xt || !ot || wt.getRank() != 3 || xt.getRank() != 2 ||
         ot.getRank() != 1 ||
         !wt.getElementType().isUnsignedInteger(8) || !xt.getElementType().isF32() ||
-        !ot.getElementType().isF32() || wt.getDimSize(2) != Q4KRecord::bytes ||
+        !ot.getElementType().isF32() || wt.getDimSize(2) != expectedRecordBytes ||
         xt.getDimSize(1) != Q8KRecord::elements || wt.getDimSize(1) != xt.getDimSize(0) ||
         wt.getDimSize(0) != ot.getDimSize(0) ||
         !span(arg(inner, 0), x, 0, facts) ||
         !matchesExtent(arg(buffer, 0), x, 0, facts))
       return b.notifyMatchFailure(store, "record and activation extents do not agree");
-    RecordAccess access{weights, row, group, lanes, {}};
-    if (!access.factor(arg(product, 0), false) || !access.factor(arg(negative, 0), true))
-      return b.notifyMatchFailure(store, "subgroup coefficients disagree with Q4_K");
-    if (!access.unpack(arg(product, 1)))
-      return b.notifyMatchFailure(store, "packed lanes disagree with Q4_K");
-    if (!access.half(arg(pos, 0), Q4KRecord::d) || !access.half(arg(neg, 0), Q4KRecord::dmin))
-      return b.notifyMatchFailure(store, "record scales disagree with Q4_K");
-    if (!q8kEncoding(arg(scaled, 0), encode, x, group))
+    if (!q8kEncoding(scale, encode, x, group))
       return b.notifyMatchFailure(store, "activation arithmetic disagrees with Q8_K");
     auto abi = fn->getAttrOfType<StringAttr>("kir.abi");
     auto parsed = llvm::json::parse(abi.getValue());
@@ -341,9 +487,18 @@ struct FuseRecordFold : RewritePattern {
     auto q8 = b.create<MatrixQ8Encode>(loc, q8Type, x);
     q8->setAttr("kir.storage", TypeAttr::get(Q8KType::get(b.getContext())));
     auto sumType = RankedTensorType::get(ot.getShape(), b.getF32Type());
-    auto dot = b.create<MatrixRecordDot>(loc, sumType, weights, q8.getRecords());
-    dot->setAttr("kir.storage", TypeAttr::get(Q4KType::get(b.getContext())));
-    b.create<MatrixPublish>(loc, out, dot.getSum());
+    if (isQ6K) {
+      auto fmt = b.getStringAttr(kQ6KSpec.name);
+      auto dot = b.create<MatrixQuantContract>(
+          loc, sumType, ValueRange{weights, q8.getRecords()}, fmt);
+      dot->setAttr("kir.storage",
+                   TypeAttr::get(QuantFormatType::get(b.getContext(), fmt)));
+      b.create<MatrixPublish>(loc, out, dot.getSums());
+    } else {
+      auto dot = b.create<MatrixRecordDot>(loc, sumType, weights, q8.getRecords());
+      dot->setAttr("kir.storage", TypeAttr::get(Q4KType::get(b.getContext())));
+      b.create<MatrixPublish>(loc, out, dot.getSum());
+    }
     b.create<OwnerEnd>(loc);
     for (auto *old : llvm::reverse(original))
       b.eraseOp(old);

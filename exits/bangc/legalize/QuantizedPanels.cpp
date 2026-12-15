@@ -78,6 +78,17 @@ struct NativeCodec : OpConversionPattern<Op> {
             getConstantIntValue(args.getPitch()) != bytes)
           return b.notifyMatchFailure(op, "requires a padded 64-row Q4_K panel");
       }
+      if constexpr (Specialized &&
+                    std::is_same_v<Op, intentdsl::dsa::Record2PlaneDotOp>) {
+        auto records = cast<MemRefType>(args.getRecords().getType());
+        auto transposed = cast<MemRefType>(args.getTransposed().getType());
+        if (!records.hasStaticShape() || records.getNumElements() < 64 * 256 ||
+            !transposed.hasStaticShape() ||
+            transposed.getNumElements() < 64 * 256 ||
+            getConstantIntValue(args.getPitch()) != 256)
+          return b.notifyMatchFailure(
+              op, "requires a 256-byte pitched 64-row record panel");
+      }
       llvm::append_range(operands, args.getOperands());
     }
     OperationState state(loc, Native::getOperationName());
@@ -179,12 +190,90 @@ struct ScalarLut : OpConversionPattern<Mxfp4LutOp> {
     return success();
   }
 };
+
+struct ScalarRecord2PlaneLut
+    : OpConversionPattern<intentdsl::dsa::Record2PlaneLutOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(intentdsl::dsa::Record2PlaneLutOp op,
+                                OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    auto loc = op.getLoc();
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value two = b.create<arith::ConstantIndexOp>(loc, 2);
+    Value four = b.create<arith::ConstantIndexOp>(loc, 4);
+    Value n256 = b.create<arith::ConstantIndexOp>(loc, 256);
+    Value step = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value one32 = b.create<arith::ConstantIntOp>(loc, 1, 32);
+    Value mask0 = b.create<arith::SubIOp>(
+        loc, b.create<arith::ShLIOp>(loc, one32, args.getBits0()), one32);
+    Value mask1 = b.create<arith::SubIOp>(
+        loc, b.create<arith::ShLIOp>(loc, one32, args.getBits1()), one32);
+    b.create<scf::ForOp>(
+        loc, zero, two, step, ValueRange{},
+        [&](OpBuilder &o, Location, Value qm, ValueRange) {
+          Value qm32 = o.create<arith::IndexCastOp>(loc, o.getI32Type(), qm);
+          Value sh = o.create<arith::MulIOp>(loc, qm32, args.getShiftUnit0());
+          Value base = o.create<arith::MulIOp>(loc, qm, n256);
+          o.create<scf::ForOp>(
+              loc, zero, n256, step, ValueRange{},
+              [&](OpBuilder &at, Location, Value byteIdx, ValueRange) {
+                Value code =
+                    at.create<arith::IndexCastOp>(loc, at.getI32Type(), byteIdx);
+                Value shifted = at.create<arith::ShRUIOp>(loc, code, sh);
+                Value masked = at.create<arith::AndIOp>(loc, shifted, mask0);
+                Value centered =
+                    at.create<arith::SubIOp>(loc, masked, args.getZeroBias());
+                Value val16 =
+                    at.create<arith::TruncIOp>(loc, at.getI16Type(), centered);
+                Value dstIdx = at.create<arith::IndexCastOp>(
+                    loc, at.getI64Type(),
+                    at.create<arith::AddIOp>(loc, base, byteIdx));
+                at.create<StoreScalarOp>(loc, args.getLut(), dstIdx, val16);
+                at.create<scf::YieldOp>(loc);
+              });
+          o.create<scf::YieldOp>(loc);
+        });
+    b.create<scf::ForOp>(
+        loc, zero, four, step, ValueRange{},
+        [&](OpBuilder &o, Location, Value q, ValueRange) {
+          Value q32 = o.create<arith::IndexCastOp>(loc, o.getI32Type(), q);
+          Value sh = o.create<arith::MulIOp>(loc, q32, args.getShiftUnit1());
+          Value slot = o.create<arith::AddIOp>(loc, two, q);
+          Value base = o.create<arith::MulIOp>(loc, slot, n256);
+          o.create<scf::ForOp>(
+              loc, zero, n256, step, ValueRange{},
+              [&](OpBuilder &at, Location, Value byteIdx, ValueRange) {
+                Value code =
+                    at.create<arith::IndexCastOp>(loc, at.getI32Type(), byteIdx);
+                Value shifted = at.create<arith::ShRUIOp>(loc, code, sh);
+                Value masked = at.create<arith::AndIOp>(loc, shifted, mask1);
+                Value hi =
+                    at.create<arith::ShLIOp>(loc, masked, args.getDestOffset1());
+                Value val16 =
+                    at.create<arith::TruncIOp>(loc, at.getI16Type(), hi);
+                Value dstIdx = at.create<arith::IndexCastOp>(
+                    loc, at.getI64Type(),
+                    at.create<arith::AddIOp>(loc, base, byteIdx));
+                at.create<StoreScalarOp>(loc, args.getLut(), dstIdx, val16);
+                at.create<scf::YieldOp>(loc);
+              });
+          o.create<scf::YieldOp>(loc);
+        });
+    b.eraseOp(op);
+    return success();
+  }
+};
 } // namespace
 
 void quantizedPanelPatterns(Unit &u, DialectGate &gate) {
   using intentdsl::dsa::EncodeQ8KPanelOp;
   using intentdsl::dsa::Q4KPanelDotOp;
-  for (auto root : {EncodeQ8KPanelOp::getOperationName(), Q4KPanelDotOp::getOperationName()})
+  using intentdsl::dsa::Record2PlaneDotOp;
+  using intentdsl::dsa::Record2PlaneLutOp;
+  for (auto root :
+       {EncodeQ8KPanelOp::getOperationName(), Q4KPanelDotOp::getOperationName(),
+        Record2PlaneLutOp::getOperationName(),
+        Record2PlaneDotOp::getOperationName()})
     gate.illegalOps.insert(root.str());
   for (bool vector : {true, false}) {
     PatternContribution record;
@@ -199,12 +288,24 @@ void quantizedPanelPatterns(Unit &u, DialectGate &gate) {
             *tc, ctx, target, "exits/bangc::q8k-panel");
         patterns.add<NativeCodec<Q4KPanelDotOp, Q4KDotOp, true>>(
             *tc, ctx, target, "exits/bangc::q4k-panel");
+        patterns.add<NativeCodec<Record2PlaneLutOp, QuantInit2PlaneLutOp>>(
+            *tc, ctx, target, "exits/bangc::quant-record-2plane-lut");
+        patterns.add<
+            NativeCodec<Record2PlaneDotOp, intentdsl::bangc_src::Record2PlaneDotOp, true>>(
+            *tc, ctx, target, "exits/bangc::record-2plane-panel");
       } else {
         patterns.add<NativeCodec<EncodeQ8KPanelOp, Q8KEncodeScalarOp>>(
             *tc, ctx, target, "exits/bangc::q8k-scalar");
         patterns.add<NativeCodec<Q4KPanelDotOp, Q4KDotScalarOp>>(
             *tc, ctx, target, "exits/bangc::q4k-scalar");
+        patterns.add<ScalarRecord2PlaneLut>(*tc, ctx, 1);
+        patterns.add<NativeCodec<Record2PlaneDotOp, Record2PlaneDotScalarOp>>(
+            *tc, ctx, target, "exits/bangc::record-2plane-scalar");
       }
+    };
+    record.dependentDialects = [](DialectRegistry &r) {
+      r.insert<BangcSrcDialect, intentdsl::dsa::SupplyDialect,
+               arith::ArithDialect, scf::SCFDialect>();
     };
     u.patterns.push_back({std::move(record), COMPILERINFRA_SOURCE});
   }

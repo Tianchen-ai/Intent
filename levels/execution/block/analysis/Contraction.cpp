@@ -256,8 +256,15 @@ const MatrixTile *findMatrixTile(Operation *domain, ArrayRef<int64_t> dims,
   bool explicitRecordTiles = target->implementations.count("q4k_dot") != 0;
   if (target->structured.q4kRecordPanels)
     explicitRecordTiles |= domain->walk([](Operation *op) {
-      return op->getName().stripDialect() == "q4k_dot" ? WalkResult::interrupt()
-                                                      : WalkResult::advance();
+      auto kind = op->getName().stripDialect();
+      if (kind == "q4k_dot")
+        return WalkResult::interrupt();
+      if (kind == "quant_contract") {
+        if (const auto *spec = kir::quantFormatSpec(*op);
+            spec && spec->roleLayout == kir::QuantRoleLayout::RecordGemv)
+          return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
     }).wasInterrupted();
   for (const MatrixTile &t : target->tiles) {
     if (dims == ArrayRef<int64_t>{t.m, t.n, t.k} &&

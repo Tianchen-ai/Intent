@@ -74,6 +74,33 @@ LogicalResult matrixMemory(LocalMemory &b, block::MatrixAccess &p) {
   }
   if (quant) {
     auto spec = kir::quantFormatSpec(p.dot);
+    if (spec && spec->roleLayout == kir::QuantRoleLayout::RecordGemv &&
+        spec->q8kActivation && spec->numBitPlanes == 2 &&
+        spec->blockElements == 256 && spec->subBlockElements == 16) {
+      int64_t recordPitch = llvm::alignTo(spec->recordBytes, 64);
+      int64_t groups = p.shape[2] / spec->blockElements;
+      int64_t resident =
+          setup.getAttrOfType<IntegerAttr>("dsa.resident_groups").getInt();
+      bool preencode = resident >= 2 && groups <= 128 && p.shape[0] > m;
+      flag("preencode_q8", preencode);
+      Type i16 = b.getI16Type();
+      priv("records", i8, m * recordPitch);
+      if (resident >= 2)
+        priv("records_slab", i8, m * resident * spec->recordBytes);
+      priv("records_transposed", i8, m * recordPitch);
+      priv("activation", f32, spec->blockElements);
+      priv("codes", i32, (preencode ? groups : 1) * spec->blockElements);
+      if (preencode)
+        priv("q8_scales", f32, groups);
+      priv("group_sums", i32, 32);
+      priv("q8_scratch", i32, spec->blockElements);
+      priv("lut", i16, 6 * 256);
+      priv("plane_indices", i16, 1024);
+      priv("plane_low", i16, 1024);
+      priv("plane_high", i16, 1024);
+      priv("plane_weights", f32, 1024);
+      return success();
+    }
     if (!spec || spec->roleLayout != kir::QuantRoleLayout::BlockScaledPair)
       return p.dot.emitError("no DSA panel layout for this quantized format");
     auto g = setup.getAttrOfType<IntegerAttr>("dsa.groups_per_panel").getInt();

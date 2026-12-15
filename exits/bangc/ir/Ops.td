@@ -465,6 +465,33 @@ class Q4KDot<string mnemonic> : BangcOp<mnemonic> {
 def Q4KDotOp : Q4KDot<"q4k_panel_dot">;
 def Q4KDotScalarOp : Q4KDot<"q4k_scalar_dot">;
 
+def QuantInit2PlaneLutOp : BangcOp<"quant_init_2plane_lut"> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemWrite]>:$lut,
+                       I32:$shift_unit0, I32:$bits0, I32:$zero_bias,
+                       I32:$shift_unit1, I32:$bits1, I32:$dest_offset1);
+}
+class Record2PlaneDot<string mnemonic> : BangcOp<mnemonic> {
+  let arguments = (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$accumulator,
+                       Arg<AnyMemRef, "", [MemRead]>:$records,
+                       Arg<AnyMemRef, "", [MemWrite]>:$transposed,
+                       Arg<AnyMemRef, "", [MemRead]>:$codes,
+                       Arg<AnyMemRef, "", [MemRead]>:$lut,
+                       Arg<AnyMemRef, "", [MemWrite]>:$indices,
+                       Arg<AnyMemRef, "", [MemWrite]>:$low_plane,
+                       Arg<AnyMemRef, "", [MemWrite]>:$high_plane,
+                       Arg<AnyMemRef, "", [MemWrite]>:$weights,
+                       F32:$scale, I64:$rows, I32:$pitch,
+                       I32:$sub_scale_offset, I32:$super_scale_offset,
+                       I32:$zero_bias,
+                       I32:$base0, I32:$half_stride0, I32:$quad_step0,
+                       I32:$quad_mode0, I32:$shift_unit0, I32:$bits0,
+                       I32:$base1, I32:$half_stride1, I32:$quad_step1,
+                       I32:$quad_mode1, I32:$shift_unit1, I32:$bits1,
+                       I32:$dest_offset1);
+}
+def Record2PlaneDotOp : Record2PlaneDot<"record_2plane_panel_dot">;
+def Record2PlaneDotScalarOp : Record2PlaneDot<"record_2plane_scalar_dot">;
+
 def QuantInitLutOp : BangcOp<"quant_init_lut",
                              [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins AnyMemRef:$lut, I32:$value_code, I32:$pack_bits,

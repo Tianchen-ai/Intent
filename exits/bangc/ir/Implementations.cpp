@@ -595,7 +595,33 @@ void rowContracts(Unit &unit) {
         makeTyped(15, 15, 0, {STK::F32, STK::I8, STK::I32, STK::I64}, {},
                   {STK::I32}, EffectMask::ReadWrite, 64, 1),
         [=](Operation *op) { return privatePrefix(op, 5); });
+    add(vector ? "record-2plane-panel" : "record-2plane-scalar",
+        vector ? "record_2plane_panel_dot" : "record_2plane_scalar_dot",
+        vector ? "quant_record_gemv_2plane_q8k"
+               : "quant_record_gemv_2plane_q8k_scalar",
+        "quant.mlu",
+        "2-plane quantized record panel, Q8_K codes, 1536-entry i16 LUT and scratch",
+        "private 256-byte pitched rows and 16-element sub-blocks", "i32",
+        "updates live f32 accumulators and private scratch",
+        "exact integer sub-block dot products and ordered IEEE f32 updates",
+        makeTyped(28, 28, 0,
+                  {STK::F32, STK::I8, STK::I16, STK::I32, STK::I64}, {},
+                  {STK::I32}, EffectMask::ReadWrite, 64, 1),
+        [=](Operation *op) { return privatePrefix(op, 9); });
   }
+
+  add("quant-record-2plane-lut", "quant_init_2plane_lut",
+      "quant_init_record_2plane_lut", "quant.mlu",
+      "1536-entry NRAM i16 2-plane LUT and plane bit-field parameters",
+      "aligned 1536-entry NRAM i16 LUT", "i16", "writes 1536-entry NRAM LUT",
+      "exact 2-plane signed integer codebook initialization from format descriptor",
+      makeTyped(7, 7, 0, {STK::I16, STK::I32}, {}, {STK::I16},
+                EffectMask::Write, 64, 1),
+      [](Operation *op) {
+        auto lut = dyn_cast<MemRefType>(op->getOperand(0).getType());
+        return success(isSpace(op->getOperand(0), 1) && lut &&
+                       lut.getElementType().isInteger(16));
+      });
 
   add("quant-e8m0-guard", "quant_e8m0_ok", "quant_e8m0_panel_ok", "quant.mlu",
       "two NRAM u8 E8M0 scale panels and NRAM scratch",

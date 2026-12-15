@@ -7,13 +7,35 @@ using namespace mlir;
 // would exceed the capacity of its physical owner. Count alignment per slot.
 static int64_t residentQuantGroups(intentdsl::block::MatrixAccess &a,
                                    llvm::StringRef placement,
-                                   const MatrixStorage &ms) {
+                                   const MatrixStorage &ms,
+                                   int64_t privateBudget) {
   using namespace intentdsl::kir;
   auto *fmt = quantFormatSpec(a.dot);
   if (!fmt || a.shape[2] <= 0)
     return 0;
   int64_t m = a.tile[0], n = a.tile[1], k = a.tile[2];
   int64_t groups = a.shape[2] / fmt->blockElements;
+  if (fmt->roleLayout == QuantRoleLayout::RecordGemv) {
+    if (placement != "private" || !fmt->q8kActivation ||
+        fmt->numBitPlanes != 2 || fmt->blockElements != 256 ||
+        fmt->subBlockElements != 16 || m > 128 ||
+        a.stride(a.dot.getOperand(0), 2) != 1 ||
+        a.stride(a.dot.getOperand(0), 1) != fmt->recordBytes)
+      return 0;
+    int64_t recordPitch = llvm::alignTo(fmt->recordBytes, 64);
+    int64_t codeGroups = (groups <= 128 && a.shape[0] > m) ? groups : 1;
+    int64_t occupied = m * 4 + 2 * m * recordPitch + fmt->blockElements * 4 +
+                       codeGroups * fmt->blockElements * 4 +
+                       (codeGroups > 1 ? codeGroups * 4 : 0) + 32 * 4 +
+                       fmt->blockElements * 4 + 6 * 256 * 2 + 3 * 1024 * 2 +
+                       1024 * 4 + 16 * 128;
+    int64_t available = privateBudget - occupied;
+    int64_t slab =
+        available > 128
+            ? std::min(groups, (available - 127) / (m * fmt->recordBytes))
+            : 0;
+    return slab >= 2 ? slab : 0;
+  }
   auto fits = [&](int64_t steps, int64_t widthBytes, int64_t occupied,
                   int slots) {
     auto remaining = ms.sramBytes - occupied - slots * 127;
@@ -42,7 +64,8 @@ static int64_t residentQuantGroups(intentdsl::block::MatrixAccess &a,
 }
 
 LogicalResult scheduleMatrixPanels(block::MatrixAccess &p, Operation &setup,
-                                   const MatrixStorage &ms, bool install) {
+                                   const MatrixStorage &ms,
+                                   int64_t privateBudget, bool install) {
   if (setup.hasAttr("library_impl"))
     return success();
   Builder b(setup.getContext());
@@ -85,8 +108,8 @@ LogicalResult scheduleMatrixPanels(block::MatrixAccess &p, Operation &setup,
             setup, "dsa.groups_per_panel",
             b.getI64IntegerAttr(sharedDecodeGroups(spec, groups, p.tile[2]))) ||
         !field(setup, "dsa.resident_groups",
-               b.getI64IntegerAttr(
-                   residentQuantGroups(p, placement.getValue(), ms))))
+               b.getI64IntegerAttr(residentQuantGroups(
+                   p, placement.getValue(), ms, privateBudget))))
       return setup.emitError("inconsistent reduction group residency");
   }
   auto dst = p.domain.getOperand(0);

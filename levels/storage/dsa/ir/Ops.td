@@ -182,6 +182,26 @@ def Q4KPanelDotOp : Inst<"q4k_panel_dot",
          Arg<AnyMemRef, "", [MemWrite]>:$scratch, F32:$scale, I64:$rows,
          I32:$pitch, I32:$packed, I32:$factors, I32:$d, I32:$dmin,
          I32:$half_groups, I32:$scale_bits, I32:$nibble_bits), (outs)>;
+def Record2PlaneLutOp : Inst<"record_2plane_lut",
+    (ins Arg<AnyMemRef, "", [MemWrite]>:$lut,
+         I32:$shift_unit0, I32:$bits0, I32:$zero_bias,
+         I32:$shift_unit1, I32:$bits1, I32:$dest_offset1), (outs)>;
+def Record2PlaneDotOp : Inst<"record_2plane_dot",
+    (ins Arg<AnyMemRef, "", [MemRead, MemWrite]>:$accumulator,
+         Arg<AnyMemRef, "", [MemRead]>:$records,
+         Arg<AnyMemRef, "", [MemWrite]>:$transposed,
+         Arg<AnyMemRef, "", [MemRead]>:$codes,
+         Arg<AnyMemRef, "", [MemRead]>:$lut,
+         Arg<AnyMemRef, "", [MemWrite]>:$indices,
+         Arg<AnyMemRef, "", [MemWrite]>:$low_plane,
+         Arg<AnyMemRef, "", [MemWrite]>:$high_plane,
+         Arg<AnyMemRef, "", [MemWrite]>:$weights,
+         F32:$scale, I64:$rows, I32:$pitch,
+         I32:$sub_scale_offset, I32:$super_scale_offset, I32:$zero_bias,
+         I32:$base0, I32:$half_stride0, I32:$quad_step0, I32:$quad_mode0,
+         I32:$shift_unit0, I32:$bits0,
+         I32:$base1, I32:$half_stride1, I32:$quad_step1, I32:$quad_mode1,
+         I32:$shift_unit1, I32:$bits1, I32:$dest_offset1), (outs)>;
 def ClusterRangeOp : Inst<"cluster_range", (ins),
     (outs I64:$id, I64:$limit, I64:$stride, I64:$core, I1:$memory_core), [Pure]>;
 

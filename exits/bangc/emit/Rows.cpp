@@ -33,6 +33,9 @@ void loadRuntimeSources(TerminalPrinter &p) {
       {"exits/bangc::ieee-vec-bitselect", "runtime/bangc/kernels/exp.mlu"},
       {"exits/bangc::ieee-vec-bitselect-scalars", "runtime/bangc/kernels/bitselect_scalar.mlu"},
       {"exits/bangc::quant-lut-init", "runtime/bangc/kernels/quant.mlu"},
+      {"exits/bangc::quant-record-2plane-lut", "runtime/bangc/kernels/quant.mlu"},
+      {"exits/bangc::record-2plane-panel", "runtime/bangc/kernels/quant.mlu"},
+      {"exits/bangc::record-2plane-scalar", "runtime/bangc/kernels/quant.mlu"},
       {"exits/bangc::quant-e8m0-guard", "runtime/bangc/kernels/quant.mlu"},
       {"exits/bangc::quant-block-scaled", "runtime/bangc/kernels/quant.mlu"},
       {"exits/bangc::q8k-panel", "runtime/bangc/kernels/record.mlu"},
@@ -183,6 +186,18 @@ TerminalPrinter rowPrinter() {
   rules.rule<Q4KDotScalarOp>() = PrintRule::format(
       "scalar_nibble_dot($0, (const unsigned char *)$1, $2, $3, $4, $5, "
       "(int)$6, $7, $8, $9, $10, $11, $12, $13, $14);");
+  rules.rule<QuantInit2PlaneLutOp>() = PrintRule::format(
+      "quant_init_record_2plane_lut($0, $1, $2, $3, $4, $5, $6);");
+  rules.rule<Record2PlaneDotOp>() = PrintRule::format(
+      "quant_record_gemv_2plane_q8k($0, (const unsigned char *)$1, "
+      "(unsigned char *)$2, $3, $4, (unsigned short *)$5, $6, $7, $8, $9, "
+      "(int)$10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, "
+      "$23, $24, $25, $26, $27);");
+  rules.rule<Record2PlaneDotScalarOp>() = PrintRule::format(
+      "quant_record_gemv_2plane_q8k_scalar($0, (const unsigned char *)$1, "
+      "(unsigned char *)$2, $3, $4, (unsigned short *)$5, $6, $7, $8, $9, "
+      "(int)$10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, "
+      "$23, $24, $25, $26, $27);");
   rules.rule<QuantE8m0GuardOp>() = PrintRule::format(
       "unsigned char $r0 = quant_e8m0_panel_ok((const unsigned char *)$0, "
       "(int)($1), (const unsigned char *)$2, (int)($3), (short *)$4, $5, $6);");

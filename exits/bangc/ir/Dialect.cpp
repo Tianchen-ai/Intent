@@ -946,6 +946,9 @@ void BangcSrcDialect::initialize() {
   Q8KEncodeScalarOp::attachInterface<I32AccContract<Q8KEncodeScalarOp>>(*ctx);
   Q4KDotOp::attachInterface<I32AccContract<Q4KDotOp>>(*ctx);
   Q4KDotScalarOp::attachInterface<I32AccContract<Q4KDotScalarOp>>(*ctx);
+  QuantInit2PlaneLutOp::attachInterface<I16AccContract<QuantInit2PlaneLutOp>>(*ctx);
+  Record2PlaneDotOp::attachInterface<I32AccContract<Record2PlaneDotOp>>(*ctx);
+  Record2PlaneDotScalarOp::attachInterface<I32AccContract<Record2PlaneDotScalarOp>>(*ctx);
   QuantE8m0GuardOp::attachInterface<I16AccContract<QuantE8m0GuardOp>>(*ctx);
   QuantDecodeBlockScaledOp::attachInterface<
       F32AccContract<QuantDecodeBlockScaledOp>>(*ctx);

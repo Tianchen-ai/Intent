@@ -409,14 +409,185 @@ static LogicalResult materializeQ4K(block::MatrixAccess &p, MatrixSetup setup,
   return success();
 }
 
+static LogicalResult materializeRecord2Plane(block::MatrixAccess &p,
+                                             MatrixSetup setup,
+                                             const kir::QuantFormatSpec &spec,
+                                             RewriterBase &b) {
+  auto dot = cast<iblock::MatrixQuantContract>(p.dot);
+  auto encode = dot.getInputs()[1].getDefiningOp<iblock::MatrixQ8Encode>();
+  if (!encode || !spec.q8kActivation || spec.numBitPlanes != 2 ||
+      spec.blockElements != 256 || spec.subBlockElements != 16)
+    return dot.emitError("unsupported 2-plane record contraction descriptor");
+  auto loc = dot.getLoc();
+  auto layout = p.fn->getAttrOfType<DictionaryAttr>("dsa.storage_layout");
+  b.setInsertionPoint(&p.domain);
+  auto launch = b.create<MatrixLaunchOp>(
+      loc, p.tile, p.shape, layout.getAs<IntegerAttr>("launch_tiles"),
+      setup.getParticipantsAttr(), setup.getScratchBytesAttr(),
+      b.getStringAttr(kir::getDenormalFpMath(&p.dot)), UnitAttr{});
+  b.createBlock(&launch.getBody());
+  matrix::PlacedMatrix s{b, p.fn, loc, launch.getBody().front()};
+  Value weights = dot.getInputs()[0], input = encode.getValues();
+  Value acc = s.buffer("accumulators"), records = s.buffer("records");
+  Value recTransposed = s.buffer("records_transposed");
+  Value activation = s.buffer("activation"), codes = s.buffer("codes");
+  Value sums = s.buffer("group_sums"), q8Scratch = s.buffer("q8_scratch");
+  Value lut = s.buffer("lut"), idx16 = s.buffer("plane_indices");
+  Value planeLow = s.buffer("plane_low"), planeHigh = s.buffer("plane_high");
+  Value planeWeights = s.buffer("plane_weights");
+  int64_t groupsCount = p.shape[2] / spec.blockElements;
+  int64_t resident =
+      setup->getAttrOfType<IntegerAttr>("dsa.resident_groups").getInt();
+  bool preencode = layout.get("preencode_q8") != nullptr;
+  Value recordsSlab = resident >= 2 ? s.buffer("records_slab") : Value{};
+  Value q8Scales = preencode ? s.buffer("q8_scales") : Value{};
+  auto i64 = b.getI64Type();
+  auto workers = b.create<ParticipantRangeOp>(loc, i64, i64, i64, false);
+  Value zero = s.number(0), one = s.number(1), panel = s.number(p.tile[0]);
+  Value groups = s.number(groupsCount);
+  int64_t recordPitch = llvm::alignTo(spec.recordBytes, 64);
+  int64_t slabPitch = resident * spec.recordBytes;
+  auto i32 = [&](int n) -> Value {
+    return b.create<arith::ConstantIntOp>(loc, n, 32);
+  };
+  Value out = p.domain.getOperand(0);
+  auto readPanel = [&](Value dest, Value source, ValueRange coord, Value rows,
+                       int64_t width, int64_t dstPitch, int64_t rowAxis) {
+    auto stride = s.strides(source);
+    auto ptr = s.address(source, coord, stride);
+    if (stride.back() == 1) {
+      s.transfer(dest, ptr, s.number(width), dstPitch, stride[rowAxis], rows);
+      return;
+    }
+    auto type = cast<MemRefType>(source.getType()).getElementType();
+    s.loop(zero, rows, one, [&](Value r) {
+      auto src = s.address(ptr, r, {stride[rowAxis]});
+      auto dst = s.address(dest, r, {dstPitch});
+      s.loop(zero, s.number(width), one, [&](Value i) {
+        Value at = s.mul(i, s.number(stride.back()));
+        Value value = b.create<LoadElementOp>(loc, type, src, at);
+        b.create<StoreElementOp>(loc, dst, i, value);
+      });
+    });
+  };
+  const auto &p0 = spec.planes[0];
+  const auto &p1 = spec.planes[1];
+  b.create<Record2PlaneLutOp>(loc, lut, i32(p0.shiftUnit), i32(p0.bitWidth),
+                              i32(spec.zeroBias), i32(p1.shiftUnit),
+                              i32(p1.bitWidth), i32(p1.destBitOffset));
+  if (preencode) {
+    s.loop(zero, groups, one, [&](Value g) {
+      readPanel(activation, input, {g, zero}, one, spec.blockElements,
+                spec.blockElements, 0);
+      s.fence(FenceScope::All);
+      Value codeSlot = s.address(codes, g, {spec.blockElements});
+      Value scale = b.create<EncodeQ8KPanelOp>(loc, b.getF32Type(), activation,
+                                               codeSlot, sums, q8Scratch);
+      b.create<StoreElementOp>(loc, q8Scales, g, scale);
+    });
+  }
+  s.fence(FenceScope::All);
+  s.loop(workers.getId(), workers.getLimit(), workers.getStride(), [&](Value job) {
+    Value row = s.mul(job, panel);
+    Value left = b.create<arith::SubIOp>(loc, s.number(p.shape[0]), row);
+    Value rows = p.shape[0] % p.tile[0]
+                     ? Value(b.create<arith::MinSIOp>(loc, panel, left))
+                     : panel;
+    auto init = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0));
+    b.create<LocalFillOp>(loc, acc, panel, init);
+    s.fence(FenceScope::Compute);
+    if (recordsSlab && resident == groupsCount) {
+      auto wStride = s.strides(weights);
+      auto wPtr = s.address(weights, {row, zero, zero}, wStride);
+      s.transfer(recordsSlab, wPtr, s.number(slabPitch), slabPitch, wStride[0],
+                 rows);
+      s.fence(FenceScope::Transfer);
+    }
+    s.loop(zero, groups, one, [&](Value g) {
+      if (!preencode)
+        readPanel(activation, input, {g, zero}, one, spec.blockElements,
+                  spec.blockElements, 0);
+      if (recordsSlab) {
+        Value localG = g;
+        if (resident < groupsCount) {
+          localG = b.create<arith::RemSIOp>(loc, g, s.number(resident));
+          Value needFetch = b.create<arith::CmpIOp>(
+              loc, arith::CmpIPredicate::eq, localG, zero);
+          auto fetch = b.create<scf::IfOp>(loc, needFetch, false);
+          {
+            OpBuilder::InsertionGuard guard(b);
+            b.setInsertionPointToStart(&fetch.getThenRegion().front());
+            Value rem = b.create<arith::SubIOp>(loc, groups, g);
+            Value span =
+                b.create<arith::MinSIOp>(loc, rem, s.number(resident));
+            Value width = s.mul(span, s.number(spec.recordBytes));
+            auto wStride = s.strides(weights);
+            auto wPtr = s.address(weights, {row, g, zero}, wStride);
+            Value tail = b.create<arith::SubIOp>(loc, rows, one);
+            b.create<StridedTransferOp>(loc, recordsSlab, wPtr, width,
+                                        s.number(slabPitch),
+                                        s.number(wStride[0]), tail, false);
+            s.fence(FenceScope::Transfer);
+          }
+        }
+        if (p.shape[0] % p.tile[0]) {
+          b.create<LocalFillOp>(loc, records, s.number(p.tile[0] * recordPitch),
+                                b.create<arith::ConstantIntOp>(loc, 0, 8));
+          s.fence(FenceScope::Compute);
+        }
+        auto slabPtr =
+            s.address(recordsSlab, localG, {spec.recordBytes});
+        s.transfer(records, slabPtr, s.number(spec.recordBytes), recordPitch,
+                   slabPitch, rows);
+      } else {
+        if (p.shape[0] % p.tile[0]) {
+          b.create<LocalFillOp>(loc, records, s.number(p.tile[0] * recordPitch),
+                                b.create<arith::ConstantIntOp>(loc, 0, 8));
+          s.fence(FenceScope::Compute);
+        }
+        readPanel(records, weights, {row, g, zero}, rows, spec.recordBytes,
+                  recordPitch, 0);
+      }
+      s.fence(FenceScope::All);
+      Value codeSlot =
+          preencode ? s.address(codes, g, {spec.blockElements}) : codes;
+      Value scale =
+          preencode ? Value(b.create<LoadElementOp>(loc, b.getF32Type(),
+                                                    q8Scales, g))
+                    : Value(b.create<EncodeQ8KPanelOp>(loc, b.getF32Type(),
+                                                       activation, codes, sums,
+                                                       q8Scratch));
+      b.create<Record2PlaneDotOp>(
+          loc, acc, records, recTransposed, codeSlot, lut, idx16, planeLow,
+          planeHigh, planeWeights, scale, rows, i32(recordPitch),
+          i32(spec.subScaleOffset), i32(spec.superScaleOffset),
+          i32(spec.zeroBias), i32(p0.baseByte), i32(p0.halfStride),
+          i32(p0.quadByteStep), i32(p0.quadShiftMode), i32(p0.shiftUnit),
+          i32(p0.bitWidth), i32(p1.baseByte), i32(p1.halfStride),
+          i32(p1.quadByteStep), i32(p1.quadShiftMode), i32(p1.shiftUnit),
+          i32(p1.bitWidth), i32(p1.destBitOffset));
+    });
+    if (isa<iblock::MatrixPublish>(p.fold.getNextNode()) && p.stride(out, 0) == 1)
+      b.create<TransferOp>(loc, s.address(out, row, s.strides(out)), acc, rows, false);
+    else
+      matrix::publishScalarTile(s, p, acc, out, zero, row, zero, rows, one, 1);
+  });
+  b.eraseOp(&p.domain);
+  return success();
+}
+
 LogicalResult materializeMatrixSchedule(block::MatrixAccess &p,
      const MatrixStorage &storage, RewriterBase &b) {
   using namespace matrix;
   auto setup = dyn_cast<MatrixSetup>(p.fold.getRegion(0).front().front());
   if (setup && isa<iblock::MatrixRecordDot>(&p.dot))
     return materializeQ4K(p, setup, b);
-  if (setup && isa<iblock::MatrixQuantContract>(&p.dot))
+  if (setup && isa<iblock::MatrixQuantContract>(&p.dot)) {
+    if (const auto *spec = kir::quantFormatSpec(p.dot);
+        spec && spec->roleLayout == kir::QuantRoleLayout::RecordGemv)
+      return materializeRecord2Plane(p, setup, *spec, b);
     return materializeMxfp4(p, setup, storage, b);
+  }
   if (setup && isa<iblock::MatrixWindowContract>(&p.dot))
     return materializeWindowMatrix(p, setup, b);
   bool scaled = p.dot.getName().stripDialect() == "scaled_contract";

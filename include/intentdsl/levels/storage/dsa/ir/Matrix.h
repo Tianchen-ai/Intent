@@ -40,7 +40,8 @@ struct PanelPlan {
 };
 mlir::LogicalResult scheduleMatrixPanels(block::MatrixAccess &,
                                          mlir::Operation &,
-                                         const MatrixStorage &, bool install);
+                                         const MatrixStorage &,
+                                         int64_t privateBudget, bool install);
 struct LibraryMatrixPlan {
   std::string impl;
   unsigned lhsSlot = 0, rhsSlot = 0, dstSlot = 0;

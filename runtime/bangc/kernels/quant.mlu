@@ -369,10 +369,18 @@ __mlu_func__ void quant_decode_grouped_rhs_f16(
 
 __mlu_func__ void quant_record_gemv_2plane_q8k(
     float *acc, const unsigned char *rec_panel, unsigned char *rec_t,
-    const float *q_act_f32, const short *lut_table, unsigned short *idx16,
-    short *w16, short *h16, float *wf32, float ds, int nr,
-    int sub_scale_offset, int super_scale_offset, int base0, int hstride0,
-    int qstep0, int qmode0, int base1, int hstride1, int qstep1, int qmode1) {
+    const int *q_codes, const short *lut_table, unsigned short *idx16,
+    short *w16, short *h16, float *wf32, float ds, int nr, int pitch,
+    int sub_scale_offset, int super_scale_offset, int zero_bias, int base0,
+    int hstride0, int qstep0, int qmode0, int sunit0, int bits0, int base1,
+    int hstride1, int qstep1, int qmode1, int sunit1, int bits1, int doff1) {
+  (void)pitch;
+  (void)zero_bias;
+  (void)sunit0;
+  (void)bits0;
+  (void)sunit1;
+  (void)bits1;
+  (void)doff1;
   __nram__ int _row_acc_i32[64] __attribute__((aligned(128)));
   __nram__ float _tmp64[64] __attribute__((aligned(128)));
   __nram__ float _sc64[64] __attribute__((aligned(128)));
@@ -418,9 +426,9 @@ __mlu_func__ void quant_record_gemv_2plane_q8k(
         __bang_add(w16, w16, h16, 1024);
         __bang_int162float(wf32, w16, 1024, 0);
 
-        const float *qa = q_act_f32 + half_idx * 128 + in_half_off;
+        const int *qa = q_codes + half_idx * 128 + in_half_off;
         for (int l = 0; l < 16; ++l)
-          __bang_mul_scalar(wf32 + l * 64, wf32 + l * 64, qa[l], 64);
+          __bang_mul_scalar(wf32 + l * 64, wf32 + l * 64, (float)qa[l], 64);
 
         __bang_sumpool(_tmp64, wf32, 64, 16, 1, 16, 1, 1, 1);
 
@@ -434,8 +442,56 @@ __mlu_func__ void quant_record_gemv_2plane_q8k(
     }
   }
 
-  __bang_int322float(_tmp64, _row_acc_i32, 64, 0);
-  __bang_mul(_tmp64, _tmp64, _d64, 64);
-  __bang_mul_scalar(_tmp64, _tmp64, ds, 64);
-  __bang_add(acc, acc, _tmp64, 64);
+  __sync_compute();
+  for (int r = 0; r < nr; ++r) {
+    volatile float d_ds = _d64[r] * ds;
+    volatile float term = d_ds * (float)_row_acc_i32[r];
+    acc[r] += term;
+  }
+  __sync();
+}
+
+__mlu_func__ void quant_record_gemv_2plane_q8k_scalar(
+    float *acc, const unsigned char *rec_panel, unsigned char *rec_t,
+    const int *q_codes, const short *lut_table, unsigned short *idx16,
+    short *w16, short *h16, float *wf32, float ds, int nr, int pitch,
+    int sub_scale_offset, int super_scale_offset, int zero_bias, int base0,
+    int hstride0, int qstep0, int qmode0, int sunit0, int bits0, int base1,
+    int hstride1, int qstep1, int qmode1, int sunit1, int bits1, int doff1) {
+  (void)rec_t;
+  (void)lut_table;
+  (void)idx16;
+  (void)w16;
+  (void)h16;
+  (void)wf32;
+  int mask0 = (1 << bits0) - 1;
+  int mask1 = (1 << bits1) - 1;
+  for (int r = 0; r < nr; ++r) {
+    const unsigned char *rec = rec_panel + r * pitch;
+    int total = 0;
+    for (int j = 0; j < 256; ++j) {
+      int half_idx = j >> 7;
+      int quad = (j & 127) >> 5;
+      int lane = j & 31;
+      int off0 = base0 + half_idx * hstride0 + (quad & 1) * qstep0 + lane;
+      int off1 = base1 + half_idx * hstride1 + (quad & 1) * qstep1 + lane;
+      int sh0 = (qmode0 == 0 ? (quad >> 1) : quad) * sunit0;
+      int sh1 = (qmode1 == 0 ? (quad >> 1) : quad) * sunit1;
+      int l = (rec[off0] >> sh0) & mask0;
+      int h = (rec[off1] >> sh1) & mask1;
+      int w = (l | (h << doff1)) - zero_bias;
+      int sub = (int)((signed char)rec[sub_scale_offset + (j >> 4)]);
+      total += w * q_codes[j] * sub;
+    }
+    union {
+      unsigned short u;
+      half h;
+    } dh;
+    dh.u = (unsigned short)rec[super_scale_offset] |
+           ((unsigned short)rec[super_scale_offset + 1] << 8);
+    volatile float d_ds = (float)dh.h * ds;
+    volatile float term = d_ds * (float)total;
+    acc[r] += term;
+  }
+  __sync();
 }

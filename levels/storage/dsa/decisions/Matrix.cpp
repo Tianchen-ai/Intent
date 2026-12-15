@@ -321,8 +321,10 @@ LogicalResult verifyMatrix(func::FuncOp fn, const TargetProfile &p,
         return entry.emitError(
             "incorrect matrix supply or completion dependency");
     }
+    int64_t privateBudget =
+        p.services.get<LocalSupply>() ? p.services.get<LocalSupply>()->budget : 0;
     return scheduleMatrixPanels(a, setup, *p.services.get<MatrixStorage>(),
-                                false);
+                                privateBudget, false);
   };
   return block::verifyTiledMatrix(fn, p, "block", verify);
 }
@@ -458,8 +460,13 @@ void matrixSupply(Unit &u) {
     OperationState ready(op->getLoc(), "dsa.panel_ready");
     ready.addOperands(completions);
     b.create(ready);
+    int64_t privateBudget =
+        p.services.get<dsa::LocalSupply>()
+            ? p.services.get<dsa::LocalSupply>()->budget
+            : 0;
     if (failed(dsa::scheduleMatrixPanels(
-            a, *panel, *p.services.get<dsa::MatrixStorage>(), true)))
+            a, *panel, *p.services.get<dsa::MatrixStorage>(), privateBudget,
+            true)))
       return llvm::createStringError("cannot schedule matrix transfers");
     if (failed(dsa::bindLocalMemory(a.fn, p, true)))
       return llvm::createStringError("invalid matrix buffers");
