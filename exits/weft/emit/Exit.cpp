@@ -367,7 +367,8 @@ void bind(Unit &u) {
             if (auto *rm = p.services.get<intentdsl::cpu::RowMachine>())
               tailVec = std::max<int64_t>(1, rm->vectorBits / 32);
             if (phase == "legal")
-              intentdsl::cpu::addNativeVectorLowering(pm, tailVec * 32);
+              intentdsl::cpu::addNativeVectorLowering(
+                  pm, tailVec * 32, /*lowerRegisterStrips=*/!p.features.count("v"));
             if (phase == "realized")
               intentdsl::cpu::addOwnerGroupProjection(pm, p);
             const auto *rf = p.services.get<RecordFields>();

@@ -1,5 +1,5 @@
 #include "intentdsl/levels/execution/cpu/ir/OwnerChoice.h"
-#include "intentdsl/levels/algorithm/kir/ir/FoldProducts.h"
+#include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "intentdsl/levels/structured/shared/ir/GuardedRange.h"
 #include "intentdsl/levels/execution/cpu/cost/PanelLayout.h"
 #include "intentdsl/levels/execution/cpu/ir/ColumnFold.h"
@@ -612,7 +612,7 @@ void ownerCost(Unit &u) {
               }
             }
           }
-          if (auto plan = intentdsl::kir::foldProducts(
+          if (auto plan = intentdsl::cpu::foldProducts(
                   *o, o->getParentOfType<mlir::func::FuncOp>(), *f)) {
             auto tile = cache.getFoldTile();
             double rows = tile ? tile[0] : 1, keys = tile ? tile[1] : 1;
@@ -620,10 +620,11 @@ void ownerCost(Unit &u) {
             double calls = std::ceil(n / rows) * std::ceil(steps / keys);
             double reductions =
                 plan->scores.size() + plan->loop.getNumResults();
-            double edge = tile ? (plan->rectangular
-                                      ? 0.
-                                      : std::min(steps, (rows + keys) * 0.5))
-                               : steps;
+            double edge =
+                tile ? ((plan->rectangular || plan->maskedTiles)
+                            ? 0.
+                            : std::min(steps, (rows + keys) * 0.5))
+                     : steps;
             double panelBytes =
                 n * plan->depth *
                 (2 * (steps - edge) * (1 / rows + 1 / keys) + 2 * edge);
@@ -631,7 +632,7 @@ void ownerCost(Unit &u) {
             double width = std::min(rows, keys);
             double callCost = launchVal;
             double privateTraffic = 0.;
-            if (tile && rm->maxVectorElements) {
+            if (tile && (rm->maxVectorElements || rm->materializeMatrixScores)) {
               // The array lowering exchanges score payloads and validity
               // between opaque BRGEMMs. Pointwise evaluation and narrowing
               // revisit the working set once it no longer fits private L1.
@@ -642,7 +643,8 @@ void ownerCost(Unit &u) {
               // The right operand is transposed/packed per rectangle; the
               // left operand is contiguous along the reduction axis.
               privateTraffic += calls * keys * plan->depth * 2 * sizeof(uint16_t);
-              width = std::min(width, double(rm->ownerRegisters));
+              if (rm->ownerRegisters > 0)
+                width = std::min(width, double(rm->ownerRegisters));
               callCost = intentdsl::quantity(ctx, "sync", "ns").value_or(launchVal);
               e.terms["fold_tile_transfer_bytes"] = {privateTraffic, "B"};
             }

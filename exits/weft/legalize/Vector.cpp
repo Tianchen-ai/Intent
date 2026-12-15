@@ -355,6 +355,18 @@ struct PanelShuffle : OpRewritePattern<vector::ShuffleOp> {
         Value chunk = rw.create<TaskExtractOp>(loc, row, rows, constant(rw, loc, offset / count),
                                               "index", rw.getUnitAttr());
         result = relabel(rw, loc, resultType, chunk, {2});
+      } else if (first == 0 && contiguous && left == right && count == 2 * left) {
+        auto tile = WeftType::getValue(rw.getContext(), element, {2, left}, {1, 2});
+        auto row = WeftType::getValue(rw.getContext(), element, {left}, {2});
+        Value zero = rw.create<TaskConstOp>(loc, element, rw.getZeroAttr(element));
+        Value pair = splat(rw, loc, tile, zero);
+        pair = rw.create<TaskUpdateOp>(loc, tile, pair,
+                                       relabel(rw, loc, row, inputOf(0), {1}),
+                                       constant(rw, loc, 0), rw.getUnitAttr());
+        pair = rw.create<TaskUpdateOp>(loc, tile, pair,
+                                       relabel(rw, loc, row, inputOf(left), {1}),
+                                       constant(rw, loc, 1), rw.getUnitAttr());
+        result = relabel(rw, loc, resultType, pair, {1, 2});
       } else {
         Value zero = rw.create<TaskConstOp>(loc, element, rw.getZeroAttr(element));
         result = splat(rw, loc, resultType, zero);
@@ -405,6 +417,9 @@ struct PanelFMA : OpRewritePattern<vector::FMAOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(vector::FMAOp op,
                                 PatternRewriter &rw) const override {
+    auto type = dyn_cast<VectorType>(op.getType());
+    if (!type || type.isScalable())
+      return failure();
     auto loc = op.getLoc();
     Value lhs = panelNative(rw, loc, op.getLhs());
     Value rhs = panelNative(rw, loc, op.getRhs());
@@ -1477,6 +1492,7 @@ void registerVectorPatterns(compilerinfra::Unit &unit, compilerinfra::DialectGat
             InWeftProgram<vector::TransferReadOp, Transfer<vector::TransferReadOp>>,
             InWeftProgram<vector::TransferWriteOp, Transfer<vector::TransferWriteOp>>,
             InWeftProgram<vector::BroadcastOp, Broadcast>,
+            InWeftProgram<vector::FMAOp, PanelFMA>,
             InWeftProgram<arith::ConstantOp, PanelConstant>,
             InWeftProgram<vector::StepOp, Step>,
             InWeftProgram<vector::CreateMaskOp, Mask>,

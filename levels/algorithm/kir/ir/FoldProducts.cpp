@@ -94,6 +94,17 @@ std::optional<FoldProducts> foldProducts(mlir::Operation &space,
   bool prefix = matchPattern(loop.getLowerBound(), m_Zero());
   if (!prefix && loop.getLowerBound() != owner)
     return {};
+  auto axesAttr = space.getAttrOfType<DenseI64ArrayAttr>("axes");
+  auto *ownerShape =
+      space.getNumOperands() ? facts.shapeOf(space.getOperands().back()) : nullptr;
+  if (!axesAttr || axesAttr.empty() || !ownerShape ||
+      axesAttr.asArrayRef().back() < 0 ||
+      size_t(axesAttr.asArrayRef().back()) >= ownerShape->size())
+    return {};
+  int64_t ownerExtent =
+      (*ownerShape)[axesAttr.asArrayRef().back()].getAsInteger().value_or(-1);
+  if (ownerExtent <= 0)
+    return {};
   auto abiAttr = fn->getAttrOfType<StringAttr>("kir.abi");
   if (!abiAttr)
     return {};
@@ -111,6 +122,7 @@ std::optional<FoldProducts> foldProducts(mlir::Operation &space,
     auto *dims = slot ? slot->getArray("dims") : nullptr;
     if (!dims || pos >= dims->size())
       return false;
+    bool concrete = (*dims)[pos].getAsInteger().has_value();
     std::string label;
     llvm::raw_string_ostream stream(label);
     unsigned occurrence = 0;
@@ -119,8 +131,12 @@ std::optional<FoldProducts> foldProducts(mlir::Operation &space,
     stream << (*dims)[pos] << "/" << occurrence;
     if (!logicalAxes[role].empty())
       return logicalAxes[role] == label;
-    if (llvm::is_contained(logicalAxes, label))
-      return false;
+    if (!concrete) {
+      if (role == 2 && (logicalAxes[0] == label || logicalAxes[1] == label))
+        return false;
+      if (role != 2 && logicalAxes[2] == label)
+        return false;
+    }
     logicalAxes[role] = label;
     return true;
   };
@@ -166,13 +182,27 @@ std::optional<FoldProducts> foldProducts(mlir::Operation &space,
       return false;
     depth = d;
     inputType = mt.getElementType();
+    auto extent = (*shape)[last - 1].getAsInteger().value_or(-1);
     if (member) {
-      auto extent = (*shape)[last - 1].getAsInteger().value_or(-1);
       if (extent <= 0 || (steps && steps != extent))
         return false;
       steps = extent;
+    } else if (extent != ownerExtent) {
+      return false;
     }
     return true;
+  };
+  auto indexExpr = [&](auto &selfIdx, Value x) -> bool {
+    if (!x.getType().isIndex() && !x.getType().isSignlessInteger(64))
+      return false;
+    if (x == iv || x == owner)
+      return true;
+    if (auto arg = dyn_cast<BlockArgument>(x))
+      return arg.getOwner() == &fn.front() || arg.getOwner() == &body;
+    auto *def = x.getDefiningOp();
+    return def && isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp>(def) &&
+           llvm::all_of(def->getOperands(),
+                        [&](Value u) { return selfIdx(selfIdx, u); });
   };
   bool usesDot = false;
   auto weight = [&](auto &self, Value v) -> bool {
@@ -203,18 +233,47 @@ std::optional<FoldProducts> foldProducts(mlir::Operation &space,
       auto arg = dyn_cast<BlockArgument>(ld.getMemref());
       if (!arg || arg.getOwner() != &fn.front() || ix.empty())
         return false;
-      auto *strides =
-          facts.arguments[arg.getArgNumber()].getAsObject()->getArray(
-              "strides");
-      return strides && strides->size() == ix.size() &&
-             (*strides)[ix.size() - 1].getAsInteger() == 1 &&
-             axisMatches(ix.back() == iv ? 1 : 0, arg, ix.size() - 1) &&
-             v.getType().isF32() && (ix.back() == iv || ix.back() == owner) &&
-             llvm::all_of(ix.drop_back(), [&](Value i) {
-               return isa<BlockArgument>(i) && i.getParentBlock() == &body &&
-                      i != owner;
-             });
+      auto *rec = facts.arguments[arg.getArgNumber()].getAsObject();
+      auto *shape = rec ? rec->getArray("shape") : nullptr;
+      auto *strides = rec ? rec->getArray("strides") : nullptr;
+      if (!shape || !strides || strides->size() != ix.size() ||
+          shape->size() != ix.size() ||
+          (*strides)[ix.size() - 1].getAsInteger() != 1 ||
+          !axisMatches(ix.back() == iv ? 1 : 0, arg, ix.size() - 1) ||
+          !v.getType().isF32() || (ix.back() != iv && ix.back() != owner) ||
+          !llvm::all_of(ix.drop_back(), [&](Value i) {
+            return isa<BlockArgument>(i) && i.getParentBlock() == &body &&
+                   i != owner;
+          }))
+        return false;
+      int64_t ext = (*shape)[ix.size() - 1].getAsInteger().value_or(-1);
+      if (ix.back() == owner)
+        return ext == ownerExtent;
+      if (ext <= 0 || (steps && steps != ext))
+        return false;
+      steps = ext;
+      return true;
     }
+    auto maskExpr = [&](auto &selfMask, Value c) -> bool {
+      auto *def = c.getType().isInteger(1) ? c.getDefiningOp() : nullptr;
+      if (!def)
+        return false;
+      if (auto cmp = dyn_cast<arith::CmpIOp>(def))
+        return !arith::stringifyCmpIPredicate(cmp.getPredicate())
+                    .starts_with("u") &&
+               indexExpr(indexExpr, cmp.getLhs()) &&
+               indexExpr(indexExpr, cmp.getRhs());
+      if (isa<arith::AndIOp, arith::OrIOp>(def))
+        return selfMask(selfMask, def->getOperand(0)) &&
+               selfMask(selfMask, def->getOperand(1));
+      if (auto fcmp = dyn_cast<arith::CmpFOp>(def))
+        return self(self, fcmp.getLhs()) && self(self, fcmp.getRhs());
+      return false;
+    };
+    if (auto sel = dyn_cast<arith::SelectOp>(op))
+      return (v.getType().isF32() || v.getType() == inputType) &&
+             maskExpr(maskExpr, sel.getCondition()) &&
+             self(self, sel.getTrueValue()) && self(self, sel.getFalseValue());
     if (!isa<arith::ConstantOp, arith::AddFOp, arith::SubFOp, arith::MulFOp,
              arith::TruncFOp, arith::ExtFOp, math::Exp2Op>(op) ||
         (!v.getType().isF32() && v.getType() != inputType))
@@ -229,15 +288,22 @@ std::optional<FoldProducts> foldProducts(mlir::Operation &space,
        llvm::enumerate(loop.getBody()->getTerminator()->getOperands())) {
     auto *init = loop.getInitArgs()[i].getDefiningOp();
     auto add = v.getDefiningOp<arith::AddFOp>();
+    Value iterArg = loop.getRegionIterArgs()[i];
     if (!init || init->getName().stripDialect() != "lane_splat" ||
         !matchPattern(init->getOperand(0), m_PosZeroFloat()) || !add ||
-        add.getLhs() != loop.getRegionIterArgs()[i] ||
+        (add.getLhs() != iterArg && add.getRhs() != iterArg) ||
         !kir::hasFastMath(add, arith::FastMathFlags::reassoc))
       return {};
-    auto mul = add.getRhs().getDefiningOp<arith::MulFOp>();
-    if (!mul || !row(mul.getLhs(), true))
+    Value prodVal = add.getLhs() == iterArg ? add.getRhs() : add.getLhs();
+    auto mul = prodVal.getDefiningOp<arith::MulFOp>();
+    if (!mul)
       return {};
-    auto *factor = mul.getRhs().getDefiningOp();
+    Value rowVal = mul.getLhs(), splatVal = mul.getRhs();
+    if (!row(rowVal, true))
+      std::swap(rowVal, splatVal);
+    if (!row(rowVal, true))
+      return {};
+    auto *factor = splatVal.getDefiningOp();
     usesDot = false;
     if (!factor || factor->getName().stripDialect() != "lane_splat" ||
         !weight(weight, factor->getOperand(0)) || !usesDot)
@@ -259,7 +325,7 @@ std::optional<FoldProducts> foldProducts(mlir::Operation &space,
         (!kir::permitsBf16Dot(mul) || !kir::permitsBf16Dot(add)))
       return {};
     accumulations.push_back(
-        {add, mul.getLhs().getDefiningOp<arith::ExtFOp>().getIn().getDefiningOp(),
+        {add, rowVal.getDefiningOp<arith::ExtFOp>().getIn().getDefiningOp(),
          widen.getIn()});
   }
   if (llvm::any_of(loop.getBody()->without_terminator(), [](Operation &op) {
@@ -286,11 +352,13 @@ std::optional<FoldProducts> foldProducts(mlir::Operation &space,
     return {};
   if (!prefix) {
     auto dim = loop.getUpperBound().getDefiningOp<memref::DimOp>();
-    if (!dim || !dim.getConstantIndex())
+    if (dim && dim.getConstantIndex()) {
+      auto *s = facts.shapeOf(dim.getSource());
+      if (!s || (*s)[*dim.getConstantIndex()].getAsInteger() != steps)
+        return {};
+    } else if (getConstantIntValue(loop.getUpperBound()) != steps) {
       return {};
-    auto *s = facts.shapeOf(dim.getSource());
-    if (!s || (*s)[*dim.getConstantIndex()].getAsInteger() != steps)
-      return {};
+    }
   }
   if (scores.empty())
     return {};

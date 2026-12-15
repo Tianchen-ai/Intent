@@ -9,7 +9,7 @@
 #include "intentdsl/levels/execution/cpu/ir/Owners.h"
 #include "intentdsl/levels/execution/cpu/ir/StaticIndex.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
-#include "intentdsl/levels/algorithm/kir/ir/FoldProducts.h"
+#include "intentdsl/levels/execution/cpu/ir/FoldProducts.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -782,9 +782,11 @@ static ValueRange replayCarries(StripBuilder &strip, StripFold &fold, ValueRange
 }
 
 static bool usesFullDepthStrip(const StripFold::Product &product,
-                               const RowMachine &machine) {
+                               const RowMachine &machine, int64_t rows,
+                               int64_t scores, int64_t columns) {
   return machine.materializeMatrixScores && product.key.address.empty() &&
-         !product.key.offset && llvm::isPowerOf2_64(product.depth);
+         !product.key.offset && llvm::isPowerOf2_64(product.depth) &&
+         fitsHorizontalStrip(machine, rows, scores, columns, product.depth);
 }
 
 // Repeated indirect slice reads share one packed panel. Keep installation and
@@ -876,7 +878,8 @@ struct StripTraversal {
   int64_t rows = static_cast<int64_t>(members.size());
   IRMapping &first = members.front();
   StripSources sources{loop, tokens, first};
-  bool rowTransfers = machine.materializeMatrixScores;
+  bool rowTransfers =
+      machine.materializeMatrixScores || machine.vectorPrivateTransfers;
   SmallVector<Value> accumulators;
   SmallVector<unsigned> carryOffsets;
   Value zero, begin;
@@ -962,7 +965,11 @@ SmallVector<Value> StripTraversal::product(StripBuilder &strip, StripFold::Produ
       getElementTypeOrSelf(product.query.read.getResult()).isBF16();
   if (!widen && product.depth <= 4096 / std::max(rows, tokens))
     depth = orderedPackedScoreDepth(machine, rows, tokens, product.depth, depth);
-  if (usesFullDepthStrip(product, machine))
+  int64_t columns = 0;
+  for (const auto &update : fold.updates)
+    columns += update.columns;
+  if (usesFullDepthStrip(product, machine, rows, tokens * fold.products.size(),
+                         columns))
     depth = product.depth;
   auto accumulate = body.create<scf::ForOp>(
       at, zero, strip.index(product.depth), strip.index(depth),
@@ -1878,17 +1885,13 @@ LogicalResult ContractOwnerStrips::matchAndRewrite(OrderedOwnerSpace owners,
     auto fold = StripProjection{loop, owners, *reuse, *facts, tokens, split, paged}.project();
     if (!fold)
       continue;
-    int64_t depth = tokens, columns = 0;
-    for (const auto &product : fold->products)
-      if (usesFullDepthStrip(product, *machine))
-        depth = std::max(depth, product.depth);
+    int64_t columns = 0;
     bool fits = true;
     for (const auto &update : fold->updates) {
       fits &= !machine->materializeMatrixScores || !update.columns || llvm::isPowerOf2_64(update.columns);
       columns += update.columns;
     }
-    if (fits && (depth == tokens ||
-        fitsHorizontalStrip(*machine, tileRows, tokens * fold->products.size(), columns, depth))) {
+    if (fits) {
       projectsValues |= columns > 0;
       folds.insert({loop, std::move(*fold)});
     }
@@ -2101,13 +2104,14 @@ struct FoldTile {
   StringAttr engine;
 
   Value weight(OpBuilder &b, Location loc, Value source, Value owner, Value step,
-               int64_t width, DenseMap<Value, Value> &terms) const {
+               int64_t width, DenseMap<Value, Value> &terms,
+               const IRMapping &laneMap) const {
     if (Value value = terms.lookup(source))
       return value;
     PointStrip point{width};
     auto *producer = source.getDefiningOp();
     if (!producer)
-      return point.vectorize(b, source, terms, {});
+      return point.vectorize(b, source, terms, laneMap);
     if (auto read = dyn_cast<memref::LoadOp>(producer)) {
       SmallVector<Value> indices(read.getIndices());
       auto type = VectorType::get({width}, source.getType());
@@ -2120,8 +2124,8 @@ struct FoldTile {
       return terms[source] = StripBuilder{b, loc}.load(type, read.getMemref(), indices);
     }
     for (Value operand : producer->getOperands())
-      weight(b, loc, operand, owner, step, width, terms);
-    point.vectorize(b, ArrayRef<Operation *>{producer}, terms, {});
+      weight(b, loc, operand, owner, step, width, terms, laneMap);
+    point.vectorize(b, ArrayRef<Operation *>{producer}, terms, laneMap);
     return terms.lookup(source);
   }
 
@@ -2144,13 +2148,18 @@ struct FoldTile {
     }
     auto rowWeights = [&](StripBuilder &packet, Value owner, Value token, int64_t width,
                           ValueRange indices, int64_t row) {
+      IRMapping laneMap;
+      laneMap.map(fold.owner, owner);
       DenseMap<Value, Value> terms;
+      terms[scf::ForOp(fold.loop).getInductionVar()] =
+          PointStrip{width}.points(packet.b, packet.loc, token);
       for (auto [i, score] : llvm::enumerate(fold.scores))
         terms[score.dot->getResult(0)] = buffered ? packet.load(scoreBuffers[i], indices, {width})
             : packet.b.create<vector::ExtractOp>(packet.loc, scores[i], row).getResult();
       for (auto [i, acc] : llvm::enumerate(fold.accumulations)) {
         Value input = buffered ? acc.weight : acc.weight.getDefiningOp<arith::TruncFOp>().getIn();
-        Value factor = weight(packet.b, packet.loc, input, owner, token, width, terms);
+        Value factor =
+            weight(packet.b, packet.loc, input, owner, token, width, terms, laneMap);
         if (buffered)
           packet.store(factor, weightBuffers[i], indices);
         else
@@ -2198,7 +2207,7 @@ LogicalResult materializeProductFold(Operation &space, const CallFacts &facts,
   if (!shape || space.hasAttr("cpu.explicit_owner_group"))
     return success();
   auto fn = space.getParentOfType<func::FuncOp>();
-  auto fold = kir::foldProducts(space, fn, facts);
+  auto fold = cpu::foldProducts(space, fn, facts);
   if (!fold)
     return space.emitError("selected weighted fold has no contraction");
   Block &body = *fold->owner.getOwner();
@@ -2211,30 +2220,164 @@ LogicalResult materializeProductFold(Operation &space, const CallFacts &facts,
                          : "exits/weft::onednn-brgemm-f16");
   FoldTile tile{*fold, shape[0], shape[1], b.getStringAttr(engine)};
   auto zero = ops.index(0), one = ops.index(1), step = ops.index(tile.steps);
-  Value common;
-  for (int64_t lane = 0; lane < tile.rows; ++lane) {
-    if (fold->monotoneBound && lane != (fold->prefix ? 0 : tile.rows - 1))
-      continue;
-    IRMapping map;
-    map.map(fold->owner, b.create<arith::AddIOp>(loc, fold->owner, ops.index(lane)));
-    for (Operation *op : fold->boundOps)
-      b.clone(*op, map);
-    Value bound = map.lookupOrDefault(fold->prefix ? fold->loop.getUpperBound()
-                                                  : fold->loop.getLowerBound());
-    if (!common)
-      common = bound;
-    else if (fold->prefix)
-      common = b.create<arith::MinSIOp>(loc, common, bound);
-    else
-      common = b.create<arith::MaxSIOp>(loc, common, bound);
-  }
-  if (!fold->prefix)
-    common = b.create<arith::AddIOp>(loc, common, ops.index(tile.steps - 1));
   Value end = ops.index(fold->steps);
-  Value chunks = b.create<arith::DivSIOp>(loc, common, step);
-  Value aligned = b.create<arith::MulIOp>(loc, chunks, step);
-  Value split = b.create<arith::MinSIOp>(
-      loc, end, b.create<arith::MaxSIOp>(loc, zero, aligned));
+  Value split;
+  Value allOk;
+  if (fold->maskedTiles) {
+    if (fold->prefix) {
+      Value hi = b.create<arith::MaxSIOp>(
+          loc, zero,
+          b.create<arith::AddIOp>(loc, fold->owner, ops.index(tile.rows - 1)));
+      Value tiles =
+          b.create<arith::AddIOp>(loc, b.create<arith::DivSIOp>(loc, hi, step), one);
+      split = b.create<arith::MinSIOp>(
+          loc, end, b.create<arith::MulIOp>(loc, tiles, step));
+    } else {
+      Value lo = b.create<arith::MaxSIOp>(loc, zero, fold->owner);
+      Value tiles = b.create<arith::DivSIOp>(loc, lo, step);
+      split = b.create<arith::MinSIOp>(
+          loc, end, b.create<arith::MulIOp>(loc, tiles, step));
+    }
+    allOk = b.create<arith::ConstantIntOp>(loc, 1, 1);
+    Value i32Mask = b.create<arith::ConstantIntOp>(loc, 0x7fffffff, 32);
+    Value i32Limit = b.create<arith::ConstantIntOp>(loc, 0x5f000000, 32);
+    for (Value s : fold->finiteScalars) {
+      Value bits = b.create<arith::BitcastOp>(loc, b.getI32Type(), s);
+      Value mag = b.create<arith::AndIOp>(loc, bits, i32Mask);
+      Value ok =
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, mag, i32Limit);
+      allOk = b.create<arith::AndIOp>(loc, allOk, ok);
+    }
+    Value exclLo = fold->prefix ? split : zero;
+    Value exclHi = fold->prefix ? end : split;
+    Value ownerHi = b.create<arith::AddIOp>(loc, fold->owner, ops.index(tile.rows));
+    for (Operation *readOp : fold->finiteReads) {
+      if (readOp->getName().stripDialect() == "slice_read") {
+        Value view = readOp->getOperand(0);
+        Type elemTy = cast<MemRefType>(view.getType()).getElementType();
+        bool byOwner = readOp->getOperands().back() == fold->owner;
+        Value rLo = byOwner ? Value(fold->owner) : exclLo;
+        Value rHi = byOwner ? ownerHi : exclHi;
+        int64_t colWidth = (stackPanels && llvm::isPowerOf2_64(fold->depth) &&
+                            fold->depth <= 256)
+                               ? fold->depth
+                               : 16;
+        auto vecI16 = VectorType::get({colWidth}, b.getI16Type());
+        auto vecF = VectorType::get({colWidth}, elemTy);
+        Value initVec = ops.zero(vecI16);
+        Value maskVec = b.create<arith::ConstantOp>(
+            loc, vecI16, SplatElementsAttr::get(vecI16, b.getI16IntegerAttr(0x7fff)));
+        Value depthEnd = ops.index(fold->depth), stepCol = ops.index(colWidth);
+        auto rLoop = b.create<scf::ForOp>(
+            loc, rLo, rHi, one, ValueRange{initVec},
+            [&](OpBuilder &rb, Location rloc, Value rIv, ValueRange rCarry) {
+              if (colWidth == fold->depth) {
+                SmallVector<Value> idx(
+                    readOp->getOperands().drop_front().drop_back());
+                idx.push_back(rIv);
+                idx.push_back(zero);
+                Value v = StripBuilder{rb, rloc}.load(vecF, view, idx);
+                Value bits = rb.create<arith::BitcastOp>(rloc, vecI16, v);
+                Value mag = rb.create<arith::AndIOp>(rloc, bits, maskVec);
+                Value mx = rb.create<arith::MaxSIOp>(rloc, rCarry[0], mag);
+                rb.create<scf::YieldOp>(rloc, mx);
+                return;
+              }
+              auto cLoop = rb.create<scf::ForOp>(
+                  rloc, zero, depthEnd, stepCol, rCarry,
+                  [&](OpBuilder &cb, Location cloc, Value cIv, ValueRange cCarry) {
+                    SmallVector<Value> idx(
+                        readOp->getOperands().drop_front().drop_back());
+                    idx.push_back(rIv);
+                    idx.push_back(cIv);
+                    Value v = StripBuilder{cb, cloc}.load(vecF, view, idx);
+                    Value bits = cb.create<arith::BitcastOp>(cloc, vecI16, v);
+                    Value mag = cb.create<arith::AndIOp>(cloc, bits, maskVec);
+                    Value mx = cb.create<arith::MaxSIOp>(cloc, cCarry[0], mag);
+                    cb.create<scf::YieldOp>(cloc, mx);
+                  });
+              rb.create<scf::YieldOp>(rloc, cLoop.getResults());
+            });
+        Value peak = b.create<vector::ReductionOp>(
+            loc, vector::CombiningKind::MAXSI, rLoop.getResult(0));
+        Value lim16 = b.create<arith::ConstantIntOp>(
+            loc, elemTy.isF16() ? 0x7c00 : 0x4f00, 16);
+        Value ok =
+            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, peak, lim16);
+        allOk = b.create<arith::AndIOp>(loc, allOk, ok);
+      } else if (auto ld = dyn_cast<memref::LoadOp>(readOp)) {
+        Value view = ld.getMemref();
+        bool byOwner = ld.getIndices().back() == fold->owner;
+        Value rLo = byOwner ? Value(fold->owner) : exclLo;
+        Value rHi = byOwner ? ownerHi : exclHi;
+        int64_t w = std::gcd(int64_t(16), byOwner ? tile.rows : tile.steps);
+        if (w >= 4) {
+          auto vecI32 = VectorType::get({w}, b.getI32Type());
+          auto vecF32 = VectorType::get({w}, b.getF32Type());
+          Value initVec = ops.zero(vecI32);
+          Value maskVec = b.create<arith::ConstantOp>(
+              loc, vecI32,
+              SplatElementsAttr::get(vecI32, b.getI32IntegerAttr(0x7fffffff)));
+          auto rLoop = b.create<scf::ForOp>(
+              loc, rLo, rHi, ops.index(w), ValueRange{initVec},
+              [&](OpBuilder &rb, Location rloc, Value rIv, ValueRange rCarry) {
+                SmallVector<Value> idx(ld.getIndices().drop_back());
+                idx.push_back(rIv);
+                Value v = StripBuilder{rb, rloc}.load(vecF32, view, idx);
+                Value bits = rb.create<arith::BitcastOp>(rloc, vecI32, v);
+                Value mag = rb.create<arith::AndIOp>(rloc, bits, maskVec);
+                Value mx = rb.create<arith::MaxSIOp>(rloc, rCarry[0], mag);
+                rb.create<scf::YieldOp>(rloc, mx);
+              });
+          Value peak = b.create<vector::ReductionOp>(
+              loc, vector::CombiningKind::MAXSI, rLoop.getResult(0));
+          Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, peak,
+                                             i32Limit);
+          allOk = b.create<arith::AndIOp>(loc, allOk, ok);
+        } else {
+          Value zero32 = b.create<arith::ConstantIntOp>(loc, 0, 32);
+          auto rLoop = b.create<scf::ForOp>(
+              loc, rLo, rHi, one, ValueRange{zero32},
+              [&](OpBuilder &rb, Location rloc, Value rIv, ValueRange rCarry) {
+                SmallVector<Value> idx(ld.getIndices().drop_back());
+                idx.push_back(rIv);
+                Value v = rb.create<memref::LoadOp>(rloc, view, idx);
+                Value bits = rb.create<arith::BitcastOp>(rloc, rb.getI32Type(), v);
+                Value mag = rb.create<arith::AndIOp>(rloc, bits, i32Mask);
+                Value mx = rb.create<arith::MaxSIOp>(rloc, rCarry[0], mag);
+                rb.create<scf::YieldOp>(rloc, mx);
+              });
+          Value ok = b.create<arith::CmpIOp>(
+              loc, arith::CmpIPredicate::slt, rLoop.getResult(0), i32Limit);
+          allOk = b.create<arith::AndIOp>(loc, allOk, ok);
+        }
+      }
+    }
+  } else {
+    Value common;
+    for (int64_t lane = 0; lane < tile.rows; ++lane) {
+      if (fold->monotoneBound && lane != (fold->prefix ? 0 : tile.rows - 1))
+        continue;
+      IRMapping map;
+      map.map(fold->owner, b.create<arith::AddIOp>(loc, fold->owner, ops.index(lane)));
+      for (Operation *op : fold->boundOps)
+        b.clone(*op, map);
+      Value bound = map.lookupOrDefault(fold->prefix ? fold->loop.getUpperBound()
+                                                    : fold->loop.getLowerBound());
+      if (!common)
+        common = bound;
+      else if (fold->prefix)
+        common = b.create<arith::MinSIOp>(loc, common, bound);
+      else
+        common = b.create<arith::MaxSIOp>(loc, common, bound);
+    }
+    if (!fold->prefix)
+      common = b.create<arith::AddIOp>(loc, common, ops.index(tile.steps - 1));
+    Value chunks = b.create<arith::DivSIOp>(loc, common, step);
+    Value aligned = b.create<arith::MulIOp>(loc, chunks, step);
+    split = b.create<arith::MinSIOp>(
+        loc, end, b.create<arith::MaxSIOp>(loc, zero, aligned));
+  }
   auto panelType = VectorType::get({tile.rows, fold->depth}, b.getF32Type());
   SmallVector<Value> initial, scores, weights, accumulators;
   if (stackPanels) {
@@ -2257,8 +2400,16 @@ LogicalResult materializeProductFold(Operation &space, const CallFacts &facts,
   } else {
     initial.assign(fold->accumulations.size(), ops.zero(panelType));
   }
-  auto loop = b.create<scf::ForOp>(loc, fold->prefix ? zero : split,
-      fold->prefix ? split : end, step, initial,
+  Value loopLo = fold->prefix ? zero : split;
+  Value loopHi = fold->prefix ? split : end;
+  if (allOk) {
+    if (fold->prefix)
+      loopHi = b.create<arith::SelectOp>(loc, allOk, split, end);
+    else
+      loopLo = b.create<arith::SelectOp>(loc, allOk, split, zero);
+  }
+  auto loop = b.create<scf::ForOp>(loc, loopLo,
+      loopHi, step, initial,
       [&](OpBuilder &nested, Location at, Value origin, ValueRange carry) {
         tile.emit(nested, at, origin, carry, scores, weights, accumulators);
       });
@@ -2274,10 +2425,14 @@ LogicalResult materializeProductFold(Operation &space, const CallFacts &facts,
     return use.getOwner() != owner.getDefiningOp() && members->isProperAncestor(use.getOwner());
   });
   auto fringe = fold->loop;
-  if (fold->prefix)
+  if (fold->maskedTiles) {
+    fringe.setLowerBound(end);
+    fringe.setUpperBound(end);
+  } else if (fold->prefix) {
     fringe.setLowerBound(split);
-  else
+  } else {
     fringe.setUpperBound(split);
+  }
   b.setInsertionPoint(fringe);
   for (auto [index, init] : llvm::enumerate(fringe.getInitArgsMutable())) {
     auto splat = init.get().getDefiningOp<OrderedLaneSplat>();

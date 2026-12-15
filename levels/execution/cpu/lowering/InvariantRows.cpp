@@ -1,8 +1,12 @@
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/Ordered.h"
 #include "intentdsl/levels/execution/cpu/ir/Task.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
@@ -10,6 +14,263 @@
 namespace intentdsl::cpu {
 using namespace mlir;
 namespace {
+void deduplicateReadOnlyPrefix(Block &blk, Operation *stopBefore) {
+  auto sameAttrs = [](Operation *a, Operation *b) {
+    auto filter = [](Operation *op) {
+      SmallVector<NamedAttribute, 4> out;
+      for (NamedAttribute na : op->getAttrs())
+        if (na.getName() != "cpu.owner_common")
+          out.push_back(na);
+      return out;
+    };
+    return filter(a) == filter(b);
+  };
+  SmallVector<Operation *> seen;
+  for (Operation &op : llvm::make_early_inc_range(blk)) {
+    if (&op == stopBefore)
+      break;
+    if (op.getNumRegions() != 0 || op.getNumResults() == 0 ||
+        (!isMemoryEffectFree(&op) && !isa<memref::LoadOp>(&op) &&
+         op.getName().stripDialect() != "slice_read"))
+      continue;
+    Operation *match = nullptr;
+    for (Operation *prev : seen) {
+      if (prev->getName() == op.getName() &&
+          prev->getResultTypes() == op.getResultTypes() &&
+          prev->getOperands() == op.getOperands() && sameAttrs(prev, &op)) {
+        match = prev;
+        break;
+      }
+    }
+    if (match) {
+      if (!op.hasAttr("cpu.owner_common"))
+        match->removeAttr("cpu.owner_common");
+      op.replaceAllUsesWith(match);
+      op.erase();
+    } else {
+      seen.push_back(&op);
+    }
+  }
+}
+
+void fuseSiblingReassociateFolds(func::FuncOp fn, const CallFacts &facts) {
+  if (!kir::orderedOwners(fn))
+    return;
+  auto &space = fn.front().front();
+  Block &body = space.getRegion(0).front();
+
+  auto aliasGroup = [&](Value view) -> std::optional<int64_t> {
+    auto arg = dyn_cast<BlockArgument>(view);
+    if (!arg || arg.getOwner() != &fn.front() ||
+        arg.getArgNumber() >= facts.arguments.size())
+      return std::nullopt;
+    auto *desc = facts.arguments[arg.getArgNumber()].getAsObject();
+    auto g = desc ? desc->getInteger("alias_group") : std::nullopt;
+    return (g && *g >= 0) ? g : std::nullopt;
+  };
+
+  auto sameBound = [](Value a, Value b) {
+    if (a == b)
+      return true;
+    auto ca = getConstantIntValue(a), cb = getConstantIntValue(b);
+    if (ca && cb)
+      return *ca == *cb;
+    auto da = a.getDefiningOp<memref::DimOp>(),
+         db = b.getDefiningOp<memref::DimOp>();
+    return da && db && da.getSource() == db.getSource() &&
+           da.getConstantIndex() &&
+           da.getConstantIndex() == db.getConstantIndex();
+  };
+
+  auto isReassociateVectorSum = [](scf::ForOp loop) {
+    if (!loop->hasAttr("kir.reassociate") || loop.getNumResults() == 0 ||
+        !matchPattern(loop.getStep(), m_One()))
+      return false;
+    auto yieldOp = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+    for (auto [init, iterArg, yielded] :
+         llvm::zip(loop.getInitArgs(), loop.getRegionIterArgs(),
+                   yieldOp.getOperands())) {
+      if (!isa<RankedTensorType>(init.getType()))
+        return false;
+      auto *initOp = init.getDefiningOp();
+      auto add = yielded.getDefiningOp<arith::AddFOp>();
+      if (!initOp || initOp->getName().stripDialect() != "lane_splat" ||
+          !matchPattern(initOp->getOperand(0), m_PosZeroFloat()) || !add ||
+          !kir::hasFastMath(add, arith::FastMathFlags::reassoc) ||
+          (add.getLhs() != iterArg && add.getRhs() != iterArg))
+        return false;
+    }
+    return true;
+  };
+
+  auto collectBodyReads = [&](Block &blk, DenseSet<int64_t> &reads) {
+    for (Operation &op : blk.without_terminator()) {
+      if (op.getNumRegions() != 0)
+        return false;
+      if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+        auto g = aliasGroup(ld.getMemref());
+        if (!g)
+          return false;
+        reads.insert(*g);
+      } else if (op.getName().stripDialect() == "slice_read") {
+        auto g = aliasGroup(op.getOperand(0));
+        if (!g)
+          return false;
+        reads.insert(*g);
+      } else if (!isMemoryEffectFree(&op)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    SmallVector<scf::ForOp, 4> loops;
+    for (auto loop : body.getOps<scf::ForOp>())
+      loops.push_back(loop);
+    for (size_t idx = 0; idx + 1 < loops.size() && !changed; ++idx) {
+      scf::ForOp first = loops[idx], second = loops[idx + 1];
+      if (!isReassociateVectorSum(first) || !isReassociateVectorSum(second) ||
+          !sameBound(first.getLowerBound(), second.getLowerBound()) ||
+          !sameBound(first.getUpperBound(), second.getUpperBound()))
+        continue;
+
+      DenseSet<int64_t> firstReads, secondReads, hoistedReads, writtenBetween;
+      if (!collectBodyReads(*first.getBody(), firstReads) ||
+          !collectBodyReads(*second.getBody(), secondReads))
+        continue;
+
+      DenseSet<Operation *> dependsOnFirst{first.getOperation()};
+      SmallVector<Operation *> hoistBeforeFirst;
+      bool validMid = true;
+      for (Operation *cur = first->getNextNode();
+           cur && cur != second.getOperation(); cur = cur->getNextNode()) {
+        if (cur->getNumRegions() != 0) {
+          validMid = false;
+          break;
+        }
+        bool usesFirst = llvm::any_of(cur->getOperands(), [&](Value v) {
+          Operation *def = v.getDefiningOp();
+          return def && dependsOnFirst.contains(def);
+        });
+        if (usesFirst) {
+          if (cur->getName().stripDialect() == "slice_write") {
+            auto g = aliasGroup(cur->getOperand(1));
+            if (!g) {
+              validMid = false;
+              break;
+            }
+            writtenBetween.insert(*g);
+          } else if (auto ld = dyn_cast<memref::LoadOp>(cur)) {
+            if (!aliasGroup(ld.getMemref())) {
+              validMid = false;
+              break;
+            }
+          } else if (cur->getName().stripDialect() == "slice_read") {
+            if (!aliasGroup(cur->getOperand(0))) {
+              validMid = false;
+              break;
+            }
+          } else if (!isMemoryEffectFree(cur)) {
+            validMid = false;
+            break;
+          }
+          dependsOnFirst.insert(cur);
+        } else {
+          if (auto ld = dyn_cast<memref::LoadOp>(cur)) {
+            auto g = aliasGroup(ld.getMemref());
+            if (!g) {
+              validMid = false;
+              break;
+            }
+            hoistedReads.insert(*g);
+          } else if (cur->getName().stripDialect() == "slice_read") {
+            auto g = aliasGroup(cur->getOperand(0));
+            if (!g) {
+              validMid = false;
+              break;
+            }
+            hoistedReads.insert(*g);
+          } else if (!isMemoryEffectFree(cur)) {
+            validMid = false;
+            break;
+          }
+          hoistBeforeFirst.push_back(cur);
+        }
+      }
+      if (!validMid)
+        continue;
+
+      bool secondDepends = llvm::any_of(second->getOperands(), [&](Value v) {
+        Operation *def = v.getDefiningOp();
+        return def && dependsOnFirst.contains(def);
+      });
+      if (!secondDepends) {
+        secondDepends = second.getBody()
+                            ->walk([&](Operation *op) {
+                              for (Value v : op->getOperands())
+                                if (Operation *def = v.getDefiningOp();
+                                    def && dependsOnFirst.contains(def))
+                                  return WalkResult::interrupt();
+                              return WalkResult::advance();
+                            })
+                            .wasInterrupted();
+      }
+      if (secondDepends)
+        continue;
+
+      bool aliasConflict = llvm::any_of(writtenBetween, [&](int64_t g) {
+        return firstReads.contains(g) || secondReads.contains(g) ||
+               hoistedReads.contains(g);
+      });
+      if (aliasConflict)
+        continue;
+
+      for (Operation *op : hoistBeforeFirst)
+        op->moveBefore(first);
+      deduplicateReadOnlyPrefix(body, first.getOperation());
+
+      OpBuilder b(first);
+      SmallVector<Value> inits(first.getInitArgs());
+      llvm::append_range(inits, second.getInitArgs());
+      unsigned n1 = first.getNumResults(), n2 = second.getNumResults();
+      auto fused = b.create<scf::ForOp>(
+          first.getLoc(), first.getLowerBound(), first.getUpperBound(),
+          first.getStep(), inits,
+          [&](OpBuilder &nb, Location nloc, Value iv, ValueRange args) {
+            IRMapping map1, map2;
+            map1.map(first.getInductionVar(), iv);
+            for (unsigned i = 0; i < n1; ++i)
+              map1.map(first.getRegionIterArgs()[i], args[i]);
+            map2.map(second.getInductionVar(), iv);
+            for (unsigned i = 0; i < n2; ++i)
+              map2.map(second.getRegionIterArgs()[i], args[n1 + i]);
+            for (Operation &op : first.getBody()->without_terminator())
+              nb.clone(op, map1);
+            for (Operation &op : second.getBody()->without_terminator())
+              nb.clone(op, map2);
+            SmallVector<Value> yielded;
+            for (Value y : first.getBody()->getTerminator()->getOperands())
+              yielded.push_back(map1.lookupOrDefault(y));
+            for (Value y : second.getBody()->getTerminator()->getOperands())
+              yielded.push_back(map2.lookupOrDefault(y));
+            nb.create<scf::YieldOp>(nloc, yielded);
+          });
+      fused->setAttr("kir.reassociate", b.getUnitAttr());
+      deduplicateReadOnlyPrefix(*fused.getBody(),
+                                fused.getBody()->getTerminator());
+      for (unsigned i = 0; i < n1; ++i)
+        first.getResult(i).replaceAllUsesWith(fused.getResult(i));
+      for (unsigned i = 0; i < n2; ++i)
+        second.getResult(i).replaceAllUsesWith(fused.getResult(n1 + i));
+      second.erase();
+      first.erase();
+      changed = true;
+    }
+  }
+}
 // A computed matrix column can be packed before traversing independent
 // output rows. Keep the conversion in the pack and the original multiply,
 // accumulator type and evaluation order in the consumer.
@@ -234,6 +495,7 @@ struct InvariantRowsPass
   InvariantRowsPass(const CallFacts *facts, const RowMachine *machine) : facts(facts), machine(machine) {}
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>()) {
+      fuseSiblingReassociateFolds(fn, *facts);
       shareReductions(fn, *facts);
       if (machine) packInvariantColumn(fn, *facts, *machine);
     }

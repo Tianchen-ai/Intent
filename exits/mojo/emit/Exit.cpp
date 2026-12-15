@@ -95,6 +95,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   caps->orderedValueMinColumns = 64;
   caps->materializeMatrixScores = true;
   caps->separateValueProjection = true;
+  caps->staticCyclicFoldTasks = true;
   caps->orderedValueColumnMultiple = 32;
   caps->handlesPanelTails = true;
   caps->workers = *workers;

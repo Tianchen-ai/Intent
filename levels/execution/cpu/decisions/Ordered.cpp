@@ -1196,7 +1196,7 @@ void ownerTasks(Unit &u) {
         productPanels = true;
         auto *facts = p.services.get<CallFacts>();
         auto plan =
-            kir::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts);
+            cpu::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts);
         auto *shape = facts->shapeOf(o->getOperands().back());
         auto axis =
             o->getAttrOfType<DenseI64ArrayAttr>("axes").asArrayRef().back();
@@ -1359,7 +1359,7 @@ void ownerTasks(Unit &u) {
       }
     }
     if (auto fold =
-            kir::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts)) {
+            cpu::foldProducts(*o, o->getParentOfType<func::FuncOp>(), *facts)) {
       auto engine =
           "exits/" + p.name +
           (fold->nativeBf16 ? "::onednn-brgemm-bf16" : "::onednn-brgemm-f16");
@@ -1373,8 +1373,10 @@ void ownerTasks(Unit &u) {
                           .value_or(0);
         auto &machine = *p.services.get<cpu::RowMachine>();
         int64_t owners = kir::ownerCount(o, *facts);
-        bool wholePlane = machine.staticCyclicFoldTasks && !fold->rectangular &&
-                          extent > 0 && owners / extent >= machine.workers;
+        bool wholePlane =
+            machine.staticCyclicFoldTasks && extent > 0 &&
+            owners / extent >= machine.workers &&
+            (!fold->rectangular || (owners / extent) % machine.workers == 0);
         Builder b(o->getContext());
         // Explore a bounded set of cache tile sizes. For non-aligned planes
         // choose complete panels instead of dropping the contraction candidate.
