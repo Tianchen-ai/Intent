@@ -84,6 +84,7 @@ void ownerSupply(Unit &);
 void ownerSupplyCost(Unit &);
 void residentStrips(Unit &);
 void haloStrips(Unit &);
+void pairedStrips(Unit &);
 void indexedUpdates(Unit &);
 void orderedSelection(Unit &);
 void segmentedProducts(Unit &);
@@ -98,6 +99,7 @@ void bind(Unit &u) {
   orderedSelection(u);
   segmentedProducts(u);
   haloStrips(u);
+  pairedStrips(u);
   intentdsl::dsa::singleReductionPanel(u);
   for (auto [name, cat, summary] :
        {std::tuple{"double-buffered-dma", "memory",
