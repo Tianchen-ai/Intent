@@ -1116,6 +1116,31 @@ void rowContracts(Unit &unit) {
                        isMomentTuple(op->getResult(0).getType()));
       });
 
+  {
+    auto fastMomentsTyped = makeTyped(3, 3, 1, {STK::F32, STK::I64}, {},
+                                      {STK::F32}, EffectMask::ReadWrite, 64, 1);
+    fastMomentsTyped.numerical.requiredFastMath =
+        arith::FastMathFlags::reassoc | arith::FastMathFlags::nsz |
+        arith::FastMathFlags::arcp;
+    add("moments-reduce-fast", "summary_reduce_fast", "welford_row_fast",
+        "moments.mlu",
+        "NRAM f32 row fragment, NRAM f32 centered-difference scratch and "
+        "active count",
+        "contiguous NRAM row", "f32",
+        "writes NRAM f32 scratch and returns Moment tuple (n, mean, m2)",
+        "two-pass centered sumpool/reduce_sum moments under "
+        "fastmath<reassoc,nsz,arcp> and FTZ",
+        std::move(fastMomentsTyped), [](Operation *op) {
+          auto inTy = dyn_cast<MemRefType>(op->getOperand(0).getType());
+          auto scTy = dyn_cast<MemRefType>(op->getOperand(1).getType());
+          return success(isSpace(op->getOperand(0), 1) &&
+                         isSpace(op->getOperand(1), 1) &&
+                         inTy.getElementType().isF32() &&
+                         scTy.getElementType().isF32() &&
+                         isMomentTuple(op->getResult(0).getType()));
+        });
+  }
+
   add("moments-merge", "summary_merge", "merge_moments", "moments.mlu",
       "two Moment tuples (n, mean, m2)", "scalar Moment struct", "f32",
       "pure Moment tuple result",
@@ -1183,7 +1208,8 @@ void rowContracts(Unit &unit) {
         if (llvm::is_contained(
                 ArrayRef<StringRef>{"add", "sub", "mul", "div", "exp", "rsqrt",
                                     "sqrt", "reduce", "combine",
-                                    "summary_reduce", "summary_merge"},
+                                    "summary_reduce", "summary_reduce_fast",
+                                    "summary_merge"},
                 code))
           mathOps.push_back(inner);
       });

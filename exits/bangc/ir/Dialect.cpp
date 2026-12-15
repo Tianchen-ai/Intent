@@ -185,9 +185,10 @@ struct TileTransposeContract
   }
 };
 
+template <typename ConcreteOp>
 struct SummaryReduceContract
     : public compilerinfra::ContractOpInterface::ExternalModel<
-          SummaryReduceContract, SummaryReduceOp> {
+          SummaryReduceContract<ConcreteOp>, ConcreteOp> {
   Type getAccumulatorType(Operation *op) const {
     return Float32Type::get(op->getContext());
   }
@@ -468,6 +469,12 @@ void Bf16AccNarrowOp::getEffects(EffectList &effects) {
 }
 
 void SummaryReduceOp::getEffects(EffectList &effects) {
+  Operation *op = getOperation();
+  addRead(effects, op, 0);
+  addReadWrite(effects, op, 1);
+}
+
+void SummaryReduceFastOp::getEffects(EffectList &effects) {
   Operation *op = getOperation();
   addRead(effects, op, 0);
   addReadWrite(effects, op, 1);
@@ -972,7 +979,8 @@ void BangcSrcDialect::initialize() {
   StableFilterOp::attachInterface<I32AccContract<StableFilterOp>>(*ctx);
   OrderedSelectOp::attachInterface<F32AccContract<OrderedSelectOp>>(*ctx);
   ScanSumOp::attachInterface<ScanSumContract>(*ctx);
-  SummaryReduceOp::attachInterface<SummaryReduceContract>(*ctx);
+  SummaryReduceOp::attachInterface<SummaryReduceContract<SummaryReduceOp>>(*ctx);
+  SummaryReduceFastOp::attachInterface<SummaryReduceContract<SummaryReduceFastOp>>(*ctx);
   SummaryMergeOp::attachInterface<SummaryMergeContract>(*ctx);
   PhiloxUniformOp::attachInterface<I32AccContract<PhiloxUniformOp>>(*ctx);
   PhiloxAtOp::attachInterface<I32AccContract<PhiloxAtOp>>(*ctx);

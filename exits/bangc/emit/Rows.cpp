@@ -52,6 +52,7 @@ void loadRuntimeSources(TerminalPrinter &p) {
       {"exits/bangc::member-ramp", "runtime/bangc/kernels/selection.mlu"},
       {"exits/bangc::stable-filter", "runtime/bangc/kernels/selection.mlu"},
       {"exits/bangc::moments-reduce", "runtime/bangc/kernels/moments.mlu"},
+      {"exits/bangc::moments-reduce-fast", "runtime/bangc/kernels/moments.mlu"},
       {"exits/bangc::moments-merge", "runtime/bangc/kernels/moments.mlu"},
       {"exits/bangc::philox4x32-linear", "runtime/bangc/kernels/philox.mlu"},
       {"exits/bangc::philox4x32-element", "runtime/bangc/kernels/philox.mlu"},
@@ -103,6 +104,8 @@ TerminalPrinter rowPrinter() {
       PrintRule::format("Moment $r0 = {{0, 0.0f, 0.0f}};");
   rules.rule<SummaryReduceOp>() =
       PrintRule::format("Moment $r0 = welford_row($0, $1, (int)($2));");
+  rules.rule<SummaryReduceFastOp>() =
+      PrintRule::format("Moment $r0 = welford_row_fast($0, $1, (int)($2));");
   rules.rule<SummaryMergeOp>() =
       PrintRule::format("Moment $r0 = merge_moments($0, $1);");
   rules.enter<SegmentProductOp>([](const LocalOpView &view, PrintContext &c) {
@@ -500,7 +503,7 @@ TerminalPrinter rowPrinter() {
         VecDivApproxOp::getOperationName(), VecDivRnOp::getOperationName(),
         VecGuardedDivOp::getOperationName(), RowExpOp::getOperationName(), RowExp2Op::getOperationName(),
         RowExpAfnOp::getOperationName(), RowExp2AfnOp::getOperationName(), RowLogOp::getOperationName(),
-        ScanSumOp::getOperationName(),
+        ScanSumOp::getOperationName(), SummaryReduceFastOp::getOperationName(),
         WramConvOp::getOperationName(), WramConvI8Op::getOperationName(), arith::AddFOp::getOperationName(), arith::SubFOp::getOperationName(), arith::MulFOp::getOperationName(),
         arith::DivFOp::getOperationName()})
     p.allowEnumStringAttr(op, "denormal-fp-math", denormalModes);

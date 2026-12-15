@@ -1,5 +1,6 @@
 #include "Rows.h"
 #include "intentdsl/exits/bangc/ir/Dialect.h"
+#include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -54,6 +55,41 @@ struct ConvertMoment : OpConversionPattern<Source> {
     }
     return success();
   }
+  const TargetProfile &profile;
+};
+
+struct ConvertMomentFast : OpConversionPattern<MomentStripOp> {
+  ConvertMomentFast(TypeConverter &converter, MLIRContext *ctx,
+                    const TargetProfile &profile)
+      : OpConversionPattern<MomentStripOp>(converter, ctx, 2),
+        profile(profile) {}
+
+  LogicalResult matchAndRewrite(MomentStripOp op, OpAdaptor args,
+                                ConversionPatternRewriter &b) const override {
+    NumericalOptions opts = profile.numerical;
+    if (auto *fmp = profile.services.get<intentdsl::kir::FastMathPolicy>())
+      opts.defaultFastMath = opts.defaultFastMath | fmp->defaultFlags;
+    constexpr auto req = arith::FastMathFlags::reassoc |
+                         arith::FastMathFlags::nsz | arith::FastMathFlags::arcp;
+    if (!hasFastMath(op, req, opts) || !allowsSubnormalFlush(op, opts))
+      return b.notifyMatchFailure(
+          op, "centered sumpool moments require reassoc, nsz, arcp, and FTZ");
+    constexpr StringLiteral implementation = "exits/bangc::moments-reduce-fast";
+    if (auto error = profile.checkImplementation(implementation))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    bindPatternRuntimeSource(b, *op, profile, implementation);
+    auto fast = b.replaceOpWithNewOp<SummaryReduceFastOp>(
+        op, op->getResultTypes(), args.getOperands());
+    fast->setAttr("fastmath",
+                  arith::FastMathFlagsAttr::get(
+                      b.getContext(),
+                      effectiveFastMath(op, opts.defaultFastMath)));
+    if (auto denorm = op->getAttr("denormal-fp-math"))
+      fast->setAttr("denormal-fp-math", denorm);
+    fast->setAttr("ci.implementation", b.getStringAttr(implementation));
+    return success();
+  }
+
   const TargetProfile &profile;
 };
 
@@ -334,7 +370,8 @@ void panelReducePatterns(Unit &u, DialectGate &gate) {
   stripMomentsPattern.populate =
       [](RewritePatternSet &patterns, TypeConverter *converter,
          const TargetProfile &profile) {
-        patterns.add<ConvertMoment<MomentIdentityOp, SummaryZeroOp>,
+        patterns.add<ConvertMomentFast,
+                     ConvertMoment<MomentIdentityOp, SummaryZeroOp>,
                      ConvertMoment<MomentStripOp, SummaryReduceOp>,
                      ConvertMoment<MomentMergeOp, SummaryMergeOp>,
                      ConvertMoment<MomentFieldOp, SummaryFieldOp>>(

@@ -6,7 +6,11 @@ from conftest import resolve_compiler_library
 import intentdsl as I
 from examples.elementwise.ops import transpose
 from examples.indexing.ops import cumsum, embedding, embedding_bag_rows, nonzero
-from examples.reductions.ops import batch_norm_training, rms_norm_weight_grad
+from examples.reductions.ops import (
+    batch_norm_training,
+    layer_norm_welford,
+    rms_norm_weight_grad,
+)
 
 
 @I.kernel
@@ -227,6 +231,26 @@ def test_batched_column_schedule_prefetch():
             assert "column_row_0" in wg_dsa
             assert "dsa.column_sum" in wg_dsa
             assert "__bang_sumpool(" in wg_pkg["source"]
+
+
+def test_fastmath_centered_moments_vs_strict_welford():
+    canonical = I.canonical_ir(
+        layer_norm_welford, dimensions={"*R": (64,), "C": 1024}
+    )
+    shapes = [(64, 1024), (1024,), (1024,), (64, 1024), None]
+    with Compiler(resolve_compiler_library()) as base:
+        fast_opts = _mlu370_options(shapes, fpmath_mode="fast")
+        with base.derive({"exits": {"bangc": {"options": fast_opts}}}) as fast_cc:
+            fast_pkg = json.loads(fast_cc.compile(canonical, exit="bangc"))
+        assert "= welford_row_fast(" in fast_pkg["source"]
+        assert "= welford_row(" not in fast_pkg["source"]
+
+        strict_opts = _mlu370_options(shapes)
+        with base.derive({"exits": {"bangc": {"options": strict_opts}}}) as strict_cc:
+            strict_pkg = json.loads(strict_cc.compile(canonical, exit="bangc"))
+        assert "= welford_row_fast(" not in strict_pkg["source"]
+        assert "= welford_row(" in strict_pkg["source"]
+
 
 
 

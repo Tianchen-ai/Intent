@@ -233,6 +233,12 @@ def SummaryReduceOp : BangcOp<"summary_reduce",
   let results = (outs AnyTuple:$moment);
 }
 
+def SummaryReduceFastOp : BangcOp<"summary_reduce_fast",
+                                  [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments = (ins AnyMemRef:$input, AnyMemRef:$scratch, I64:$live);
+  let results = (outs AnyTuple:$moment);
+}
+
 def SummaryMergeOp : BangcOp<"summary_merge", [Pure]> {
   let arguments = (ins AnyTuple:$lhs, AnyTuple:$rhs);
   let results = (outs AnyTuple:$moment);

@@ -126,3 +126,70 @@ __mlu_func__ Moment welford_row(const float *samples, float *scratch,
     acc = merge_moments(acc, Moment{1, samples[k], 0.0f});
   return acc;
 }
+
+__mlu_func__ Moment welford_row_fast(const float *samples, float *scratch,
+                                     int live) {
+  if (live <= 0)
+    return Moment{0, 0.0f, 0.0f};
+  int full = (live / 512) * 512;
+  if (full >= 512) {
+    float *work = scratch;
+    float *pool = scratch + full;
+    __bang_sumpool(pool, (float *)samples, 128, full / 128, 1, full / 128, 1, 1,
+                   1);
+    __bang_sumpool(pool + 128, pool, 32, 4, 1, 4, 1, 1, 1);
+    __bang_reduce_sum(pool + 128, pool + 128, 32);
+    __sync_compute();
+    float sum = ((const volatile float *)(pool + 128))[0];
+    for (int k = full; k < live; ++k)
+      sum += samples[k];
+    float mean = sum / (float)live;
+    __bang_add_scalar(work, (float *)samples, -mean, full);
+    __bang_mul(work, work, work, full);
+    __bang_sumpool(pool, work, 128, full / 128, 1, full / 128, 1, 1, 1);
+    __bang_sumpool(pool + 128, pool, 32, 4, 1, 4, 1, 1, 1);
+    __bang_reduce_sum(pool + 128, pool + 128, 32);
+    __sync_compute();
+    float m2 = ((const volatile float *)(pool + 128))[0];
+    for (int k = full; k < live; ++k) {
+      float d = samples[k] - mean;
+      m2 += d * d;
+    }
+    return Moment{live, mean, m2};
+  }
+  int full32 = (live / 32) * 32;
+  if (full32 >= 64) {
+    float *work = scratch;
+    float *pool = scratch + full32;
+    __bang_sumpool(pool, (float *)samples, 32, full32 / 32, 1, full32 / 32, 1,
+                   1, 1);
+    __bang_reduce_sum(pool, pool, 32);
+    __sync_compute();
+    float sum = ((const volatile float *)pool)[0];
+    for (int k = full32; k < live; ++k)
+      sum += samples[k];
+    float mean = sum / (float)live;
+    __bang_add_scalar(work, (float *)samples, -mean, full32);
+    __bang_mul(work, work, work, full32);
+    __bang_sumpool(pool, work, 32, full32 / 32, 1, full32 / 32, 1, 1, 1);
+    __bang_reduce_sum(pool, pool, 32);
+    __sync_compute();
+    float m2 = ((const volatile float *)pool)[0];
+    for (int k = full32; k < live; ++k) {
+      float d = samples[k] - mean;
+      m2 += d * d;
+    }
+    return Moment{live, mean, m2};
+  }
+  __sync_compute();
+  float sum = 0.0f;
+  for (int k = 0; k < live; ++k)
+    sum += samples[k];
+  float mean = sum / (float)live;
+  float m2 = 0.0f;
+  for (int k = 0; k < live; ++k) {
+    float d = samples[k] - mean;
+    m2 += d * d;
+  }
+  return Moment{live, mean, m2};
+}
