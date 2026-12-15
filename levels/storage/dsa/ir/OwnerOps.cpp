@@ -268,10 +268,11 @@ void emitLocalMap(OpBuilder &b, Operation &source, Value output, Value lanes,
 
 void emitLocalExpression(OpBuilder &b, ArrayRef<Operation *> expression,
                          ValueRange captures, ValueRange inputs, Value output,
-                        Value lanes, ArrayRef<int64_t> indexed, bool full) {
+                        Value lanes, ArrayRef<int64_t> indexed, bool full,
+                        Value live) {
   Location loc = expression.back()->getLoc();
   auto op = b.create<LocalMapOp>(
-      loc, output, lanes, lanes, full ? b.getUnitAttr() : UnitAttr{},
+      loc, output, lanes, live ? live : lanes, full ? b.getUnitAttr() : UnitAttr{},
       indexed.empty() ? DenseI64ArrayAttr{} : b.getDenseI64ArrayAttr(indexed),
       DenseI64ArrayAttr{}, Value{}, inputs);
   OpBuilder::InsertionGuard guard(b);

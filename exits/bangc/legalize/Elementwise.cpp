@@ -339,21 +339,102 @@ private:
   const TargetProfile &profile;
 };
 
+struct LocalSqrt : LocalMapConversion<math::SqrtOp> {
+  LocalSqrt(TypeConverter &converter, MLIRContext *context,
+            const TargetProfile &profile)
+      : LocalMapConversion<math::SqrtOp>(converter, context, 2), profile(profile) {}
+
+  LogicalResult lowerMap(math::SqrtOp scalar, LocalMapOp op,
+                         LocalMapOp::Adaptor args,
+                         ConversionPatternRewriter &b) const override {
+    Value source = args.getInputs().front();
+    auto lanes = getConstantIntValue(args.getLanes());
+    if (!op.getFull() || op.getIndexedInputsAttr() || op.getInputDivisorsAttr() ||
+        !lanes || *lanes <= 0 || *lanes % 64 ||
+        !isa<MemRefType>(source.getType()) || !elementType(source).isF32() ||
+        !elementType(args.getOutput()).isF32())
+      return b.notifyMatchFailure(op, "requires a 64-lane aligned f32 strip");
+    if (hasFastMath(scalar, arith::FastMathFlags::afn, profile.numerical) &&
+        allowsSubnormalFlush(scalar, profile.numerical)) {
+      constexpr StringLiteral approxImpl = "exits/bangc::approximate-sqrt";
+      if (!profile.checkImplementation(approxImpl)) {
+        auto sqrt = b.create<VecSqrtOp>(op.getLoc(), args.getOutput(), source,
+                                        args.getLanes());
+        propagateNumericalFlags({scalar}, sqrt, profile.numerical.defaultFastMath);
+        sqrt->setAttr("ci.implementation", b.getStringAttr(approxImpl));
+        bindPatternRuntimeSource(b, *op, profile, approxImpl);
+        b.eraseOp(op);
+        return success();
+      }
+    }
+    if (!args.getScratch() || args.getOutput() == source)
+      return b.notifyMatchFailure(op, "requires distinct NRAM f32 scratch and output");
+    constexpr StringLiteral implementation = "exits/bangc::ieee-sqrt-rn";
+    if (auto error = profile.checkImplementation(implementation))
+      return b.notifyMatchFailure(op, llvm::toString(std::move(error)));
+    auto sqrt = b.create<VecSqrtRnOp>(op.getLoc(), args.getOutput(), source,
+                                      args.getScratch(), args.getLive(),
+                                      args.getLanes());
+    sqrt->setAttr("ci.implementation", b.getStringAttr(implementation));
+    bindPatternRuntimeSource(b, *op, profile, implementation);
+    b.eraseOp(op);
+    return success();
+  }
+
+private:
+  const TargetProfile &profile;
+};
+
 struct LocalDivision : LocalMapConversion<arith::DivFOp> {
   LocalDivision(TypeConverter &converter, MLIRContext *context,
                 const TargetProfile &profile)
       : LocalMapConversion<arith::DivFOp>(converter, context, 2), profile(profile) {}
 
-  LogicalResult lowerMap(arith::DivFOp, LocalMapOp op, LocalMapOp::Adaptor args,
+  LogicalResult lowerMap(arith::DivFOp scalar, LocalMapOp op, LocalMapOp::Adaptor args,
                                 ConversionPatternRewriter &b) const override {
     Value numer = args.getInputs()[0], denom = args.getInputs()[1];
     bool numerPanel = isa<MemRefType>(numer.getType());
     bool denomPanel = isa<MemRefType>(denom.getType());
     if (!op.getFull() || !args.getScratch() || !(numerPanel || denomPanel) ||
-        !elementType(numer).isF32() || !elementType(denom).isF32())
+        !elementType(numer).isF32() || !elementType(denom).isF32() ||
+        !elementType(args.getOutput()).isF32())
       return b.notifyMatchFailure(op, "requires a complete f32 strip and scratch");
     auto divisors = op.getInputDivisorsAttr();
     bool grouped = static_cast<bool>(divisors);
+    if (!grouped) {
+      auto lanes = getConstantIntValue(args.getLanes());
+      if (lanes && *lanes > 0 && *lanes % 64 == 0 &&
+          hasFastMath(scalar, arith::FastMathFlags::arcp, profile.numerical)) {
+        if (allowsSubnormalFlush(scalar, profile.numerical)) {
+          constexpr StringLiteral approxImpl = "exits/bangc::reciprocal-product";
+          if (!profile.checkImplementation(approxImpl)) {
+            auto div = b.create<VecDivApproxOp>(
+                op.getLoc(), args.getOutput(), numer, denom, args.getScratch(),
+                args.getLanes());
+            propagateNumericalFlags({scalar}, div,
+                                    profile.numerical.defaultFastMath);
+            div->setAttr("ci.implementation", b.getStringAttr(approxImpl));
+            bindPatternRuntimeSource(b, *op, profile, approxImpl);
+            b.eraseOp(op);
+            return success();
+          }
+        } else {
+          constexpr StringLiteral guardedImpl =
+              "exits/bangc::guarded-reciprocal-product";
+          if (!profile.checkImplementation(guardedImpl)) {
+            auto div = b.create<VecGuardedDivOp>(
+                op.getLoc(), args.getOutput(), numer, denom, args.getScratch(),
+                args.getLive(), args.getLanes());
+            propagateNumericalFlags({scalar}, div,
+                                    profile.numerical.defaultFastMath);
+            div->setAttr("ci.implementation", b.getStringAttr(guardedImpl));
+            bindPatternRuntimeSource(b, *op, profile, guardedImpl);
+            b.eraseOp(op);
+            return success();
+          }
+        }
+      }
+    }
     int64_t groupRows = 1, width = 0;
     if (grouped) {
       auto count = args.getLanes().getDefiningOp<arith::ConstantIntOp>();
@@ -578,12 +659,16 @@ struct LocalElementwise : LocalMapConversion<Root, resultMap> {
             mapping.map(scalar->getResult(0), convert.getResult());
           } else {
             for (Operation &site : source.without_terminator()) {
-              if (isa<math::ExpOp, math::Exp2Op>(site)) {
+              if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp>(site)) {
                 Value input = mapping.lookup(site.getOperand(0));
                 Type type = getElementTypeOrSelf(site.getResult(0));
                 Value result = isa<math::Exp2Op>(site)
                                    ? b.create<ScalarExp2Op>(loc, type, input).getResult()
-                                   : b.create<ScalarExpOp>(loc, type, input).getResult();
+                                   : isa<math::LogOp>(site)
+                                         ? b.create<ScalarLogOp>(loc, type, input).getResult()
+                                         : isa<math::SqrtOp>(site)
+                                               ? b.create<ScalarSqrtOp>(loc, type, input).getResult()
+                                               : b.create<ScalarExpOp>(loc, type, input).getResult();
                 mapping.map(site.getResult(0), result);
               } else {
                 Operation *lane = b.clone(site, mapping);
@@ -728,7 +813,7 @@ using NativeLocalRoots =
                   arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::SIToFPOp,
                   arith::TruncFOp, arith::ExtFOp, arith::DivFOp,
                   arith::MinimumFOp, arith::CmpFOp, arith::SelectOp,
-                  math::ExpOp, math::Exp2Op, math::LogOp>;
+                  math::ExpOp, math::Exp2Op, math::LogOp, math::SqrtOp>;
 } // namespace
 
 Value emitSignedFloorDiv(OpBuilder &b, Location loc, Value lhs, Value rhs) {
@@ -906,6 +991,20 @@ void localMapPatterns(Unit &u, DialectGate &gate) {
         registry.insert<BangcSrcDialect, arith::ArithDialect>();
       };
   u.patterns.push_back({std::move(localExpPattern), COMPILERINFRA_SOURCE});
+  compilerinfra::PatternContribution localSqrtPattern;
+  localSqrtPattern.name = "local-sqrt";
+  localSqrtPattern.at = "bangc@callable";
+  localSqrtPattern.kind = PatternKind::Conversion;
+  localSqrtPattern.populate =
+      [](RewritePatternSet &patterns, TypeConverter *converter,
+         const TargetProfile &profile) {
+        patterns.add<LocalSqrt>(*converter, patterns.getContext(), profile);
+      };
+  localSqrtPattern.dependentDialects =
+      [](mlir::DialectRegistry &registry) {
+        registry.insert<BangcSrcDialect, math::MathDialect>();
+      };
+  u.patterns.push_back({std::move(localSqrtPattern), COMPILERINFRA_SOURCE});
   compilerinfra::PatternContribution localLogPattern;
   localLogPattern.name = "local-log";
   localLogPattern.at = "bangc@callable";

@@ -242,8 +242,7 @@ void scalarOwnerPatterns(Unit &unit, DialectGate &gate) {
       unit, gate, "owner-scalar-math",
       {"math.sqrt", "math.exp", "math.exp2", "math.log", "math.absf", "math.floor",
        "arith.minimumf"});
-  for (StringRef name : {math::SqrtOp::getOperationName(),
-                         math::AbsFOp::getOperationName(),
+  for (StringRef name : {math::AbsFOp::getOperationName(),
                          math::FloorOp::getOperationName()})
     gate.dynamicOps[name.str()] = [](Operation *site, const TargetProfile &) {
       return isa<dsa::LocalMapOp>(site->getParentOp());

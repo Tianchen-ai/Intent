@@ -32,7 +32,8 @@ void emitLocalMap(mlir::OpBuilder &, mlir::Operation &scalar,
 void emitLocalExpression(mlir::OpBuilder &, llvm::ArrayRef<mlir::Operation *>,
                         mlir::ValueRange captures, mlir::ValueRange inputs,
                         mlir::Value output, mlir::Value lanes,
-                        llvm::ArrayRef<int64_t> indexed, bool full);
+                        llvm::ArrayRef<int64_t> indexed, bool full,
+                        mlir::Value live = {});
 mlir::LogicalResult materializeOwnerPanelSchedule(
     mlir::func::FuncOp, const compilerinfra::TargetProfile &, mlir::RewriterBase &);
 mlir::LogicalResult materializePointwiseOwnerSchedule(
