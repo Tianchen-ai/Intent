@@ -542,22 +542,29 @@ void planGroupedReads(OwnerConversion &c) {
     if (!step || *step < t.groupedPanelReads || !llvm::isPowerOf2_64(*step) ||
         uint64_t(*step) > loop.getBody()->getOperations().size())
       return;
+    DenseSet<Operation *> grouped;
     for (Operation &op : loop.getBody()->without_terminator()) {
+      if (grouped.contains(&op))
+        continue;
       auto first = panelRead(op, loop, *step, true);
       if (!first || first->offset || !readOnlyInLoop(first->view, loop))
         continue;
       SmallVector<Operation *> reads(*step, nullptr);
       reads.front() = &op;
       for (auto *peer = op.getNextNode(); peer; peer = peer->getNextNode()) {
+        if (grouped.contains(peer))
+          continue;
         auto read = panelRead(*peer, loop, *step, true);
-        if (read && read->offset && read->view == first->view &&
-            read->panelAxis == first->panelAxis &&
+        if (read && read->offset && !reads[read->offset] &&
+            read->view == first->view && read->panelAxis == first->panelAxis &&
             read->sliceAxis == first->sliceAxis && read->coords == first->coords)
           reads[read->offset] = peer;
       }
-      if (!llvm::is_contained(reads, nullptr))
+      if (!llvm::is_contained(reads, nullptr)) {
+        grouped.insert(reads.begin(), reads.end());
         c.readGroups.try_emplace(
             &op, OwnerReadGroup{*first, loop.getInductionVar(), std::move(reads)});
+      }
     }
   });
 }
@@ -581,7 +588,13 @@ struct BindOwnerCoordinates : ConversionPattern {
 
 bool virtualPrefixInput(Operation *op) {
   auto slice = dyn_cast<kir::OwnerSlice>(op);
-  if (!slice || slice.getStoredMember() || !op->getResult(0).hasOneUse())
+  if (!slice)
+    return false;
+  if (Value stored = slice.getStoredMember()) {
+    auto loop = stored.getDefiningOp<scf::ForOp>();
+    return stored.hasOneUse() && loop && isMemoryPrefix(loop);
+  }
+  if (!op->getResult(0).hasOneUse())
     return false;
   auto loop = dyn_cast<scf::ForOp>(*op->getResult(0).getUsers().begin());
   return loop && isMemoryPrefix(loop);

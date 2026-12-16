@@ -1,5 +1,6 @@
 #include "StripPrefix.h"
 #include "IndexedCarries.h"
+#include "OwnerPredication.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -137,7 +138,9 @@ bool accessesSlice(Access op, scf::ForOp loop, kir::OwnerSlice slice) {
          llvm::equal(indices.drop_back(), slice.getOwnerIndices());
 }
 
-SmallVector<memref::StoreOp> distinctStores(scf::ForOp scatter, func::FuncOp fn) {
+SmallVector<memref::StoreOp>
+distinctStores(scf::ForOp scatter, func::FuncOp fn,
+               const CallFacts *facts = nullptr) {
   auto increment = indexedIncrement(scatter);
   auto size = getConstantIntValue(scatter.getUpperBound());
   if (!increment || !size || *size <= 0 || *size > INT32_MAX ||
@@ -149,7 +152,7 @@ SmallVector<memref::StoreOp> distinctStores(scf::ForOp scatter, func::FuncOp fn)
     return {};
   int64_t bins = cast<RankedTensorType>(init.getType()).getDimSize(0);
   auto prefix = dyn_cast_or_null<scf::ForOp>(
-      previousWriter(cursor, fn, cursor.getOwnerView()));
+      previousWriter(cursor, fn, cursor.getOwnerView(), facts));
   if (!fullRange(prefix, bins) || prefix.getNumRegionIterArgs() != 1 ||
       !matchPattern(prefix.getInitArgs().front(), m_Zero()))
     return {};
@@ -165,60 +168,163 @@ SmallVector<memref::StoreOp> distinctStores(scf::ForOp scatter, func::FuncOp fn)
   if (!countLoad || countLoad->getBlock() != prefix.getBody() ||
       !llvm::hasSingleElement(stores) || (*stores.begin()).getValue() != old ||
       !accessesSlice(*stores.begin(), prefix, cursor) ||
-      !orderedViewsDisjoint(fn, nullptr, cursor.getOwnerView(), countLoad.getMemRef()))
+      !orderedViewsDisjoint(fn, facts, cursor.getOwnerView(),
+                            countLoad.getMemRef()))
     return {};
   if (llvm::any_of(prefix.getBody()->without_terminator(), [&](Operation &op) {
         return &op != countLoad && &op != *stores.begin() && !isMemoryEffectFree(&op);
       }))
     return {};
-  auto counts = dyn_cast_or_null<kir::OwnerSlice>(
-      previousWriter(prefix, fn, countLoad.getMemRef()));
-  if (!counts || !counts.getStoredMember() ||
-      !accessesSlice(countLoad, prefix, counts))
+  Operation *countWriter =
+      previousWriter(prefix, fn, countLoad.getMemRef(), facts);
+  scf::ForOp countLoop;
+  Value key;
+  if (auto counts = dyn_cast_or_null<kir::OwnerSlice>(countWriter)) {
+    if (!counts.getStoredMember() || !accessesSlice(countLoad, prefix, counts))
+      return {};
+    countLoop = counts.getStoredMember().getDefiningOp<scf::ForOp>();
+    if (!fullRange(countLoop, *size) ||
+        countLoop->getBlock() != scatter->getBlock() ||
+        !indexedCarryExtent(countLoop))
+      return {};
+    auto seed = countLoop.getInitArgs().front().getDefiningOp<kir::OwnerSlice>();
+    auto count = indexedIncrement(countLoop);
+    if (!count || !seed || seed.getOwnerView() != counts.getOwnerView() ||
+        seed.getMemberAxis() != counts.getMemberAxis() ||
+        !llvm::equal(seed.getOwnerIndices(), counts.getOwnerIndices()) ||
+        cast<RankedTensorType>(countLoop.getResult(0).getType()).getDimSize(0) !=
+            bins)
+      return {};
+    auto clear = dyn_cast_or_null<scf::ForOp>(
+        previousWriter(seed, fn, seed.getOwnerView(), facts));
+    if (!fullRange(clear, bins))
+      return {};
+    auto zeros = clear.getBody()->getOps<memref::StoreOp>();
+    if (!llvm::hasSingleElement(zeros) ||
+        !accessesSlice(*zeros.begin(), clear, seed) ||
+        !matchPattern((*zeros.begin()).getValue(), m_Zero()) ||
+        llvm::any_of(clear.getBody()->without_terminator(), [&](Operation &op) {
+          return &op != *zeros.begin() && !isMemoryEffectFree(&op);
+        }))
+      return {};
+    // A write to the count slice after its snapshot would invalidate the scan.
+    if (previousWriter(counts, fn, counts.getOwnerView(), facts) != clear)
+      return {};
+    key = countedKey(*count, bins);
+  } else if (auto inMemory = dyn_cast_or_null<scf::ForOp>(countWriter)) {
+    countLoop = inMemory;
+    auto countView = dyn_cast<BlockArgument>(countLoad.getMemRef());
+    if (countLoop.getNumResults() != 0 || !fullRange(countLoop, *size) ||
+        countLoop->getBlock() != scatter->getBlock() || !countView ||
+        countView.getOwner() != &fn.front() ||
+        !injectiveSliceLayout(fn, countView, facts) ||
+        countLoad.getIndices().empty() ||
+        countLoad.getIndices().back() != prefix.getInductionVar() ||
+        !llvm::all_of(countLoad.getIndices().drop_back(), [&](Value i) {
+          return prefix.isDefinedOutsideOfLoop(i);
+        }))
+      return {};
+    auto clear = dyn_cast_or_null<scf::ForOp>(
+        previousWriter(countLoop, fn, countLoad.getMemRef(), facts));
+    if (!fullRange(clear, bins))
+      return {};
+    auto zeros = clear.getBody()->getOps<memref::StoreOp>();
+    if (!llvm::hasSingleElement(zeros))
+      return {};
+    auto zero = *zeros.begin();
+    if (zero.getMemRef() != countLoad.getMemRef() ||
+        zero.getIndices().size() != countLoad.getIndices().size() ||
+        zero.getIndices().back() != clear.getInductionVar() ||
+        !llvm::equal(zero.getIndices().drop_back(),
+                     countLoad.getIndices().drop_back()) ||
+        !matchPattern(zero.getValue(), m_Zero()) ||
+        llvm::any_of(clear.getBody()->without_terminator(), [&](Operation &op) {
+          return &op != zero && !isMemoryEffectFree(&op);
+        }))
+      return {};
+    scf::IfOp guard;
+    for (Operation &op : countLoop.getBody()->without_terminator()) {
+      if (auto branch = dyn_cast<scf::IfOp>(op)) {
+        if (guard)
+          return {};
+        guard = branch;
+        continue;
+      }
+      if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+        if (!orderedViewsDisjoint(fn, facts, ld.getMemRef(),
+                                  countLoad.getMemRef()))
+          return {};
+        continue;
+      }
+      if (!isMemoryEffectFree(&op))
+        return {};
+    }
+    if (!guard || !guard.getElseRegion().empty())
+      return {};
+    auto range = guard.getCondition().getDefiningOp<arith::CmpIOp>();
+    if (!range || !range->hasAttrOfType<UnitAttr>("kir.precondition") ||
+        range.getPredicate() != arith::CmpIPredicate::ult ||
+        getConstantIntValue(range.getRhs()) != bins)
+      return {};
+    auto matchesCountCell = [&](Value memref, ValueRange indices) {
+      return memref == countLoad.getMemRef() &&
+             indices.size() == countLoad.getIndices().size() &&
+             indices.back() == range.getLhs() &&
+             llvm::equal(indices.drop_back(), countLoad.getIndices().drop_back());
+    };
+    bool validIncrement = false;
+    if (auto atomic =
+            dyn_cast_or_null<memref::AtomicRMWOp>(guardedOwnerEffect(guard))) {
+      validIncrement = atomic.getKind() == arith::AtomicRMWKind::addi &&
+                       matchPattern(atomic.getValue(), m_One()) &&
+                       matchesCountCell(atomic.getMemref(), atomic.getIndices());
+    } else {
+      auto loads = guard.thenBlock()->getOps<memref::LoadOp>();
+      auto writes = guard.thenBlock()->getOps<memref::StoreOp>();
+      if (llvm::hasSingleElement(loads) && llvm::hasSingleElement(writes)) {
+        auto ld = *loads.begin();
+        auto st = *writes.begin();
+        auto inc = st.getValue().getDefiningOp<arith::AddIOp>();
+        Value other = inc ? (inc.getLhs() == ld ? inc.getRhs()
+                             : inc.getRhs() == ld ? inc.getLhs()
+                                                  : Value())
+                          : Value();
+        validIncrement =
+            inc && isReorderableSum(inc, countLoop) && other &&
+            matchPattern(other, m_One()) &&
+            matchesCountCell(ld.getMemRef(), ld.getIndices()) &&
+            matchesCountCell(st.getMemRef(), st.getIndices()) &&
+            llvm::all_of(guard.thenBlock()->without_terminator(),
+                         [&](Operation &op) {
+                           return &op == ld || &op == st ||
+                                  isMemoryEffectFree(&op);
+                         });
+      }
+    }
+    if (!validIncrement)
+      return {};
+    key = range.getLhs();
+  } else {
     return {};
-  auto countLoop = counts.getStoredMember().getDefiningOp<scf::ForOp>();
-  if (!fullRange(countLoop, *size) || countLoop->getBlock() != scatter->getBlock() ||
-      !indexedCarryExtent(countLoop))
-    return {};
-  auto seed = countLoop.getInitArgs().front().getDefiningOp<kir::OwnerSlice>();
-  auto count = indexedIncrement(countLoop);
-  if (!count || !seed || seed.getOwnerView() != counts.getOwnerView() ||
-      seed.getMemberAxis() != counts.getMemberAxis() ||
-      !llvm::equal(seed.getOwnerIndices(), counts.getOwnerIndices()) ||
-      cast<RankedTensorType>(countLoop.getResult(0).getType()).getDimSize(0) != bins)
-    return {};
-  auto clear = dyn_cast_or_null<scf::ForOp>(
-      previousWriter(seed, fn, seed.getOwnerView()));
-  if (!fullRange(clear, bins))
-    return {};
-  auto zeros = clear.getBody()->getOps<memref::StoreOp>();
-  if (!llvm::hasSingleElement(zeros) || !accessesSlice(*zeros.begin(), clear, seed) ||
-      !matchPattern((*zeros.begin()).getValue(), m_Zero()) ||
-      llvm::any_of(clear.getBody()->without_terminator(), [&](Operation &op) {
-        return &op != *zeros.begin() && !isMemoryEffectFree(&op);
-      }))
-    return {};
-  // A write to the count slice after its snapshot would invalidate the scan.
-  if (previousWriter(counts, fn, counts.getOwnerView()) != clear)
-    return {};
-  Value key = countedKey(*count, bins);
+  }
   if (!key || !samePointValue(key, countLoop,
                               unwrapNegativeIndex(increment->key, bins), scatter))
     return {};
   for (auto load : countLoop.getBody()->getOps<memref::LoadOp>())
     for (auto *op = countLoop->getNextNode(); op != scatter; op = op->getNextNode())
-      if (!op || mayWrite(op, fn, load.getMemRef()))
+      if (!op || mayWrite(op, fn, load.getMemRef(), facts))
         return {};
 
   SmallVector<memref::StoreOp> result;
   for (auto store : scatter.getBody()->getOps<memref::StoreOp>()) {
     auto view = dyn_cast<BlockArgument>(store.getMemRef());
     if (!view || view.getOwner() != &fn.front() || store.getIndices().empty() ||
-        !injectiveSliceLayout(fn, view) ||
+        !injectiveSliceLayout(fn, view, facts) ||
         !llvm::all_of(store.getIndices().drop_back(),
                       [&](Value v) { return scatter.isDefinedOutsideOfLoop(v); }))
       continue;
-    auto extent = orderedArgDim(fn, nullptr, view, store.getIndices().size() - 1);
+    auto extent =
+        orderedArgDim(fn, facts, view, store.getIndices().size() - 1);
     if (!extent || *extent < *size)
       continue;
     auto idx = unwrapNegativeIndex(store.getIndices().back(), *extent)
@@ -368,7 +474,7 @@ void proveDistinctMemberStores(func::FuncOp fn, Operation &space,
     auto extracts = loop.getBody()->getOps<tensor::ExtractOp>();
     for (auto extract : extracts)
       extract->removeAttr(inBoundsPrefixKey);
-    auto stores = distinctStores(loop, fn);
+    auto stores = distinctStores(loop, fn, facts);
     if (stores.empty())
       stores = distinctPartitionStores(loop, fn, facts);
     if (stores.empty())
@@ -413,7 +519,9 @@ bool hasSortablePrefix(scf::ForOp loop) {
 
 bool isMemoryPrefix(scf::ForOp loop) {
   auto kind = loop->getAttrOfType<StringAttr>("block.indexed_prefix");
-  return kind && kind.getValue() == "memory" && memberStrip(loop);
+  return kind &&
+         (kind.getValue() == "memory" || kind.getValue() == "sorted_memory") &&
+         memberStrip(loop);
 }
 
 bool canKeepPrefixInMemory(scf::ForOp loop, Operation &space) {

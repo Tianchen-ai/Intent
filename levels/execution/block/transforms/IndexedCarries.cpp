@@ -582,23 +582,34 @@ void planIndexedCarries(func::FuncOp fn, const compilerinfra::TargetProfile &pro
         loop.getRegion()
             .walk([](memref::AtomicRMWOp) { return WalkResult::interrupt(); })
             .wasInterrupted();
+    std::optional<IndexedSlice> indexed;
+    loop.getRegion().walk([&](memref::StoreOp store) {
+      indexed = matchIndexedSlice(loop, store, fn, space, *facts,
+                                  machine->residentRegisters);
+      return indexed ? WalkResult::interrupt() : WalkResult::advance();
+    });
+    auto tripCount = orderedStaticLoopExtent(loop, fn, facts);
+    int64_t payload =
+        indexed ? int64_t(llvm::PowerOf2Ceil(indexed->extent)) : 0;
+    bool denseFits =
+        indexed && indexed->unitCounts && tripCount && *tripCount > 0 &&
+        payload > 0 && machine->residentRegisters > payload &&
+        __int128(*tripCount) * payload <=
+            __int128(2) * machine->residentRegisters &&
+        (machine->residentRegisters - payload) / (payload + 4) >= 2;
     if (machine->blockAtomicMemoryBins && !machine->nativeTileHistogram &&
         !loop->hasAttr("block.prefix_candidate") &&
         (hasPrivateAtomics ||
-         canFormAtomicUpdates(loop, fn, *facts, /*early=*/false))) {
+         (!denseFits &&
+          canFormAtomicUpdates(loop, fn, *facts, /*early=*/false)))) {
       loop->setAttr("block.memory_atomic_strip", builder.getUnitAttr());
       continue;
     }
-    loop.getRegion().walk([&](memref::StoreOp store) {
-      auto slice = matchIndexedSlice(loop, store, fn, space, *facts, machine->residentRegisters);
-      if (!slice)
-        return WalkResult::advance();
-      loop->setAttr("block.carry_payload",
-                    builder.getI64IntegerAttr(llvm::PowerOf2Ceil(slice->extent)));
-      if (slice->unitCounts)
+    if (indexed) {
+      loop->setAttr("block.carry_payload", builder.getI64IntegerAttr(payload));
+      if (indexed->unitCounts)
         loop->setAttr("block.unit_count_carry", builder.getUnitAttr());
-      return WalkResult::interrupt();
-    });
+    }
   }
 }
 

@@ -66,30 +66,54 @@ std::optional<PrefixCarry> matchPrefixCarry(scf::ForOp loop) {
   return PrefixCarry{combine, term, *old, *updated};
 }
 
-void stagePrefixPoints(scf::ForOp loop, PrefixCarry prefix, Value carriedView) {
+void stagePrefixPoints(scf::ForOp loop, PrefixCarry prefix, Value carriedView,
+                       bool hoistExtraReads) {
   // A prefix depends on the full strip of contributions. The planner has
   // established that moving the contribution reads across publications is safe.
   auto &points = *loop.getBody();
   auto dependencies = termDependencies(prefix.term, points);
   auto fn = loop->getParentOfType<func::FuncOp>();
   Value carry = loop.getRegionIterArgs().front();
+  if (!hoistExtraReads) {
+    bool sharedWithContinuation =
+        llvm::any_of(dependencies, [&](Operation *dep) {
+          return llvm::any_of(dep->getUsers(), [&](Operation *user) {
+            return user != prefix.combine && !dependencies.contains(user);
+          });
+        });
+    if (sharedWithContinuation) {
+      SmallVector<Operation *> orderedDeps;
+      for (Operation &op : points.without_terminator())
+        if (dependencies.contains(&op))
+          orderedDeps.push_back(&op);
+      OpBuilder cloner(&points, points.begin());
+      IRMapping cloned;
+      for (Operation *dep : orderedDeps)
+        cloner.clone(*dep, cloned);
+      unsigned termIdx = prefix.combine->getOperand(0) == carry ? 1 : 0;
+      prefix.combine->setOperand(termIdx, cloned.lookupOrDefault(prefix.term));
+      prefix.combine->moveBefore(&*cloner.getInsertionPoint());
+      return;
+    }
+  }
   // Move a read with its address slice only if the slice is independent of
   // both the recurrence and any writes, including a materialized carry.
-  for (auto load : points.getOps<memref::LoadOp>()) {
-    auto inputs = termDependencies(load.getResult(), points);
-    auto independent = [&](Operation *op) {
-      if (op == prefix.combine || llvm::is_contained(op->getOperands(), carry))
-        return false;
-      if (auto read = dyn_cast<memref::LoadOp>(op)) {
-        Value view = read.getMemRef();
-        return readOnlyInLoop(view, loop) &&
-               (!carriedView || orderedViewsDisjoint(fn, nullptr, view, carriedView));
-      }
-      return !op->getNumRegions() && isMemoryEffectFree(op);
-    };
-    if (llvm::all_of(inputs, independent))
-      dependencies.insert(inputs.begin(), inputs.end());
-  }
+  if (hoistExtraReads)
+    for (auto load : points.getOps<memref::LoadOp>()) {
+      auto inputs = termDependencies(load.getResult(), points);
+      auto independent = [&](Operation *op) {
+        if (op == prefix.combine || llvm::is_contained(op->getOperands(), carry))
+          return false;
+        if (auto read = dyn_cast<memref::LoadOp>(op)) {
+          Value view = read.getMemRef();
+          return readOnlyInLoop(view, loop) &&
+                 (!carriedView || orderedViewsDisjoint(fn, nullptr, view, carriedView));
+        }
+        return !op->getNumRegions() && isMemoryEffectFree(op);
+      };
+      if (llvm::all_of(inputs, independent))
+        dependencies.insert(inputs.begin(), inputs.end());
+    }
   auto *first = &points.front();
   for (Operation &op : llvm::make_early_inc_range(points.without_terminator())) {
     if (!dependencies.contains(&op))
@@ -395,7 +419,8 @@ void populateStripPrefixes(RewritePatternSet &patterns, StripProjection &s,
                            Value carry, Value seed, PrefixCarry prefix) {
   auto *ctx = patterns.getContext();
   patterns.add<ProjectPrefix>(ctx, s, carry, seed, prefix);
-  if (s.indexedPrefix == IndexedPrefix::Pairwise || s.memoryPrefix)
+  if (s.indexedPrefix == IndexedPrefix::Pairwise ||
+      s.indexedPrefix == IndexedPrefix::Memory)
     patterns.add<ProjectPairwisePrefixExtract>(ctx, s, carry, seed, prefix);
   else {
     if (s.t.access.nativeTileGather)

@@ -104,7 +104,10 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
   auto prefix = matchPrefixCarry(source);
   if (isMemoryPrefix(source)) {
     s.memoryPrefix = source.getInitArgs().front().getDefiningOp();
-    s.indexedPrefix = IndexedPrefix::Memory;
+    auto kind = source->getAttrOfType<StringAttr>("block.indexed_prefix");
+    s.indexedPrefix = kind && kind.getValue() == "sorted_memory"
+                          ? IndexedPrefix::SortedMemory
+                          : IndexedPrefix::Memory;
   } else if (auto strategy = source->getAttrOfType<StringAttr>("block.indexed_prefix")) {
     s.indexedPrefix = strategy.getValue() == "pairwise" ? IndexedPrefix::Pairwise
                                                        : IndexedPrefix::Sorted;
@@ -113,7 +116,10 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
     Value carriedView =
         s.memoryPrefix ? cast<kir::OwnerSlice>(s.memoryPrefix).getOwnerView()
                        : Value();
-    stagePrefixPoints(source, *prefix, carriedView);
+    bool hoistExtraReads = s.indexedPrefix != IndexedPrefix::SortedMemory &&
+                           !(s.indexedPrefix == IndexedPrefix::Sorted &&
+                             !access.nativeTileGather);
+    stagePrefixPoints(source, *prefix, carriedView, hoistExtraReads);
     program->setAttr("block.prefix_pipeline", b.getUnitAttr());
   }
   if (s.memberPayload || prefix)

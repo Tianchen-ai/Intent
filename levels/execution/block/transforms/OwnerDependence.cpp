@@ -528,6 +528,7 @@ static StringRef prefixStrategy(IndexedPrefix strategy) {
   case IndexedPrefix::Pairwise: return "pairwise";
   case IndexedPrefix::Memory: return "memory";
   case IndexedPrefix::Sorted: return "sorted";
+  case IndexedPrefix::SortedMemory: return "sorted_memory";
   case IndexedPrefix::OneHot: return {};
   }
   llvm_unreachable("unknown indexed prefix strategy");
@@ -659,8 +660,28 @@ classifyMemberStrip(func::FuncOp fn, Operation &space, int64_t rows,
     // are live across members.
     int64_t limit = width;
     int64_t budget = machine->residentRegisters - payload;
-    if (prefix && machine->orderedTileMemory && !machine->nativeTileGather &&
-        canKeepPrefixInMemory(loop, space)) {
+    bool memoryEligible = prefix && machine->orderedTileMemory &&
+                          !machine->nativeTileGather &&
+                          canKeepPrefixInMemory(loop, space);
+    if (prefix && machine->sortPanelWidth > machine->scatterPanelWidth &&
+        *n > machine->scatterPanelWidth && hasSortablePrefix(loop)) {
+      bool nativeSorted =
+          machine->nativeTileGather && machine->nativeTileHistogram;
+      if (memoryEligible || nativeSorted) {
+        int64_t regPool =
+            memoryEligible ? machine->residentRegisters : budget;
+        int64_t cap = std::min<int64_t>(
+            {limit, machine->sortPanelWidth, int64_t(llvm::PowerOf2Ceil(*n))});
+        for (int64_t w = llvm::bit_floor<uint64_t>(std::max<int64_t>(0, cap));
+             w > machine->scatterPanelWidth; w /= 2) {
+          if (w <= regPool / 16 && payload <= INT32_MAX / (2 * w))
+            return MemberStrip{w, true, extreme,
+                               memoryEligible ? IndexedPrefix::SortedMemory
+                                              : IndexedPrefix::Sorted};
+        }
+      }
+    }
+    if (memoryEligible) {
       int64_t cap = std::max<int64_t>(0, std::min(limit, machine->scatterPanelWidth));
       for (int64_t w = llvm::bit_floor<uint64_t>(cap); w >= 2; w /= 2) {
         // Both placements need the rank matrix. Without a register gather,

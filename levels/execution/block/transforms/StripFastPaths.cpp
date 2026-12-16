@@ -1,5 +1,6 @@
 #include "StripPrefix.h"
 #include "intentdsl/levels/algorithm/kir/MatrixInterfaces.h.inc"
+#include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "intentdsl/levels/execution/block/ir/Dialect.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 
@@ -108,15 +109,140 @@ struct SortPrefix : RewritePattern {
     OpBuilder::InsertionGuard guard(b);
     s.setInsertionPoint(op);
     int64_t width = s.width;
+    int64_t bins = s.memberPayload;
     auto half64 = t.shaped({width}, b.getI64Type());
-    auto wide64 = t.shaped({2 * width}, b.getI64Type());
-    auto wide32 = t.shaped({2 * width}, b.getI32Type());
-    Value lanes = t.lanes(width);
-    Value keys = counts->keys;
     auto cmp = [&](arith::CmpIPredicate pred, Value x, Value y) -> Value {
       return b.create<arith::CmpIOp>(loc, pred, x, y);
     };
-    Value valid = cmp(arith::CmpIPredicate::ult, keys, t.like(t.integer(width), half64));
+    Value keys = counts->keys;
+    bool nativeSorted = s.indexedPrefix == IndexedPrefix::Sorted &&
+                        t.access.nativeTileGather &&
+                        t.access.nativeTileHistogram;
+    bool memorySorted =
+        s.indexedPrefix == IndexedPrefix::SortedMemory && s.memoryPrefix;
+    if (nativeSorted || memorySorted) {
+      auto vec32 = t.shaped({width}, b.getI32Type());
+      Value nonneg =
+          cmp(arith::CmpIPredicate::sge, keys, t.like(t.integer(0), half64));
+      Value ltBins =
+          cmp(arith::CmpIPredicate::slt, keys, t.like(t.integer(bins), half64));
+      Value valid = b.create<arith::AndIOp>(loc, nonneg, ltBins);
+      if (s.inside)
+        valid = b.create<arith::AndIOp>(loc, valid, s.inside);
+      auto splat32 = [&](int64_t n) -> Value {
+        return t.like(b.create<arith::ConstantIntOp>(loc, n, 32), vec32);
+      };
+      Value lanes32 = t.castElement(t.lanes(width), b.getI32Type());
+      Value sentinel = splat32(bins);
+      Value digit =
+          t.select(valid, t.castElement(keys, b.getI32Type()), sentinel);
+      int64_t bits = llvm::Log2_64(width);
+      Value packed = b.create<arith::OrIOp>(
+          loc, b.create<arith::ShLIOp>(loc, digit, splat32(bits)), lanes32);
+      Value ordered = t.access.sortKeys(t, packed);
+      Value perm = b.create<arith::AndIOp>(loc, ordered, splat32(width - 1));
+      Value sortedDigit =
+          b.create<arith::ShRUIOp>(loc, ordered, splat32(bits));
+      Value validSorted =
+          cmp(arith::CmpIPredicate::slt, sortedDigit, sentinel);
+      Value safeDigit = t.select(validSorted, sortedDigit, splat32(0));
+      if (nativeSorted) {
+        auto binVec32 = t.shaped({bins}, b.getI32Type());
+        Value panelCounts = b.create<iblock::TileHistogram>(
+            loc, binVec32, safeDigit, validSorted, bins);
+        Value next = b.create<arith::AddIOp>(loc, seed, panelCounts);
+        auto scanTy = t.shaped({1, bins}, b.getI32Type());
+        Value inclusive = t.reshapeTile(
+            b.create<iblock::Dialect_ScanSum>(
+                loc, scanTy, t.reshapeTile(panelCounts, {1, bins})),
+            {bins});
+        Value starts = b.create<arith::SubIOp>(loc, inclusive, panelCounts);
+        Value rank = b.create<arith::SubIOp>(
+            loc, lanes32, t.tileGather(starts, safeDigit, 0));
+        Value baseCursor = t.tileGather(seed, safeDigit, 0);
+        s.sortedTickets = b.create<arith::AddIOp>(loc, baseCursor, rank);
+
+        DenseSet<Value> neededAfter;
+        for (Operation *after = op->getNextNode(); after;
+             after = after->getNextNode())
+          after->walk([&](Operation *u) {
+            for (Value operand : u->getOperands())
+              neededAfter.insert(operand);
+          });
+        DenseMap<Value, Value> permuted;
+        auto permuteTile = [&](Value tile) -> Value {
+          if (auto it = permuted.find(tile); it != permuted.end())
+            return it->second;
+          auto ty = cast<RankedTensorType>(tile.getType());
+          Type elem = ty.getElementType();
+          Value res;
+          if (auto intTy = dyn_cast<IntegerType>(elem);
+              intTy && intTy.getWidth() < 32) {
+            Value wide =
+                b.create<arith::ExtUIOp>(loc, ty.clone(b.getI32Type()), tile);
+            Value gathered = t.tileGather(wide, perm, 0);
+            res = b.create<arith::TruncIOp>(loc, ty, gathered);
+          } else {
+            res = t.tileGather(tile, perm, 0);
+          }
+          return permuted[tile] = res;
+        };
+        for (Value needed : neededAfter) {
+          auto it = s.placements.find(needed);
+          if (it != s.placements.end() && it->second.axis == Axis::Member)
+            it->second.value = permuteTile(it->second.value);
+        }
+        s.inside = validSorted;
+        auto *yield = op->getBlock()->getTerminator();
+        rw.modifyOpInPlace(yield, [&] { yield->setOperand(0, next); });
+        rw.eraseOp(op);
+        return success();
+      }
+      Value ones = splat32(1);
+      auto scan = [&](bool reverse) -> Value {
+        return b.create<iblock::TileRunSum>(loc, vec32, sortedDigit, ones,
+                                            int64_t(reverse));
+      };
+      Value rank = b.create<arith::SubIOp>(loc, scan(false), ones);
+      Value endOfRun = cmp(arith::CmpIPredicate::eq, scan(true), ones);
+      auto slice = cast<kir::OwnerSlice>(s.memoryPrefix);
+      SmallVector<Value> coords;
+      for (Value index : slice.getOwnerIndices())
+        coords.push_back(t.widen(s.uniform(s.get(index)).value));
+      coords.insert(coords.begin() + slice.getMemberAxis(), t.widen(safeDigit));
+      SmallVector<int64_t> axes(coords.size(), -1);
+      axes[slice.getMemberAxis()] = 0;
+      Value view = slice.getOwnerView();
+      s.prefixAddress = t.address(view, coords, axes);
+      s.inside = validSorted;
+      Value readMask = t.exactOwners && s.active == t.active
+                           ? s.inside
+                           : s.mask(Axis::Member);
+      Value start = t.read(view, s.prefixAddress, readMask);
+      s.sortedTickets = b.create<arith::AddIOp>(loc, start, rank);
+      s.prefixFinal = b.create<arith::AddIOp>(loc, s.sortedTickets, ones);
+      s.prefixLeader = endOfRun;
+
+      auto domain = op->getParentOfType<scf::ForOp>();
+      Value safePerm = t.select(validSorted, perm, splat32(0));
+      Value perm64 = b.create<arith::ExtUIOp>(loc, half64, safePerm);
+      Value permutedIndices = b.create<arith::AddIOp>(
+          loc, t.like(domain.getLowerBound(), half64), perm64);
+      s.placements[domain.getInductionVar()] = {permutedIndices, Axis::Member};
+
+      auto *yield = op->getBlock()->getTerminator();
+      rw.modifyOpInPlace(yield, [&] { yield->setOperands(ValueRange()); });
+      rw.eraseOp(op);
+      return success();
+    }
+    auto wide64 = t.shaped({2 * width}, b.getI64Type());
+    auto wide32 = t.shaped({2 * width}, b.getI32Type());
+    Value lanes = t.lanes(width);
+    Value nonneg =
+        cmp(arith::CmpIPredicate::sge, keys, t.like(t.integer(0), half64));
+    Value ltWidth =
+        cmp(arith::CmpIPredicate::slt, keys, t.like(t.integer(width), half64));
+    Value valid = b.create<arith::AndIOp>(loc, nonneg, ltWidth);
     if (s.inside)
       valid = b.create<arith::AndIOp>(loc, valid, s.inside);
     keys = t.select(valid, keys, t.like(t.integer(width), half64));
@@ -238,7 +364,9 @@ template <typename Div> struct ShiftDivision : OpRewritePattern<Div> {
 
 void populateSortedPrefix(RewritePatternSet &patterns, StripProjection &s,
                           Value carry, Value seed, PrefixCarry prefix) {
-  if (s.indexedPrefix == IndexedPrefix::Sorted && s.t.access.sortKeys)
+  if ((s.indexedPrefix == IndexedPrefix::Sorted ||
+       s.indexedPrefix == IndexedPrefix::SortedMemory) &&
+      s.t.access.sortKeys)
     patterns.add<SortPrefix>(patterns.getContext(), s, carry, seed, prefix);
 }
 

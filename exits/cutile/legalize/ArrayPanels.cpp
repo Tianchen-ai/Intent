@@ -277,14 +277,11 @@ static Value sortKeys(Tiles &t, Value keys) {
     for (int64_t span = size / 2; span; span /= 2) {
       int64_t groups = n / (2 * span);
       Value block = reshape(t, keys, {groups, 2, span});
-      Type halfTy = t.shaped({groups, 1, span}, t.elem(keys.getType()));
-      auto half = [&](int64_t side) {
-        return t
-            .op("extract_half", block, halfTy,
-                {t.b.getNamedAttr("side", t.b.getI64IntegerAttr(side)),
-                 t.b.getNamedAttr("groups", t.b.getI64IntegerAttr(groups)),
-                 t.b.getNamedAttr("span", t.b.getI64IntegerAttr(span))})
-            ->getResult(0);
+      auto halfTy = cast<RankedTensorType>(
+          t.shaped({groups, 1, span}, t.elem(keys.getType())));
+      auto half = [&](int64_t side) -> Value {
+        return t.b.create<intentdsl::cutile::ExtractHalf>(
+            t.loc, halfTy, block, side, groups, span);
       };
       Value a = half(0), b = half(1);
       Value low = t.b.create<arith::MinSIOp>(t.loc, a, b),
@@ -295,13 +292,16 @@ static Value sortKeys(Tiles &t, Value keys) {
       auto ascending =
           t.b.create<arith::CmpIOp>(t.loc, arith::CmpIPredicate::eq, flag,
                                     t.like(t.integer(0), axis.getType()));
-      auto direction = reshape(t, ascending, {groups, 1, 1});
-      auto pair = [&](Value lhs, Value rhs) {
-        return t.op("select", {direction, lhs, rhs}, halfTy)->getResult(0);
+      Value direction = reshape(
+          t,
+          t.like(ascending, t.shaped({groups, span}, t.b.getI1Type()),
+                 /*axis=*/0),
+          {groups, 1, span});
+      auto pair = [&](Value lhs, Value rhs) -> Value {
+        return t.b.create<arith::SelectOp>(t.loc, direction, lhs, rhs);
       };
-      Value merged =
-          t.op("cat_pair", {pair(low, high), pair(high, low)}, block.getType())
-              ->getResult(0);
+      Value merged = t.b.create<intentdsl::cutile::CatPair>(
+          t.loc, block.getType(), pair(low, high), pair(high, low));
       keys = reshape(t, merged, {n});
     }
   }
