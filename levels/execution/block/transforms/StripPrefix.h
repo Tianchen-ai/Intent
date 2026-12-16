@@ -17,7 +17,8 @@ void populateStripPrefixes(RewritePatternSet &, StripProjection &, Value carry,
 void populateSortedPrefix(RewritePatternSet &, StripProjection &, Value carry,
                            Value seed, PrefixCarry);
 void useNativeHistograms(scf::ForOp);
-void proveDistinctMemberStores(func::FuncOp, Operation &space);
+void proveDistinctMemberStores(func::FuncOp, Operation &space,
+                               const CallFacts *facts = nullptr);
 bool hasSortablePrefix(scf::ForOp);
 bool hasPairwisePrefix(scf::ForOp);
 bool canKeepPrefixInMemory(scf::ForOp, Operation &space);

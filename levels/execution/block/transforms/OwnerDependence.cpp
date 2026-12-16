@@ -597,8 +597,8 @@ classifyMemberStrip(func::FuncOp fn, Operation &space, int64_t rows,
       llvm::all_of(loop.getResultTypes(),
                    [](Type type) { return isa<FloatType>(type); });
   if (!n || *n < (extreme || payload || prefix ? 2 : 16) ||
-      (!payload && !scalarFloat && !moments && *n > 4096) ||
-      ((scalarFloat || moments) && *n > INT32_MAX) ||
+      (!payload && !prefix && !scalarFloat && !moments && *n > 4096) ||
+      ((scalarFloat || moments || prefix) && *n > INT32_MAX) ||
       (payload && (*n > INT32_MAX || rows != 1)))
     return std::nullopt;
   if (!extreme && !prefix && !moments)
@@ -728,7 +728,7 @@ static IntegerAttr ownerWidth(Operation &space) {
 }
 bool coversPrefixWithOneStrip(scf::ForOp loop, Operation &space,
                              const compilerinfra::TargetProfile &p) {
-  if (space.getRegion(0).front().getNumArguments() || !matchPrefixCarry(loop))
+  if (!matchPrefixCarry(loop))
     return false;
   auto extent = getConstantIntValue(loop.getUpperBound());
   auto fn = space.getParentOfType<func::FuncOp>();
@@ -741,9 +741,11 @@ void planOwnerStrips(func::FuncOp fn, const compilerinfra::TargetProfile &p) {
   auto rows = ownerWidth(space);
   if (!rows)
     return;
-  proveDistinctMemberStores(fn, space);
+  auto *facts = p.services.get<CallFacts>();
+  proveDistinctMemberStores(fn, space, facts);
   space.walk([&](scf::ForOp loop) {
-    if (auto strip = classifyMemberStrip(fn, space, rows.getInt(), loop, p)) {
+    if (auto strip =
+            classifyMemberStrip(fn, space, rows.getInt(), loop, p, facts)) {
       // The arithmetic remains in the author's SCF for consumers that stage
       // it in local storage; register-tile consumers use the member extent.
       hoistOwnerScalars(loop, [](Operation *) { return false; });

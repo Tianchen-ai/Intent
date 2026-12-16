@@ -572,6 +572,7 @@ void planIndexedCarries(func::FuncOp fn, const compilerinfra::TargetProfile &pro
   if (!kir::orderedOwners(fn) || !machine || !facts || machine->residentRegisters <= 0)
     return;
   auto &space = fn.front().front();
+  proveDistinctMemberStores(fn, space, facts);
   Builder builder(fn);
   for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
     if (matchPrefixCarry(loop))

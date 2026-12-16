@@ -93,7 +93,8 @@ bool samePointValue(Value a, scf::ForOp left, Value b, scf::ForOp right) {
          });
 }
 
-bool mayWrite(Operation *root, func::FuncOp fn, Value view) {
+bool mayWrite(Operation *root, func::FuncOp fn, Value view,
+              const CallFacts *facts = nullptr) {
   return root->walk([&](Operation *op) {
     if (isa<scf::ForOp, scf::IfOp>(op) || isMemoryEffectFree(op))
       return WalkResult::advance();
@@ -106,16 +107,17 @@ bool mayWrite(Operation *root, func::FuncOp fn, Value view) {
       if (isa<MemoryEffects::Read>(access.getEffect()))
         continue;
       if (!access.getValue() ||
-          !orderedViewsDisjoint(fn, nullptr, view, access.getValue()))
+          !orderedViewsDisjoint(fn, facts, view, access.getValue()))
         return WalkResult::interrupt();
     }
     return WalkResult::advance();
   }).wasInterrupted();
 }
 
-Operation *previousWriter(Operation *before, func::FuncOp fn, Value view) {
+Operation *previousWriter(Operation *before, func::FuncOp fn, Value view,
+                          const CallFacts *facts = nullptr) {
   for (auto *op = before->getPrevNode(); op; op = op->getPrevNode())
-    if (mayWrite(op, fn, view))
+    if (mayWrite(op, fn, view, facts))
       return op;
   return nullptr;
 }
@@ -229,9 +231,137 @@ SmallVector<memref::StoreOp> distinctStores(scf::ForOp scatter, func::FuncOp fn)
   }
   return result;
 }
+SmallVector<memref::StoreOp>
+distinctPartitionStores(scf::ForOp scatter, func::FuncOp fn,
+                        const CallFacts *facts) {
+  auto size = getConstantIntValue(scatter.getUpperBound());
+  if (!size || *size <= 0 || *size > INT32_MAX || !fullRange(scatter, *size) ||
+      scatter.getNumRegionIterArgs() != 1 ||
+      !scatter.getRegionIterArgs().front().getType().isInteger(32) ||
+      !matchPattern(scatter.getInitArgs().front(), m_Zero()))
+    return {};
+  Value carry = scatter.getRegionIterArgs().front();
+  auto add = scatter.getBody()
+                 ->getTerminator()
+                 ->getOperand(0)
+                 .getDefiningOp<arith::AddIOp>();
+  if (!add || !isReorderableSum(add, scatter) ||
+      (add.getLhs() != carry && add.getRhs() != carry))
+    return {};
+  Value delta = add.getLhs() == carry ? add.getRhs() : add.getLhs();
+  Value indicator;
+  if (auto ext = delta.getDefiningOp<arith::ExtUIOp>();
+      ext && ext.getIn().getType().isInteger(1)) {
+    indicator = ext.getIn();
+  } else if (auto sel = delta.getDefiningOp<arith::SelectOp>();
+             sel && matchPattern(sel.getTrueValue(), m_One()) &&
+             matchPattern(sel.getFalseValue(), m_Zero())) {
+    indicator = sel.getCondition();
+  } else {
+    return {};
+  }
+
+  auto isIndexCastOf = [](Value v, Value src) {
+    auto cast = v.getDefiningOp<arith::IndexCastOp>();
+    return cast && cast.getIn() == src;
+  };
+  auto isPresentPredicate = [&](Value cond) {
+    if (cond == indicator)
+      return true;
+    auto cmp = cond.getDefiningOp<arith::CmpIOp>();
+    if (!cmp)
+      return false;
+    if (cmp.getLhs() == delta && matchPattern(cmp.getRhs(), m_Zero()))
+      return cmp.getPredicate() == arith::CmpIPredicate::ne ||
+             cmp.getPredicate() == arith::CmpIPredicate::sgt ||
+             cmp.getPredicate() == arith::CmpIPredicate::ugt;
+    if (cmp.getLhs() == delta && matchPattern(cmp.getRhs(), m_One()))
+      return cmp.getPredicate() == arith::CmpIPredicate::eq;
+    return false;
+  };
+
+  scf::ForOp totalLoop;
+  for (auto *prev = scatter->getPrevNode(); prev; prev = prev->getPrevNode()) {
+    auto candidate = dyn_cast<scf::ForOp>(prev);
+    if (!fullRange(candidate, *size) || candidate.getNumRegionIterArgs() != 1 ||
+        !candidate.getRegionIterArgs().front().getType().isInteger(32) ||
+        !matchPattern(candidate.getInitArgs().front(), m_Zero()))
+      continue;
+    Value totCarry = candidate.getRegionIterArgs().front();
+    auto totAdd = candidate.getBody()
+                      ->getTerminator()
+                      ->getOperand(0)
+                      .getDefiningOp<arith::AddIOp>();
+    if (!totAdd || !isReorderableSum(totAdd, candidate) ||
+        (totAdd.getLhs() != totCarry && totAdd.getRhs() != totCarry))
+      continue;
+    Value totDelta =
+        totAdd.getLhs() == totCarry ? totAdd.getRhs() : totAdd.getLhs();
+    if (!samePointValue(totDelta, candidate, delta, scatter) ||
+        llvm::any_of(candidate.getBody()->without_terminator(),
+                     [](Operation &op) {
+                       return !isa<memref::LoadOp>(op) &&
+                              !isMemoryEffectFree(&op);
+                     }))
+      continue;
+    bool clobbered = false;
+    for (auto load : candidate.getBody()->getOps<memref::LoadOp>())
+      for (auto *op = candidate->getNextNode(); op != scatter;
+           op = op->getNextNode())
+        if (!op || mayWrite(op, fn, load.getMemRef(), facts))
+          clobbered = true;
+    if (!clobbered) {
+      totalLoop = candidate;
+      break;
+    }
+  }
+  if (!totalLoop)
+    return {};
+
+  SmallVector<memref::StoreOp> result;
+  for (auto store : scatter.getBody()->getOps<memref::StoreOp>()) {
+    auto view = dyn_cast<BlockArgument>(store.getMemRef());
+    if (!view || view.getOwner() != &fn.front() || store.getIndices().empty() ||
+        !injectiveSliceLayout(fn, view, facts) ||
+        !llvm::all_of(store.getIndices().drop_back(),
+                      [&](Value v) { return scatter.isDefinedOutsideOfLoop(v); }))
+      continue;
+    auto extent =
+        orderedArgDim(fn, facts, view, store.getIndices().size() - 1);
+    if (!extent || *extent < *size)
+      continue;
+    auto sel = unwrapNegativeIndex(store.getIndices().back(), *extent)
+                   .getDefiningOp<arith::SelectOp>();
+    if (!sel || !isPresentPredicate(sel.getCondition()))
+      continue;
+    bool validOk = isIndexCastOf(sel.getTrueValue(), carry);
+    if (!validOk)
+      if (auto sub = sel.getTrueValue().getDefiningOp<arith::SubIOp>())
+        validOk = matchPattern(sub.getRhs(), m_One()) &&
+                  isIndexCastOf(sub.getLhs(), add.getResult());
+    if (!validOk)
+      continue;
+    auto tail = sel.getFalseValue().getDefiningOp<arith::AddIOp>();
+    if (!tail)
+      continue;
+    auto matchesTail = [&](Value totalPart, Value missingPart) {
+      if (!isIndexCastOf(totalPart, totalLoop.getResult(0)))
+        return false;
+      auto sub = missingPart.getDefiningOp<arith::SubIOp>();
+      return sub && sub.getLhs() == scatter.getInductionVar() &&
+             (isIndexCastOf(sub.getRhs(), add.getResult()) ||
+              isIndexCastOf(sub.getRhs(), carry));
+    };
+    if (matchesTail(tail.getLhs(), tail.getRhs()) ||
+        matchesTail(tail.getRhs(), tail.getLhs()))
+      result.push_back(store);
+  }
+  return result;
+}
 } // namespace
 
-void proveDistinctMemberStores(func::FuncOp fn, Operation &space) {
+void proveDistinctMemberStores(func::FuncOp fn, Operation &space,
+                               const CallFacts *facts) {
   space.walk([&](scf::ForOp loop) {
     for (auto store : loop.getBody()->getOps<memref::StoreOp>())
       store->removeAttr(distinctMemberStore);
@@ -240,18 +370,21 @@ void proveDistinctMemberStores(func::FuncOp fn, Operation &space) {
       extract->removeAttr(inBoundsPrefixKey);
     auto stores = distinctStores(loop, fn);
     if (stores.empty())
+      stores = distinctPartitionStores(loop, fn, facts);
+    if (stores.empty())
       return;
     for (auto store : stores)
       store->setAttr(distinctMemberStore, UnitAttr::get(fn.getContext()));
-    auto increment = indexedIncrement(loop);
-    Value carry = loop.getRegionIterArgs().front();
-    Value next = loop.getBody()->getTerminator()->getOperand(0);
-    // The matching histogram counted the same key under its KIR range
-    // precondition. That proof applies to both versions of the cursor.
-    for (auto extract : extracts)
-      if ((extract.getTensor() == carry || extract.getTensor() == next) &&
-          extract.getIndices() == ValueRange{increment->key})
-        extract->setAttr(inBoundsPrefixKey, UnitAttr::get(fn.getContext()));
+    if (auto increment = indexedIncrement(loop)) {
+      Value carry = loop.getRegionIterArgs().front();
+      Value next = loop.getBody()->getTerminator()->getOperand(0);
+      // The matching histogram counted the same key under its KIR range
+      // precondition. That proof applies to both versions of the cursor.
+      for (auto extract : extracts)
+        if ((extract.getTensor() == carry || extract.getTensor() == next) &&
+            extract.getIndices() == ValueRange{increment->key})
+          extract->setAttr(inBoundsPrefixKey, UnitAttr::get(fn.getContext()));
+    }
   });
 }
 
