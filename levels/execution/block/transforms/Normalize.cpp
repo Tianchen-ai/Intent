@@ -89,9 +89,24 @@ void registerRowTransforms(compilerinfra::Unit &u) {
       auto *facts = p.services.get<intentdsl::CallFacts>();
       if (facts && fn->getAttrOfType<StringAttr>("kir.normalization") == "online-eligible" &&
           !space.hasAttr("block.fold_split")) {
+        auto hasOnlinePeer = [](scf::ForOp loop) {
+          for (bool next : {true, false}) {
+            Operation *peer = next ? loop->getNextNode() : loop->getPrevNode();
+            while (peer && !isa<scf::ForOp>(peer) && isPure(peer) &&
+                   !peer->getNumRegions() &&
+                   !peer->hasTrait<OpTrait::IsTerminator>())
+              peer = next ? peer->getNextNode() : peer->getPrevNode();
+            if (auto other = dyn_cast_or_null<scf::ForOp>(peer);
+                other && other->hasAttr("kir.reassociate") &&
+                other->hasAttr("block.contribution_width"))
+              return true;
+          }
+          return false;
+        };
         for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
           auto span = loop->getAttrOfType<IntegerAttr>("block.contribution_width");
-          if (!span || !loop->hasAttr("kir.reassociate")) continue;
+          if (!span || !loop->hasAttr("kir.reassociate") || !hasOnlinePeer(loop))
+            continue;
           auto lo = intentdsl::block::panelRange(loop.getLowerBound(), space, *facts);
           auto hi = intentdsl::block::panelRange(loop.getUpperBound(), space, *facts);
           if (lo && hi && (__int128(hi->hi) - lo->lo) > span.getInt())
@@ -111,7 +126,16 @@ void registerRowTransforms(compilerinfra::Unit &u) {
             if (auto plan = intentdsl::block::valueBounds(fn, space);
                 plan && plan->limit >= 0 &&
                 intentdsl::block::readOnlyInRegion(fn.getArgument(plan->slot),
-                                                   space.getRegion(0)))
+                                                   space.getRegion(0)) &&
+                llvm::all_of(plan->slots,
+                             [&](unsigned s) {
+                               return intentdsl::block::readOnlyInRegion(
+                                   fn.getArgument(s), space.getRegion(0));
+                             }) &&
+                llvm::all_of(plan->keySlots, [&](unsigned s) {
+                  return intentdsl::block::readOnlyInRegion(fn.getArgument(s),
+                                                            space.getRegion(0));
+                }))
               intentdsl::block::chooseValueBounds(space, *plan, p);
         }
         return success();

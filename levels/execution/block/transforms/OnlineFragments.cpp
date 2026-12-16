@@ -239,6 +239,10 @@ constexpr StringRef checked = "block.checked_online";
 Value allowRescaledResult(OpBuilder &b, scf::ForOp peak) {
   auto loc = peak.getLoc();
   auto proof = peak->getAttrOfType<DictionaryAttr>(checked);
+  if (proof && proof.getAs<BoolAttr>("fast_finite"))
+    return b.create<arith::ConstantIntOp>(loc, 1, 1);
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPoint(peak);
   auto ty = cast<IntegerType>(peak.getUpperBound().getType());
   auto cap = cast<IntegerAttr>(proof.get("capacity")).getInt();
   Value zero = b.create<arith::ConstantIntOp>(loc, 0, ty);
@@ -345,11 +349,28 @@ void planCheckedOnlinePair(scf::ForOp peak, Operation &space) {
   if (limit <= 0)
     return;
   Builder b(peak.getContext());
-  auto attr = b.getDictionaryAttr({
+  auto peakFold = analyzeFold(peak, /*paired=*/true);
+  bool fastFinite =
+      peakFold &&
+      llvm::all_of(peakFold->carries,
+                   [](const FoldCarry &c) {
+                     return kir::hasFastMath(
+                         c.combiner,
+                         arith::FastMathFlags::nnan |
+                             arith::FastMathFlags::ninf);
+                   }) &&
+      llvm::all_of(fold->carries, [](const FoldCarry &c) {
+        return kir::hasFastMath(c.combiner, arith::FastMathFlags::nnan |
+                                                arith::FastMathFlags::ninf);
+      });
+  SmallVector<NamedAttribute, 4> fields{
       b.getNamedAttr("slot", b.getI64IntegerAttr(arg.getArgNumber())),
       b.getNamedAttr("capacity", b.getI64IntegerAttr(capacity)),
       b.getNamedAttr("limit", b.getF32FloatAttr(
-                                  std::nextafter(float(limit), -INFINITY)))});
+                                  std::nextafter(float(limit), -INFINITY)))};
+  if (fastFinite)
+    fields.push_back(b.getNamedAttr("fast_finite", b.getBoolAttr(true)));
+  auto attr = b.getDictionaryAttr(fields);
   peak->setAttr(checked, attr);
   pair->mass->setAttr(checked, attr);
 }
@@ -364,6 +385,10 @@ void prepareIndirectValueBounds(func::FuncOp fn, Operation &space, StringRef uni
     }
   if (!guard)
     return;
+  if (guard.getAs<BoolAttr>("fast_finite")) {
+    space.setAttr("block.checked_online_summary", UnitAttr::get(fn.getContext()));
+    return;
+  }
   auto slot = unsigned(cast<IntegerAttr>(guard.get("slot")).getInt());
   auto shape = fn.getArgAttrOfType<DenseI64ArrayAttr>(slot, "block.shape");
   if (!shape)
@@ -389,6 +414,20 @@ LogicalResult fuseOnlineOwnerStrips(Operation &scope) {
     checkedLanes.allowRescaledResult = allowRescaledResult;
     if (failed(shared::fuseOnlineOwnerStrips(scope, checkedLanes, checked)))
       return failure();
+    SmallVector<scf::IfOp, 2> trivialBranches;
+    scope.walk([&](scf::IfOp branch) {
+      if (matchPattern(branch.getCondition(), m_One()))
+        trivialBranches.push_back(branch);
+    });
+    for (scf::IfOp branch : trivialBranches) {
+      auto yield = branch.thenYield();
+      Block *parent = branch->getBlock();
+      auto &thenOps = branch.thenBlock()->getOperations();
+      parent->getOperations().splice(Block::iterator(branch), thenOps,
+                                     thenOps.begin(), Block::iterator(yield));
+      branch.replaceAllUsesWith(yield.getOperands());
+      branch.erase();
+    }
   }
   return shared::fuseOnlineOwnerStrips(scope, lanes, marker);
 }

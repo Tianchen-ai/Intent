@@ -185,7 +185,7 @@ std::optional<unsigned> issueAxis(Operation *owner,
     return {};
 
   FoldIssueUsage usage;
-  bool dot = false, sawOperand = false;
+  bool dot = false, sawOperand = false, sawCarry = false, sharedValues = true;
   auto accountDepth = [&](Value value) {
     auto axis = kir::memberAxis(value);
     auto *shape = axis ? facts->shapeOf(axis->first) : nullptr;
@@ -199,12 +199,14 @@ std::optional<unsigned> issueAxis(Operation *owner,
   };
   for (auto &fold : folds) {
     int64_t shapedCarries = 0;
+    llvm::SmallPtrSet<Value, 4> dotTokens, carryValues;
     for (auto carry : fold.carries) {
       if (!isa<ShapedType>(carry.term.getType()))
         continue;
       auto update = tileAccumulate(carry.term, fold.loop);
       if (!update || !accountDepth(update->values))
         return {};
+      carryValues.insert(update->values);
       ++shapedCarries;
     }
     usage.shapedCarries = std::max(usage.shapedCarries, shapedCarries);
@@ -212,17 +214,25 @@ std::optional<unsigned> issueAxis(Operation *owner,
       if (auto slice = dyn_cast<kir::OwnerSlice>(op)) {
         int64_t bits = cast<MemRefType>(slice.getOwnerView().getType())
                            .getElementTypeBitWidth();
-        usage.operandBits = sawOperand ? std::min(usage.operandBits, bits) : bits;
+        usage.operandBits =
+            sawOperand ? std::min(usage.operandBits, bits) : bits;
         sawOperand = true;
       }
       if (auto sum = dyn_cast<kir::OwnerLaneSum>(op)) {
         auto product = tileDot(sum, fold.loop);
         if (!product || !accountDepth(product->tokens))
           return {};
+        dotTokens.insert(product->tokens);
         dot = true;
       }
     }
+    if (!carryValues.empty()) {
+      sawCarry = true;
+      sharedValues &= llvm::all_of(
+          carryValues, [&](Value v) { return dotTokens.contains(v); });
+    }
   }
+  usage.sharedValueTokens = sawCarry && sharedValues;
   if (!dot || !pairedFoldIssueFits(*machine, rows, span, usage))
     return {};
 

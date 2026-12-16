@@ -168,8 +168,11 @@ int ownerPanelTraversal(Operation &space) {
     bool suffix = false, prefix = false;
     for (auto loop : bb.getOps<scf::ForOp>())
       if (loop->hasAttr("kir.reassociate")) {
-        suffix |= loop.getLowerBound() == pairArg;
+        auto range = guardedOwnerRange(loop);
+        suffix |=
+            loop.getLowerBound() == pairArg || range.lower.value == pairArg;
         prefix |= causalPrefixOwner(loop) == pairArg ||
+                  range.upper.value == pairArg ||
                   (relaxed && causalMaskOwner(loop) == pairArg);
         if (auto branch = loop.getUpperBound().getDefiningOp<scf::IfOp>();
             branch && branch.getNumResults() == 1 &&

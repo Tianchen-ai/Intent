@@ -16,9 +16,16 @@ struct ValueBounds {
   std::optional<unsigned> suffixOwner;
   int traversal = 0;
   bool commonDispatch = false;
+  SmallVector<unsigned, 4> slots;
+  SmallVector<unsigned, 2> keySlots;
+  SmallVector<unsigned, 2> scalarSlots;
 };
 int ownerPanelTraversal(Operation &space);
 
+Value unwrapMaskedWeight(Value weight, scf::ForOp loop,
+                         SmallVectorImpl<Operation *> *reads = nullptr,
+                         SmallVectorImpl<Value> *scalars = nullptr,
+                         bool *usedBoundedMul = nullptr);
 std::optional<ValueBounds> valueBounds(func::FuncOp fn, Operation &space);
 bool needsValueBounds(Operation &space);
 void chooseValueBounds(Operation &space, ValueBounds &bounds,

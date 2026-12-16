@@ -117,7 +117,7 @@ void orderedCost(Unit &u) {
             if (loop->hasAttr("kir.reassociate"))
               reassociateLoops.push_back(loop);
           bool fuseTwoPassNorm =
-              relaxedNormCost && reassociateLoops.size() == 2 &&
+              bool(span) && relaxedNormCost && reassociateLoops.size() == 2 &&
               reassociateLoops[0].getNumResults() == 1 &&
               !mlir::isa<mlir::ShapedType>(
                   reassociateLoops[0].getResultTypes()[0]) &&
@@ -200,6 +200,11 @@ void orderedCost(Unit &u) {
             if (!iv && relaxedNormCost)
               iv = mlir::dyn_cast_if_present<mlir::BlockArgument>(
                   intentdsl::block::causalMaskOwner(loop));
+            if (!iv) {
+              auto range = intentdsl::block::guardedOwnerRange(loop);
+              iv = mlir::dyn_cast_if_present<mlir::BlockArgument>(
+                  range.upper.value ? range.upper.value : range.lower.value);
+            }
             if (iv && iv.getOwner() == loop->getBlock()) {
               auto axes = op->getAttrOfType<mlir::DenseI64ArrayAttr>("axes");
               auto sh = f->shapeOf(op->getOperand(iv.getArgNumber()));
@@ -215,8 +220,13 @@ void orderedCost(Unit &u) {
           bool isSharedMode = choice.getMode() == OwnerMode::Shared;
           bool isMatrixFold =
               choice.getMode() == OwnerMode::MatrixFold;
-          double panelBytes =
-              sweepBytesPerOwner * ((isSharedMode || isMatrixFold) ? blocks : n),
+          double rawSweepUnits = (isSharedMode || isMatrixFold) ? blocks : n;
+          double effectiveSweepUnits =
+              sweepBytesPerOwner
+                  ? std::max<double>(rawSweepUnits,
+                                     std::max<int64_t>(1, f->participants))
+                  : rawSweepUnits;
+          double panelBytes = sweepBytesPerOwner * effectiveSweepUnits,
                  spillBytes = 0;
           if (span) {
             auto lanesPerPanel = span.getInt() * foldLanes;
@@ -889,8 +899,8 @@ void orderedCost(Unit &u) {
                   "online-eligible") {
             bool masked = false;
             for (auto loop : reassociateLoops) {
-              auto range = intentdsl::shared::guardedOwnerRange(loop);
-              masked |= bool(range.upper.value);
+              auto range = intentdsl::block::guardedOwnerRange(loop);
+              masked |= bool(range.upper.value) || bool(range.lower.value);
             }
             if (masked) {
               double sms = std::max<int64_t>(1, f->participants);

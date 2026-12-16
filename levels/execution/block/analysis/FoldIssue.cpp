@@ -16,13 +16,20 @@ bool foldIssueFits(const OwnerMachine &machine, int64_t span,
 bool pairedFoldIssueFits(const OwnerMachine &machine, int64_t rows,
                          int64_t span, FoldIssueUsage usage) {
   // Operands, scores and weights share the block-local staging budget.
+  // When the value contraction reuses an already-loaded score token slice and
+  // the target has native pointer/tile gather, no separate value panel staging
+  // or coordinate-tuple expansion is required.
   int64_t physical = std::max<int64_t>(16, rows);
-  int64_t transferBytes = 2 * (physical + span) * usage.depth +
-                          8 * physical * span + 2 * span * usage.depth;
+  bool reuseTokens = usage.sharedValueTokens && machine.nativeTileGather;
+  int64_t extraValueBytes = reuseTokens ? 0 : 2 * span * usage.depth;
+  int64_t transferBytes =
+      2 * (physical + span) * usage.depth + 8 * physical * span + extraValueBytes;
   if (!machine.panelBytes || transferBytes > machine.panelBytes)
     return false;
+  int64_t operandPanels = reuseTokens ? physical : (physical + span);
   int64_t liveWords =
-      ((physical + span) * usage.depth * usage.operandBits + 31) / 32 +
+      (operandPanels * usage.depth * usage.operandBits + 31) / 32 +
+      (reuseTokens ? (span * usage.depth * usage.operandBits + 63) / 64 : 0) +
       std::max<int64_t>(2, usage.shapedCarries) * physical * span +
       usage.shapedCarries * physical * usage.depth;
   int64_t limit = machine.contributionLimit;

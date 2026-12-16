@@ -148,7 +148,15 @@ LogicalResult expandOwnerProgram(func::FuncOp fn, StringRef unit,
   }
   auto plan = valueBounds(fn, space);
   if (!plan || plan->limit < 0 ||
-      !readOnlyInRegion(fn.getArgument(plan->slot), space.getRegion(0)))
+      !readOnlyInRegion(fn.getArgument(plan->slot), space.getRegion(0)) ||
+      !llvm::all_of(plan->slots,
+                    [&](unsigned s) {
+                      return readOnlyInRegion(fn.getArgument(s),
+                                              space.getRegion(0));
+                    }) ||
+      !llvm::all_of(plan->keySlots, [&](unsigned s) {
+        return readOnlyInRegion(fn.getArgument(s), space.getRegion(0));
+      }))
     return expandOwnerVersion(fn, unit, access, profile, nullptr, true);
   auto placement =
       space.getAttrOfType<StringAttr>("block.value_bounds_placement");

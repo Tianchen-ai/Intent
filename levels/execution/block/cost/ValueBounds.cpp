@@ -15,30 +15,50 @@ void chooseValueBounds(Operation &space, ValueBounds &v,
       matrix->smMmaOpsPerNs <= 0)
     return;
   auto fn = space.getParentOfType<func::FuncOp>();
-  double bytes = cast<MemRefType>(fn.getArgument(v.slot).getType())
-                     .getElementTypeBitWidth() /
-                 8.;
+  auto slotBytes = [&](unsigned s) {
+    return cast<MemRefType>(fn.getArgument(s).getType())
+               .getElementTypeBitWidth() /
+           8.;
+  };
+  double panelElemBytes = 0.;
+  ArrayRef<unsigned> panelSlots =
+      v.slots.empty() ? ArrayRef<unsigned>(v.slot) : ArrayRef<unsigned>(v.slots);
+  for (unsigned s : panelSlots)
+    panelElemBytes += slotBytes(s);
+  double keyElemBytes = 0.;
+  for (unsigned s : v.keySlots)
+    keyElemBytes += slotBytes(s);
   double owners = space.getAttrOfType<IntegerAttr>("block.owners").getInt();
   int64_t rows = space.getAttrOfType<IntegerAttr>("block.owner_tile").getInt();
   double jobs = std::ceil(owners / rows);
   int64_t keys = v.shape[v.shape.size() - 2], depth = v.shape.back();
-  double plane = double(keys) * depth * bytes;
+  double plane = double(keys) * (depth * panelElemBytes + keyElemBytes);
   double active = std::min<double>(jobs, call->participants);
   double bw = plane * v.groups <= matrix->l2CacheBytes ? *cache : *dram;
   // Compare incremental work over the masked traversal. For a prefix the
   // mean excluded interval is half the range, rounded down to whole panels.
   double omitted = 0.;
   bool rescale = false;
+  unsigned contractions = 0;
   for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
     auto span = loop->getAttrOfType<IntegerAttr>("block.contribution_width");
     if (!span)
       continue;
     auto range = guardedOwnerRange(loop);
-    if (range.lower.value || range.upper.value)
+    if (range.lower.value || range.upper.value) {
       omitted =
           std::max(omitted, std::max(0., (keys - double(span.getInt())) / 2.));
+      unsigned loopDots = 0;
+      loop.walk([&](Operation *inst) {
+        if (inst->hasAttr("block.pair_dot") ||
+            inst->hasAttr("block.masked_dot_update"))
+          ++loopDots;
+      });
+      contractions = std::max(contractions, loopDots);
+    }
     rescale |= loop->hasAttr("block.online_normalization");
   }
+  contractions = std::max(1u, contractions);
   // Literal evaluation retains a peak pass before the probability product.
   // A rescaled traversal only evaluates its score once.
   auto machine = profile.services.get<OwnerMachine>();
@@ -54,10 +74,12 @@ void chooseValueBounds(Operation &space, ValueBounds &v,
                    });
   double extraKeys =
       omitted + (retainScores ? omitted : (rescale ? keys - omitted : 0.));
-  double denseFlops = 2. * owners * depth * extraKeys;
-  double denseBytes = jobs * depth * bytes * extraKeys;
-  double inlineBytes =
-      jobs * (v.suffixOwner ? omitted + v.keysPerBlock : keys) * depth * bytes;
+  double denseFlops = 2. * contractions * owners * depth * extraKeys;
+  double denseBytes =
+      jobs * (depth * panelElemBytes + keyElemBytes) * extraKeys;
+  double inlineBytes = jobs *
+                       (v.suffixOwner ? omitted + v.keysPerBlock : keys) *
+                       (depth * panelElemBytes + keyElemBytes);
   double stagedBytes =
       v.groups * plane + (v.groups + jobs) * v.blocks * sizeof(float);
   Builder b(space.getContext());

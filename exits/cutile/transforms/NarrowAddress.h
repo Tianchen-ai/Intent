@@ -2,6 +2,7 @@
 #include "../capabilities/Index.h"
 #include "compilerinfra/Proofs.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Pass/Pass.h"
 
 namespace CI_UNIT_NAMESPACE {
@@ -55,8 +56,19 @@ bool canNarrowCutileAddress(Operation &op) {
       }
     }
     Operation *def = v.getDefiningOp();
-    if (!def)
-      return std::nullopt;
+    if (!def) {
+      if (auto barg = dyn_cast<BlockArgument>(v))
+        if (auto loop = dyn_cast_or_null<scf::ForOp>(
+                barg.getOwner()->getParentOp());
+            loop && barg == loop.getInductionVar()) {
+          auto lo = range(loop.getLowerBound()),
+               hi = range(loop.getUpperBound()), st = range(loop.getStep());
+          if (lo && hi && st && st->lo > 0 && lo->lo <= hi->hi)
+            res = SignedSpan{lo->lo, hi->hi};
+        }
+      memo[v] = res;
+      return res;
+    }
     if (auto c = dyn_cast<arith::ConstantOp>(def)) {
       if (auto ia = dyn_cast<IntegerAttr>(c.getValue());
           ia && (ia.getType().isIndex() ||
@@ -74,7 +86,9 @@ bool canNarrowCutileAddress(Operation &op) {
       return res;
     }
     StringRef n = def->getName().getStringRef();
-    if (n == "ct_src.tile_axis") {
+    if (n == "ct_src.tile_pid") {
+      res = SignedSpan{0, INT32_MAX};
+    } else if (n == "ct_src.tile_axis") {
       int64_t sz = cast<RankedTensorType>(v.getType()).getDimSize(0);
       if (sz > 0)
         res = SignedSpan{0, sz - 1};
@@ -122,6 +136,14 @@ bool canNarrowCutileAddress(Operation &op) {
       auto a = range(def->getOperand(0)), b = range(def->getOperand(1));
       if (a && b && a->lo >= 0 && b->lo > 0 && b->lo == b->hi)
         res = SignedSpan{a->lo / b->lo, a->hi / b->lo};
+    } else if (isa<arith::ShRUIOp>(def)) {
+      auto a = range(def->getOperand(0)), b = range(def->getOperand(1));
+      if (a && b && a->lo >= 0 && b->lo >= 0 && b->hi < 63)
+        res = SignedSpan{a->lo >> b->hi, a->hi >> b->lo};
+    } else if (isa<arith::ShLIOp>(def)) {
+      auto a = range(def->getOperand(0)), b = range(def->getOperand(1));
+      if (a && b && a->lo >= 0 && b->lo >= 0 && b->hi < 62)
+        res = fit64(__int128(a->lo) << b->lo, __int128(a->hi) << b->hi);
     } else if (isa<arith::FloorDivSIOp>(def)) {
       auto a = range(def->getOperand(0)), b = range(def->getOperand(1));
       if (a && b && b->lo > 0 && b->lo == b->hi)
@@ -130,20 +152,27 @@ bool canNarrowCutileAddress(Operation &op) {
       auto a = range(sel.getTrueValue()), b = range(sel.getFalseValue());
       if (a && b)
         res = SignedSpan{std::min(a->lo, b->lo), std::max(a->hi, b->hi)};
-    } else if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MinSIOp>(
-                   def)) {
-      auto a = range(def->getOperand(0)), b = range(def->getOperand(1));
-      if (a && b) {
-        __int128 al = a->lo, ah = a->hi, bl = b->lo, bh = b->hi;
-        if (isa<arith::MinSIOp>(def))
-          res = fit64(std::min(al, bl), std::min(ah, bh));
-        else if (isa<arith::AddIOp>(def))
-          res = fit64(al + bl, ah + bh);
-        else if (isa<arith::SubIOp>(def))
-          res = fit64(al - bh, ah - bl);
-        else {
-          auto ex = std::minmax({al * bl, al * bh, ah * bl, ah * bh});
-          res = fit64(ex.first, ex.second);
+    } else if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MinSIOp,
+                   arith::MaxSIOp>(def)) {
+      if (isa<arith::SubIOp>(def) &&
+          def->getOperand(0) == def->getOperand(1)) {
+        res = SignedSpan{0, 0};
+      } else {
+        auto a = range(def->getOperand(0)), b = range(def->getOperand(1));
+        if (a && b) {
+          __int128 al = a->lo, ah = a->hi, bl = b->lo, bh = b->hi;
+          if (isa<arith::MinSIOp>(def))
+            res = fit64(std::min(al, bl), std::min(ah, bh));
+          else if (isa<arith::MaxSIOp>(def))
+            res = fit64(std::max(al, bl), std::max(ah, bh));
+          else if (isa<arith::AddIOp>(def))
+            res = fit64(al + bl, ah + bh);
+          else if (isa<arith::SubIOp>(def))
+            res = fit64(al - bh, ah - bl);
+          else {
+            auto ex = std::minmax({al * bl, al * bh, ah * bl, ah * bh});
+            res = fit64(ex.first, ex.second);
+          }
         }
       }
     }
@@ -191,9 +220,9 @@ struct NarrowAddresses : PassWrapper<NarrowAddresses, OperationPass<ModuleOp>> {
           op->setAttr("index_bits", b.getI32IntegerAttr(32));
       });
     }
-    auto fn = *getOperation().getOps<func::FuncOp>().begin();
+    for (auto fn : getOperation().getOps<func::FuncOp>()) {
     if (fn->getAttrOfType<IntegerAttr>("ct_src.index_bits").getInt() != 32)
-      return;
+      continue;
     // Narrow proven-bounded i64 coordinate chains (rooted at i32 extui/extsi)
     // feeding narrowed tile_address/cmpi/trunci directly to i32 to cut 64-bit
     // register pressure in unrolled multi-axis indexing loops.
@@ -460,6 +489,7 @@ struct NarrowAddresses : PassWrapper<NarrowAddresses, OperationPass<ModuleOp>> {
           }
         }
       }
+    }
     }
   }
 };

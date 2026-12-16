@@ -3,6 +3,7 @@
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "intentdsl/levels/algorithm/kir/ir/OwnerInterfaces.h"
 #include "GroupReads.h"
+#include "ValueBounds.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -16,7 +17,7 @@ Value guardedTerm(Value term, Operation *combine, scf::ForOp loop) {
   if (combine->hasAttr("block.masked_dot_update") &&
       !combine->hasAttr("block.literal_product"))
     if (auto dot = tileAccumulate(term, loop))
-      return dot->weights;
+      return unwrapMaskedWeight(dot->weights, loop);
   return term;
 }
 
