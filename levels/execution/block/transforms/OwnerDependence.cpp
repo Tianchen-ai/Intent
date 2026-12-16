@@ -146,7 +146,7 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
   if (!atomics.empty()) {
     return stores.empty() && llvm::all_of(atomics, [&](memref::AtomicRMWOp op) {
       return llvm::all_of(loads, [&](memref::LoadOp load) {
-        return orderedViewsDisjoint(fn, nullptr, op.getMemref(), load.getMemRef());
+        return orderedViewsDisjoint(fn, facts, op.getMemref(), load.getMemRef());
       });
     });
   }

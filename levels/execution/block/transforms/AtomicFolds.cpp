@@ -18,75 +18,102 @@ struct AtomicUpdate {
   Value delta;
 };
 
+static bool collectAtomicBodyOp(Operation &op,
+                                SmallVectorImpl<memref::StoreOp> &stores,
+                                SmallVectorImpl<memref::LoadOp> &loads,
+                                bool unconditional) {
+  if (auto store = dyn_cast<memref::StoreOp>(op)) {
+    stores.push_back(store);
+    return true;
+  }
+  if (auto load = dyn_cast<memref::LoadOp>(op)) {
+    loads.push_back(load);
+    return true;
+  }
+  return op.getNumRegions() == 0 && op.getNumResults() == 1 &&
+         op.getResult(0).getType().isIntOrIndexOrFloat() &&
+         (isa<arith::ConstantOp>(op) || op.hasTrait<OpTrait::Elementwise>()) &&
+         isMemoryEffectFree(&op) &&
+         (unconditional || isSpeculatable(&op));
+}
+
+static bool matchAtomicUpdates(scf::ForOp loop, func::FuncOp fn,
+                               const CallFacts &facts, bool early,
+                               SmallVectorImpl<AtomicUpdate> &updates) {
+  Block *entry = &fn.front();
+  if (loop->getParentOp() != &entry->front() ||
+      loop.getNumResults() || !matchPattern(loop.getLowerBound(), m_Zero()) ||
+      !matchPattern(loop.getStep(), m_One()) ||
+      !orderedStaticLoopExtent(loop, fn, &facts) ||
+      (early && !loop->hasAttr("block.scatter_fold") &&
+       !loop->hasAttr("kir.reassociate")))
+    return false;
+  SmallVector<memref::StoreOp> stores;
+  SmallVector<memref::LoadOp> loads;
+  for (Operation &op : loop.getBody()->without_terminator()) {
+    if (auto branch = dyn_cast<scf::IfOp>(op);
+        branch && !branch.getNumResults() && branch.getElseRegion().empty()) {
+      for (Operation &nested : branch.thenBlock()->without_terminator())
+        if (!collectAtomicBodyOp(nested, stores, loads, false))
+          return false;
+    } else if (!collectAtomicBodyOp(op, stores, loads, true))
+      return false;
+  }
+  if (stores.empty())
+    return false;
+
+  for (auto store : stores) {
+    auto view = dyn_cast<BlockArgument>(store.getMemRef());
+    auto *combine = store.getValue().getDefiningOp();
+    Type elem = store.getValue().getType();
+    if (!view || view.getOwner() != entry || store.getIndices().empty() ||
+        (!elem.isInteger(32) && !elem.isF32()) || !store.getValue().hasOneUse() ||
+        !isReorderableSum(combine, loop) || combine->getBlock() != store->getBlock() ||
+        llvm::any_of(updates, [&](AtomicUpdate u) {
+          return !orderedViewsDisjoint(fn, &facts, view, u.store.getMemRef());
+        }))
+      return false;
+    if (!early && llvm::all_of(store.getIndices(), [&](Value index) {
+          return index == loop.getInductionVar() || loop.isDefinedOutsideOfLoop(index);
+        }))
+      return false;
+    auto paired = [&](Value v) -> memref::LoadOp {
+      auto load = v.getDefiningOp<memref::LoadOp>();
+      if (load && load->getBlock() == store->getBlock() && v.hasOneUse() &&
+          load.getMemRef() == view && load.getIndices() == store.getIndices())
+        return load;
+      return {};
+    };
+    auto load = paired(combine->getOperand(0));
+    if (!load)
+      load = paired(combine->getOperand(1));
+    if (!load)
+      return false;
+    Value delta = combine->getOperand(combine->getOperand(0) == load.getResult() ? 1 : 0);
+    updates.push_back({store, load, combine, delta});
+  }
+  for (auto load : loads) {
+    if (llvm::any_of(updates, [&](AtomicUpdate u) { return u.load == load; }))
+      continue;
+    if (load->getBlock() != loop.getBody() ||
+        llvm::any_of(updates, [&](AtomicUpdate u) {
+          return !orderedViewsDisjoint(fn, &facts, u.store.getMemRef(), load.getMemRef());
+        }))
+      return false;
+  }
+  return true;
+}
+
 struct FormAtomicUpdates : OpRewritePattern<scf::ForOp> {
   FormAtomicUpdates(MLIRContext *ctx, func::FuncOp fn, const CallFacts &facts,
                     bool early)
-      : OpRewritePattern(ctx), fn(fn), entry(&fn.front()), facts(facts),
-        early(early) {}
+      : OpRewritePattern(ctx), fn(fn), facts(facts), early(early) {}
 
   LogicalResult matchAndRewrite(scf::ForOp loop,
                                 PatternRewriter &rw) const override {
-    if (loop->getParentOp() != &entry->front() ||
-        loop.getNumResults() || !matchPattern(loop.getLowerBound(), m_Zero()) ||
-        !matchPattern(loop.getStep(), m_One()) ||
-        !orderedStaticLoopExtent(loop, fn, &facts) ||
-        (early && !loop->hasAttr("block.scatter_fold") &&
-         !loop->hasAttr("kir.reassociate")))
-      return failure();
-    SmallVector<memref::StoreOp> stores;
-    SmallVector<memref::LoadOp> loads;
-    for (Operation &op : loop.getBody()->without_terminator()) {
-      if (auto branch = dyn_cast<scf::IfOp>(op);
-          branch && !branch.getNumResults() && branch.getElseRegion().empty()) {
-        for (Operation &nested : branch.thenBlock()->without_terminator())
-          if (!collect(nested, stores, loads, false))
-            return failure();
-      } else if (!collect(op, stores, loads, true))
-        return failure();
-    }
-    if (stores.empty())
-      return failure();
-
     SmallVector<AtomicUpdate> updates;
-    for (auto store : stores) {
-      auto view = dyn_cast<BlockArgument>(store.getMemRef());
-      auto *combine = store.getValue().getDefiningOp();
-      Type elem = store.getValue().getType();
-      if (!view || view.getOwner() != entry || store.getIndices().empty() ||
-          (!elem.isInteger(32) && !elem.isF32()) || !store.getValue().hasOneUse() ||
-          !isReorderableSum(combine, loop) || combine->getBlock() != store->getBlock() ||
-          llvm::any_of(updates, [&](AtomicUpdate u) {
-            return !orderedViewsDisjoint(fn, &facts, view, u.store.getMemRef());
-          }))
-        return failure();
-      if (!early && llvm::all_of(store.getIndices(), [&](Value index) {
-            return index == loop.getInductionVar() || loop.isDefinedOutsideOfLoop(index);
-          }))
-        return failure();
-      auto paired = [&](Value v) -> memref::LoadOp {
-        auto load = v.getDefiningOp<memref::LoadOp>();
-        if (load && load->getBlock() == store->getBlock() && v.hasOneUse() &&
-            load.getMemRef() == view && load.getIndices() == store.getIndices())
-          return load;
-        return {};
-      };
-      auto load = paired(combine->getOperand(0));
-      if (!load)
-        load = paired(combine->getOperand(1));
-      if (!load)
-        return failure();
-      Value delta = combine->getOperand(combine->getOperand(0) == load.getResult() ? 1 : 0);
-      updates.push_back({store, load, combine, delta});
-    }
-    for (auto load : loads) {
-      if (llvm::any_of(updates, [&](AtomicUpdate u) { return u.load == load; }))
-        continue;
-      if (load->getBlock() != loop.getBody() ||
-          llvm::any_of(updates, [&](AtomicUpdate u) {
-            return !orderedViewsDisjoint(fn, &facts, u.store.getMemRef(), load.getMemRef());
-          }))
-        return failure();
-    }
+    if (!matchAtomicUpdates(loop, fn, facts, early, updates))
+      return failure();
     for (auto [store, load, combine, delta] : updates) {
       rw.setInsertionPoint(store);
       auto kind = delta.getType().isF32() ? arith::AtomicRMWKind::addf
@@ -105,25 +132,7 @@ struct FormAtomicUpdates : OpRewritePattern<scf::ForOp> {
     return success();
   }
 
-  static bool collect(Operation &op, SmallVectorImpl<memref::StoreOp> &stores,
-                      SmallVectorImpl<memref::LoadOp> &loads, bool unconditional) {
-    if (auto store = dyn_cast<memref::StoreOp>(op)) {
-      stores.push_back(store);
-      return true;
-    }
-    if (auto load = dyn_cast<memref::LoadOp>(op)) {
-      loads.push_back(load);
-      return true;
-    }
-    return op.getNumRegions() == 0 && op.getNumResults() == 1 &&
-           op.getResult(0).getType().isIntOrIndexOrFloat() &&
-           (isa<arith::ConstantOp>(op) || op.hasTrait<OpTrait::Elementwise>()) &&
-           isMemoryEffectFree(&op) &&
-           (unconditional || isSpeculatable(&op));
-  }
-
   func::FuncOp fn;
-  Block *entry;
   const CallFacts &facts;
   bool early;
 };
@@ -172,6 +181,12 @@ LogicalResult projectStripAtomic(StripProjection &s, memref::AtomicRMWOp op,
     atomic->setAttr("fastmath", arith::FastMathFlagsAttr::get(
         t.b.getContext(), arith::FastMathFlags::reassoc));
   return success();
+}
+
+bool canFormAtomicUpdates(scf::ForOp loop, func::FuncOp fn,
+                          const CallFacts &facts, bool early) {
+  SmallVector<AtomicUpdate> updates;
+  return matchAtomicUpdates(loop, fn, facts, early, updates);
 }
 
 LogicalResult formAtomicFolds(func::FuncOp fn,

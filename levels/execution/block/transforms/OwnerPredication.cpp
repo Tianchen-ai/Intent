@@ -320,9 +320,10 @@ LogicalResult OwnerPredication::guard(Operation &op, Value predicate) {
            memref::AtomicRMWOp, kir::OwnerAtomicAccess>(op))
     return op.emitOpError("no safe owner predication for this operation");
 
-  bool returnsValues = op.getNumResults() != 0;
-  auto branch =
-      rw.create<scf::IfOp>(loc, op.getResultTypes(), predicate, returnsValues);
+  bool returnsValues = !op.use_empty();
+  auto branch = rw.create<scf::IfOp>(
+      loc, returnsValues ? TypeRange(op.getResultTypes()) : TypeRange{},
+      predicate, returnsValues);
   branch->setAttr(ownerEffectGuard, rw.getUnitAttr());
   rw.moveOpBefore(&op, branch.thenBlock(), branch.thenBlock()->begin());
   if (returnsValues) {

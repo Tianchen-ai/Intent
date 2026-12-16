@@ -22,6 +22,8 @@ int64_t indexAxisExtent(mlir::arith::ConstantOp);
 int64_t indexedCarryExtent(mlir::scf::ForOp loop);
 bool injectiveSliceLayout(mlir::func::FuncOp fn, mlir::BlockArgument view,
                           const CallFacts *facts = nullptr);
+bool canFormAtomicUpdates(mlir::scf::ForOp loop, mlir::func::FuncOp fn,
+                          const CallFacts &facts, bool early);
 void planIndexedCarries(mlir::func::FuncOp, const compilerinfra::TargetProfile &);
 void registerIndexedCarries(compilerinfra::Unit &);
 } // namespace intentdsl::block

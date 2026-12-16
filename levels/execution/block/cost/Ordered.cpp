@@ -395,10 +395,13 @@ void orderedCost(Unit &u) {
             double targetCtas = std::min<double>(double(n), sms);
             double activeCtas = std::min<double>(blocks, sms);
             double smUnderutil = targetCtas / std::max<double>(1.0, activeCtas);
+            double sectorPenalty =
+                lanes == 1 ? (32.0 / std::min<double>(32.0, double(w) * 4.0))
+                           : 1.0;
             // Model serial loop latency, concurrent narrow-CTA residency per
             // SM, and SM underutilization when widening owners drops CTAs below
             // SM count.
-            dependency = (loopSteps / 16.0) * smUnderutil *
+            dependency = (loopSteps / 16.0) * smUnderutil * sectorPenalty *
                          (1.0 + independentLoads / span) *
                          (1.0 + std::max(0., live - 6144.) / 2048.);
             e.terms["grouped_read_elements"] = {live, "count"};
@@ -643,17 +646,30 @@ void orderedCost(Unit &u) {
                 continue;
               }
               auto payload = loop->getAttrOfType<mlir::IntegerAttr>("block.carry_payload");
-              if (payload || loop->hasAttr("block.prefix_candidate")) {
+              bool memoryAtomic = loop->hasAttr("block.memory_atomic_strip");
+              if (payload || memoryAtomic || loop->hasAttr("block.prefix_candidate")) {
                 auto ext = intentdsl::block::orderedStaticLoopExtent(loop, fnOp, f);
                 if (ext) {
                   int64_t width = 1;
                   if (w == 1) {
                     width = intentdsl::block::memberStripWidth(loop, *op, *ext, w, ctx.target);
-                    if (payload && caps) {
+                    if (memoryAtomic && caps) {
+                      width = std::min<int64_t>(width,
+                                                std::max<int64_t>(1, caps->histogramPanelWidth));
+                    } else if (payload && caps) {
                       int64_t bins = payload.getInt();
                       int64_t available = std::max<int64_t>(0, caps->residentRegisters - bins);
-                      width = std::min<int64_t>(width,
-                          llvm::bit_floor<uint64_t>(available / (2 * bins)));
+                      if (caps->nativeTileHistogram &&
+                          loop->hasAttr("block.unit_count_carry") &&
+                          !loop->hasAttr("block.prefix_candidate")) {
+                        width = std::min<int64_t>(
+                            width,
+                            std::min<int64_t>(caps->histogramPanelWidth,
+                                              std::max<int64_t>(1, available / 4)));
+                      } else {
+                        width = std::min<int64_t>(
+                            width, llvm::bit_floor<uint64_t>(available / (2 * bins)));
+                      }
                     }
                   }
                   hasPanelBucket = true;

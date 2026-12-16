@@ -397,43 +397,6 @@ struct FormMemberMap : OpConversionPattern<Map> {
 };
 
 template <typename Row>
-struct ColumnSum : OpConversionPattern<typename Row::Dialect_ColumnSum> {
-  using Base = OpConversionPattern<typename Row::Dialect_ColumnSum>;
-  using Base::Base;
-  using OpAdaptor = typename Base::OpAdaptor;
-
-  LogicalResult matchAndRewrite(typename Row::Dialect_ColumnSum op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rw) const override {
-    auto space = op->template getParentOfType<typename Row::OrderedOwnerSpace>();
-    auto src = cast<MemRefType>(adaptor.getSource().getType());
-    if (!space || src.getRank() != 2 || !space.getAxes().empty())
-      return rw.notifyMatchFailure(op, "expected one owner for the column sum");
-    Location loc = op.getLoc();
-    auto width = space->template getAttrOfType<IntegerAttr>(Row::projectionAttr).getInt();
-    auto type = RankedTensorType::get({width}, rw.getI32Type());
-    Value zero = rw.create<arith::ConstantIntOp>(loc, 0, 32);
-    // The source's column axis determines the carry shape, including when
-    // the result is cast before it reaches a store.
-    Value seed = rw.create<typename Row::OrderedLaneSplat>(
-        loc, type, zero, adaptor.getSource(), 1);
-    Value lo = rw.create<arith::ConstantIndexOp>(loc, 0);
-    Value hi = rw.createOrFold<memref::DimOp>(loc, adaptor.getSource(), 0);
-    Value step = rw.create<arith::ConstantIndexOp>(loc, 1);
-    auto loop = rw.create<scf::ForOp>(
-        loc, lo, hi, step, seed,
-        [&](OpBuilder &b, Location loc, Value row, ValueRange args) {
-          Value values = b.create<typename Row::OrderedSliceRead>(
-              loc, type, adaptor.getSource(), ValueRange{row}, 1);
-          Value sum = b.create<arith::AddIOp>(loc, args.front(), values);
-          b.create<scf::YieldOp>(loc, sum);
-        });
-    rw.replaceOpWithNewOp<tensor::CastOp>(op, op.getCounts().getType(),
-                                         loop.getResult(0));
-    return success();
-  }
-};
-
-template <typename Row>
 struct Scan : OpConversionPattern<typename Row::Dialect_ScanSum> {
   using Base = OpConversionPattern<typename Row::Dialect_ScanSum>;
   using Base::Base;

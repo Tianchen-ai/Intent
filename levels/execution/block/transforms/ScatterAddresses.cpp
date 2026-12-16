@@ -143,6 +143,8 @@ SmallVector<memref::StoreOp> distinctStores(scf::ForOp scatter, func::FuncOp fn)
     return {};
   Value init = scatter.getInitArgs().front();
   auto cursor = init.getDefiningOp<kir::OwnerSlice>();
+  if (!cursor)
+    return {};
   int64_t bins = cast<RankedTensorType>(init.getType()).getDimSize(0);
   auto prefix = dyn_cast_or_null<scf::ForOp>(
       previousWriter(cursor, fn, cursor.getOwnerView()));
@@ -178,7 +180,7 @@ SmallVector<memref::StoreOp> distinctStores(scf::ForOp scatter, func::FuncOp fn)
     return {};
   auto seed = countLoop.getInitArgs().front().getDefiningOp<kir::OwnerSlice>();
   auto count = indexedIncrement(countLoop);
-  if (!count || seed.getOwnerView() != counts.getOwnerView() ||
+  if (!count || !seed || seed.getOwnerView() != counts.getOwnerView() ||
       seed.getMemberAxis() != counts.getMemberAxis() ||
       !llvm::equal(seed.getOwnerIndices(), counts.getOwnerIndices()) ||
       cast<RankedTensorType>(countLoop.getResult(0).getType()).getDimSize(0) != bins)
@@ -289,7 +291,7 @@ bool canKeepPrefixInMemory(scf::ForOp loop, Operation &space) {
     return false;
   auto read = initial.getDefiningOp<kir::OwnerSlice>();
   auto write = dyn_cast<kir::OwnerSlice>(*final.getUsers().begin());
-  if (!write || write.getStoredMember() != final ||
+  if (!read || !write || write.getStoredMember() != final ||
       read.getOwnerView() != write.getOwnerView() ||
       read.getMemberAxis() != write.getMemberAxis() ||
       !llvm::equal(read.getOwnerIndices(), write.getOwnerIndices()) ||

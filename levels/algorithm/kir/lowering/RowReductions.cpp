@@ -249,8 +249,8 @@ struct RowProjection {
       }
       return {};
     }
-    if (!iv && dims(domain).size() == 1 && reduction(op, 0) == "add" &&
-        elem.isInteger(32)) {
+    if (!iv && dims(domain).size() == 1 &&
+        reduction(op, 0) == "add" && elem.isInteger(32)) {
       auto *load = op->getOperand(0).getDefiningOp();
       if (!is(load, "kir.view_load") ||
           load->getAttrOfType<StringAttr>("layout") != "aa")
@@ -850,11 +850,13 @@ bool selectRowReductions(func::FuncOp fn, StringRef dialect,
   // the exit has no resident row wide enough for all members.
   if (dialect == "block") {
     auto &loop = trial->front().front();
+    if (!loop.getRegion(0).front().getOps<MemberColumnSum>().empty())
+      return false;
     bool resident = llvm::any_of(loop.getRegion(0).front(), [](Operation &op) {
       if (auto scan = dyn_cast<MemberScan>(op))
         return !scan.getPrefix().hasOneUse() ||
                !isa<MemberWrite>(*scan.getPrefix().getUsers().begin());
-      return isa<MemberColumnSum>(op);
+      return false;
     });
     if (resident) {
       auto slot = (*trial)->getAttrOfType<IntegerAttr>("kir.domain_arg").getInt();

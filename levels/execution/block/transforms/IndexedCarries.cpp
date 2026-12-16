@@ -271,6 +271,7 @@ struct IndexedSlice {
   Value delta;
   unsigned axis;
   int64_t extent;
+  bool unitCounts = false;
 };
 
 std::optional<IndexedSlice> matchIndexedSlice(
@@ -360,8 +361,26 @@ std::optional<IndexedSlice> matchIndexedSlice(
     if (delta == load.getResult())
       return std::nullopt;
   }
+  bool unitCounts = false;
+  if (elem.isInteger(32) && loads.size() == 1 &&
+      loads.front().getResult().hasOneUse()) {
+    Operation *comb = sum ? sum : store.getValue().getDefiningOp();
+    if (comb && comb->getBlock() == store->getBlock() && comb->hasOneUse() &&
+        isReorderableSum(comb, loop) &&
+        llvm::is_contained(comb->getOperands(), loads.front().getResult())) {
+      Value term = comb->getOperand(
+          comb->getOperand(0) == loads.front().getResult() ? 1 : 0);
+      if (matchPattern(term, m_One())) {
+        unitCounts = true;
+      } else if (auto sel = term.getDefiningOp<arith::SelectOp>();
+                 sel && matchPattern(sel.getTrueValue(), m_One()) &&
+                 matchPattern(sel.getFalseValue(), m_Zero())) {
+        unitCounts = true;
+      }
+    }
+  }
   return IndexedSlice{std::move(loads), store, guard, sum, delta, *axis,
-                      *orderedArgDim(fn, &facts, view, *axis)};
+                      *orderedArgDim(fn, &facts, view, *axis), unitCounts};
 }
 
 // Replace a single indexed store with a carried SSA update, keeping the
@@ -376,7 +395,8 @@ struct PromoteIndexedSlice : OpRewritePattern<scf::ForOp> {
     auto lo = panelRange(loop.getLowerBound(), space, facts);
     auto hi = panelRange(loop.getUpperBound(), space, facts);
     if (!lo || !hi || lo->hi >= hi->lo ||
-        loop->hasAttr("block.contribution_width"))
+        loop->hasAttr("block.contribution_width") ||
+        loop->hasAttr("block.memory_atomic_strip"))
       return failure();
     std::optional<IndexedSlice> slice;
     loop.getRegion().walk([&](memref::StoreOp store) {
@@ -385,7 +405,7 @@ struct PromoteIndexedSlice : OpRewritePattern<scf::ForOp> {
     });
     if (!slice)
       return failure();
-    auto &[loads, store, guard, sum, delta, axis, extent] = *slice;
+    auto &[loads, store, guard, sum, delta, axis, extent, unitCounts] = *slice;
     Location loc = store.getLoc();
     Value view = store.getMemRef(), key = store.getIndices()[axis];
     SmallVector<Value> coords(store.getIndices());
@@ -556,12 +576,26 @@ void planIndexedCarries(func::FuncOp fn, const compilerinfra::TargetProfile &pro
   for (auto loop : space.getRegion(0).front().getOps<scf::ForOp>()) {
     if (matchPrefixCarry(loop))
       loop->setAttr("block.prefix_candidate", builder.getUnitAttr());
+    bool hasPrivateAtomics =
+        !loop.getNumResults() && !space.hasAttr("block.atomic_fold_extent") &&
+        loop.getRegion()
+            .walk([](memref::AtomicRMWOp) { return WalkResult::interrupt(); })
+            .wasInterrupted();
+    if (machine->blockAtomicMemoryBins && !machine->nativeTileHistogram &&
+        !loop->hasAttr("block.prefix_candidate") &&
+        (hasPrivateAtomics ||
+         canFormAtomicUpdates(loop, fn, *facts, /*early=*/false))) {
+      loop->setAttr("block.memory_atomic_strip", builder.getUnitAttr());
+      continue;
+    }
     loop.getRegion().walk([&](memref::StoreOp store) {
       auto slice = matchIndexedSlice(loop, store, fn, space, *facts, machine->residentRegisters);
       if (!slice)
         return WalkResult::advance();
       loop->setAttr("block.carry_payload",
                     builder.getI64IntegerAttr(llvm::PowerOf2Ceil(slice->extent)));
+      if (slice->unitCounts)
+        loop->setAttr("block.unit_count_carry", builder.getUnitAttr());
       return WalkResult::interrupt();
     });
   }

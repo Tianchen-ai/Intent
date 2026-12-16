@@ -147,7 +147,7 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
                       : options.getInteger("registers").value_or(0) * 3 / 8,
                   *arch == 90 ? 64 : 0, *arch == 90 ? 2 : 1, 16, true, *warp,
                   /*scatterPanelWidth=*/*arch == 90 ? 32 : 64,
-                  /*histogramPanelWidth=*/residentEl * 2,
+                  /*histogramPanelWidth=*/residentEl * 16,
                   /*minHistogramPanelWidth=*/64,
                   /*sortPanelWidth=*/*warp * *warp, /*minimumMatrixRows=*/16,
                   /*mappedPanelProducts=*/true, /*scalarizeMaskedCAS=*/true,

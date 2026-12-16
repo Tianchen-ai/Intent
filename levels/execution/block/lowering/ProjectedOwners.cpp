@@ -42,7 +42,6 @@ struct IndexedOwners {
   using OwnerWriteOp = kir::OwnerWrite;
   using OrderedLaneSplat = iblock::OrderedLaneSplat;
   using OrderedSliceRead = iblock::OrderedSliceRead;
-  using Dialect_ColumnSum = kir::MemberColumnSum;
   using Dialect_ScanSum = kir::MemberScan;
   using Dialect_PrefixScatter = kir::MemberCompact;
   using Dialect_WriteOffsets = kir::MemberOffsets;
@@ -143,6 +142,148 @@ struct CountKeys : OpConversionPattern<kir::MemberHistogram> {
     return success();
   }
 
+  bool hasExactPartitions(iblock::OrderedOwnerSpace space, Value ownerArg,
+                          int64_t extent, int64_t span) const {
+    if (!space || span <= 0 || extent <= 0 || extent % span != 0 ||
+        space.getAxes().size() != 1 ||
+        space.getBody().front().getNumArguments() != 1 ||
+        ownerArg != space.getBody().front().getArgument(0))
+      return false;
+    int64_t ownerAxis = space.getAxes()[0];
+    auto domShape = facts.shapeOf(space.getViews().front());
+    return domShape && ownerAxis >= 0 &&
+           size_t(ownerAxis) < domShape->size() &&
+           (*domShape)[ownerAxis].getAsInteger() == extent / span;
+  }
+
+  LogicalResult publishAtomicBins(kir::MemberHistogram op, OpAdaptor adaptor,
+                                  int64_t extent, int64_t bins,
+                                  ConversionPatternRewriter &rw) const {
+    if (!op.getCounts().hasOneUse() || op.getSpan() <= 0 ||
+        extent > INT64_MAX - op.getSpan())
+      return failure();
+    auto write = dyn_cast<kir::MemberWrite>(*op.getCounts().getUsers().begin());
+    if (!write || op->getBlock() != write->getBlock() ||
+        write.getValue() != op.getCounts())
+      return failure();
+    for (auto *next = op->getNextNode(); next != write.getOperation();
+         next = next->getNextNode())
+      if (!next || !isPure(next))
+        return failure();
+    auto fn = op->getParentOfType<func::FuncOp>();
+    auto descriptor = [&](Value value) -> const llvm::json::Object * {
+      auto arg = dyn_cast<BlockArgument>(value);
+      if (!arg || arg.getOwner() != &fn.front() ||
+          arg.getArgNumber() >= facts.arguments.size() ||
+          fn.getArgAttr(arg.getArgNumber(), "kir.indexing") ||
+          fn.getArgAttr(arg.getArgNumber(), "kir.source"))
+        return nullptr;
+      return facts.arguments[arg.getArgNumber()].getAsObject();
+    };
+    auto *src = descriptor(adaptor.getSource()), *dst = descriptor(write.getView());
+    auto sourceGroup = src ? src->getInteger("alias_group") : std::nullopt;
+    auto destGroup = dst ? dst->getInteger("alias_group") : std::nullopt;
+    if (!sourceGroup || !destGroup || *sourceGroup < 0 || *destGroup < 0 ||
+        sourceGroup == destGroup)
+      return failure();
+    auto *destShape = dst->getArray("shape");
+    auto *destStrides = dst->getArray("strides");
+    auto dstType = cast<MemRefType>(write.getView().getType());
+    if (!destShape || !destStrides ||
+        destShape->size() != unsigned(dstType.getRank()) ||
+        destStrides->size() != destShape->size())
+      return failure();
+    SmallVector<std::pair<int64_t, int64_t>> dims;
+    for (auto [extVal, strVal] : llvm::zip_equal(*destShape, *destStrides)) {
+      auto e = extVal.getAsInteger(), s = strVal.getAsInteger();
+      if (!e || !s || *e <= 0 || *s < 0)
+        return failure();
+      if (*e > 1)
+        dims.emplace_back(*s, *e);
+    }
+    llvm::sort(dims);
+    __int128 covered = 1;
+    for (auto [s, e] : dims) {
+      if (s < covered)
+        return failure();
+      covered += __int128(s) * (e - 1);
+    }
+    rw.setInsertionPoint(write);
+    Value dimVal = memberLength<IndexedOwners>(rw, write);
+    auto indices = coordinates<IndexedOwners>(write, write.getView(), dimVal);
+    if (failed(indices))
+      return failure();
+    auto memberAxis = llvm::find(*indices, dimVal) - indices->begin();
+    if (memberAxis >= indices->size() ||
+        (*destShape)[memberAxis].getAsInteger() != bins)
+      return failure();
+
+    Location loc = op.getLoc();
+    auto counts = RankedTensorType::get({bins}, rw.getI32Type());
+    Value zero = rw.create<arith::ConstantIntOp>(loc, 0, 32);
+    Value seed = rw.create<iblock::OrderedLaneSplat>(
+        loc, counts, zero, write.getView(), memberAxis);
+    SmallVector<Value> sliceCoords(*indices);
+    sliceCoords.erase(sliceCoords.begin() + memberAxis);
+    rw.create<iblock::OrderedSliceWrite>(
+        write.getLoc(), seed, write.getView(), sliceCoords, memberAxis);
+
+    if (extent > 0) {
+      auto space = write->getParentOfType<iblock::OrderedOwnerSpace>();
+      bool exactPartitions =
+          hasExactPartitions(space, adaptor.getOwner(), extent, op.getSpan());
+      Value lo = rw.create<arith::ConstantIndexOp>(loc, 0);
+      Value span = rw.create<arith::ConstantIndexOp>(loc, op.getSpan());
+      Value step = rw.create<arith::ConstantIndexOp>(loc, 1);
+      Value limit = exactPartitions
+                        ? Value{}
+                        : rw.create<arith::ConstantIndexOp>(loc, extent);
+      Value last = exactPartitions
+                       ? Value{}
+                       : rw.create<arith::ConstantIndexOp>(loc, extent - 1);
+      Value bound = rw.create<arith::ConstantIndexOp>(loc, bins);
+      Value start = rw.create<arith::MulIOp>(loc, adaptor.getOwner(), span);
+      Value members = rw.create<arith::ConstantIndexOp>(
+          loc, std::min<int64_t>(op.getSpan(), extent));
+      Value one = rw.create<arith::ConstantIntOp>(loc, 1, 32);
+      rw.create<scf::ForOp>(
+          loc, lo, members, step, ValueRange{},
+          [&](OpBuilder &b, Location loc, Value member, ValueRange) {
+            Value pos = b.create<arith::AddIOp>(loc, start, member);
+            Value safe =
+                exactPartitions ? pos : b.create<arith::MinSIOp>(loc, pos, last);
+            Value key = b.create<memref::LoadOp>(loc, adaptor.getSource(), safe);
+            if (isa<FloatType>(key.getType())) {
+              if (key.getType().getIntOrFloatBitWidth() < 32)
+                key = b.create<arith::ExtFOp>(loc, b.getF32Type(), key);
+              key = b.create<arith::FPToSIOp>(loc, b.getI32Type(), key);
+            }
+            if (!key.getType().isIndex())
+              key = b.create<arith::IndexCastOp>(loc, b.getIndexType(), key);
+            Value inRange = b.create<arith::CmpIOp>(
+                loc, arith::CmpIPredicate::ult, key, bound);
+            Value active = inRange;
+            if (!exactPartitions) {
+              Value live = b.create<arith::CmpIOp>(
+                  loc, arith::CmpIPredicate::slt, pos, limit);
+              active = b.create<arith::AndIOp>(loc, live, inRange);
+            }
+            b.create<scf::IfOp>(loc, active, [&](OpBuilder &b, Location loc) {
+              SmallVector<Value> binCoords(*indices);
+              binCoords[memberAxis] = key;
+              b.create<memref::AtomicRMWOp>(
+                  loc, b.getI32Type(), arith::AtomicRMWKind::addi, one,
+                  write.getView(), binCoords);
+              b.create<scf::YieldOp>(loc);
+            });
+            b.create<scf::YieldOp>(loc);
+          });
+    }
+    rw.eraseOp(write);
+    rw.eraseOp(op);
+    return success();
+  }
+
   LogicalResult matchAndRewrite(kir::MemberHistogram op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rw) const override {
     auto space = op->getParentOfType<iblock::OrderedOwnerSpace>();
@@ -194,6 +335,9 @@ struct CountKeys : OpConversionPattern<kir::MemberHistogram> {
       rw.replaceOp(op, histogram);
       return success();
     }
+    if (owner.blockAtomicMemoryBins && !owner.nativeTileHistogram &&
+        succeeded(publishAtomicBins(op, adaptor, *extent, bins, rw)))
+      return success();
     auto counts = RankedTensorType::get({bins}, rw.getI32Type());
     auto indices = counts.clone(rw.getIndexType());
     Value zero = rw.create<arith::ConstantIntOp>(loc, 0, 32);
@@ -202,11 +346,17 @@ struct CountKeys : OpConversionPattern<kir::MemberHistogram> {
       rw.replaceOpWithNewOp<tensor::CastOp>(op, op.getCounts().getType(), seed);
       return success();
     }
+    bool exactPartitions =
+        hasExactPartitions(space, adaptor.getOwner(), *extent, op.getSpan());
     Value lo = rw.create<arith::ConstantIndexOp>(loc, 0);
     Value span = rw.create<arith::ConstantIndexOp>(loc, op.getSpan());
     Value step = rw.create<arith::ConstantIndexOp>(loc, 1);
-    Value limit = rw.create<arith::ConstantIndexOp>(loc, *extent);
-    Value last = rw.create<arith::ConstantIndexOp>(loc, *extent - 1);
+    Value limit = exactPartitions
+                      ? Value{}
+                      : rw.create<arith::ConstantIndexOp>(loc, *extent);
+    Value last = exactPartitions
+                     ? Value{}
+                     : rw.create<arith::ConstantIndexOp>(loc, *extent - 1);
     Value start = rw.create<arith::MulIOp>(loc, adaptor.getOwner(), span);
     Value members = rw.create<arith::ConstantIndexOp>(
         loc, std::min<int64_t>(op.getSpan(), *extent));
@@ -217,15 +367,22 @@ struct CountKeys : OpConversionPattern<kir::MemberHistogram> {
         loc, lo, members, step, seed,
         [&](OpBuilder &b, Location loc, Value member, ValueRange args) {
           Value pos = b.create<arith::AddIOp>(loc, start, member);
-          Value safe = b.create<arith::MinSIOp>(loc, pos, last);
+          Value safe =
+              exactPartitions ? pos : b.create<arith::MinSIOp>(loc, pos, last);
           Value key = b.create<memref::LoadOp>(loc, adaptor.getSource(), safe);
-          if (isa<FloatType>(key.getType()))
+          if (isa<FloatType>(key.getType())) {
+            if (key.getType().getIntOrFloatBitWidth() < 32)
+              key = b.create<arith::ExtFOp>(loc, b.getF32Type(), key);
             key = b.create<arith::FPToSIOp>(loc, b.getI32Type(), key);
+          }
           if (!key.getType().isIndex())
             key = b.create<arith::IndexCastOp>(loc, b.getIndexType(), key);
-          Value live = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
-                                              pos, limit);
-          Value delta = b.create<arith::SelectOp>(loc, live, increment, zero);
+          Value delta = increment;
+          if (!exactPartitions) {
+            Value live = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                                 pos, limit);
+            delta = b.create<arith::SelectOp>(loc, live, increment, zero);
+          }
           auto splat = [&](Value value, RankedTensorType type) -> Value {
             return b.create<iblock::OrderedLaneSplat>(loc, type, value, view, 1);
           };
@@ -350,7 +507,7 @@ void registerProjectedOwners(Unit &unit, DialectGate &gate) {
                      Gather<IndexedOwners>, ReserveTicket<IndexedOwners>,
                      ScatterUnique<IndexedOwners>, FormMemberMap<kir::Map>,
                      ReadOwner<IndexedOwners>, WriteOwner<IndexedOwners>,
-                     ColumnSum<IndexedOwners>, Scan<IndexedOwners>,
+                     Scan<IndexedOwners>,
                      Uniform<IndexedOwners>, Welford<IndexedOwners>,
                      SummaryField<IndexedOwners>, Fold<kir::MemberSum, Add>,
                      Fold<kir::MemberMaxNum, MaxNum, true>>(

@@ -493,7 +493,7 @@ struct OwnerGuard : ValuePattern<scf::IfOp> {
     auto result = convertEffect(c, *effect, operands, adaptor.getCondition(), rw);
     if (failed(result))
       return failure();
-    if (*result)
+    if (op.getNumResults() != 0 && *result)
       rw.replaceOp(op, *result);
     else
       rw.eraseOp(op);
