@@ -37,6 +37,21 @@ static std::optional<int64_t> memberOffset(Value v, scf::ForOp loop) {
   return offset;
 }
 
+static std::optional<std::pair<unsigned, int64_t>>
+findMemberAxis(ValueRange indices, scf::ForOp loop) {
+  std::optional<std::pair<unsigned, int64_t>> found;
+  for (auto [ax, idx] : llvm::enumerate(indices)) {
+    if (auto off = memberOffset(idx, loop)) {
+      if (found)
+        return std::nullopt;
+      found = {static_cast<unsigned>(ax), *off};
+    } else if (!loop.isDefinedOutsideOfLoop(idx)) {
+      return std::nullopt;
+    }
+  }
+  return found;
+}
+
 static bool hasUniformPhiloxKey(iblock::PhiloxUniform op, func::FuncOp fn) {
   Value key = op.getKey();
   auto arg = dyn_cast<BlockArgument>(key);
@@ -114,12 +129,12 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
         if (!top)
           return false;
         auto arg = dyn_cast<BlockArgument>(st.getMemRef());
-        if (!arg || arg.getOwner() != &fn.front() || st.getIndices().empty() ||
-            !memberOffset(st.getIndices().back(), loop))
+        if (!arg || arg.getOwner() != &fn.front() || st.getIndices().empty())
           return false;
-        for (Value idx : st.getIndices().drop_back())
-          if (!loop.isDefinedOutsideOfLoop(idx))
-            return false;
+        auto member = findMemberAxis(st.getIndices(), loop);
+        if (!member || (member->first + 1 != st.getIndices().size() &&
+                        !injectiveSliceLayout(fn, arg, facts)))
+          return false;
         stores.push_back(st);
         continue;
       }
@@ -198,24 +213,33 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
       if (*sg == *og && stores[i].getIndices() != stores[j].getIndices()) {
         if (stores[i].getMemRef() != stores[j].getMemRef())
           return false;
-        auto first = stores[i].getIndices().drop_back();
-        auto second = stores[j].getIndices().drop_back();
-        if (first != second) {
+        auto firstMember = *findMemberAxis(stores[i].getIndices(), loop);
+        auto secondMember = *findMemberAxis(stores[j].getIndices(), loop);
+        if (firstMember.first != secondMember.first)
+          return false;
+        unsigned ax = firstMember.first;
+        bool sameFixed = true, distinctConst = false;
+        for (unsigned k = 0; k < stores[i].getIndices().size(); ++k) {
+          if (k == ax)
+            continue;
+          Value a = stores[i].getIndices()[k], b = stores[j].getIndices()[k];
+          if (a != b) {
+            sameFixed = false;
+            auto x = getConstantIntValue(a), y = getConstantIntValue(b);
+            if (x && y && *x != *y)
+              distinctConst = true;
+          }
+        }
+        if (!sameFixed) {
           // Separate fixed coordinates of an injective view cannot overlap,
           // regardless of which member of each slice is being stored.
           auto view = cast<BlockArgument>(stores[i].getMemRef());
-          bool distinct = llvm::any_of(llvm::zip_equal(first, second), [](auto pair) {
-            auto [a, b] = pair;
-            auto x = getConstantIntValue(a), y = getConstantIntValue(b);
-            return x && y && *x != *y;
-          });
-          if (!distinct || !injectiveSliceLayout(fn, view, facts))
+          if (!distinctConst || !injectiveSliceLayout(fn, view, facts))
             return false;
           continue;
         }
         auto n = getConstantIntValue(loop.getUpperBound());
-        int64_t a = *memberOffset(stores[i].getIndices().back(), loop);
-        int64_t d = *memberOffset(stores[j].getIndices().back(), loop);
+        int64_t a = firstMember.second, d = secondMember.second;
         if (!n || std::max(a, d) - std::min(a, d) < *n)
           return false;
       } else if (*sg == *og && stores[i].getMemRef() != stores[j].getMemRef())
@@ -233,17 +257,20 @@ static bool independentMap(func::FuncOp fn, Operation &space, int64_t rows,
           // A map may read several disjoint slices before publishing each
           // one in place. Normalize iv+0, but keep the read-before-write
           // check for the same physical lane.
-          if (write.drop_back() != read.drop_back())
+          auto writeMember = *findMemberAxis(write, loop);
+          auto readMember = findMemberAxis(read, loop);
+          if (!readMember || writeMember.first != readMember->first)
             return false;
-          auto input = memberOffset(read.back(), loop);
-          auto output = memberOffset(write.back(), loop);
+          for (unsigned k = 0; k < write.size(); ++k)
+            if (k != writeMember.first && write[k] != read[k])
+              return false;
           auto size = getConstantIntValue(loop.getUpperBound());
-          if (!input || !output || !size ||
+          if (!size ||
               !injectiveSliceLayout(fn, cast<BlockArgument>(ld.getMemRef()), facts))
             return false;
-          if (std::abs(*input - *output) >= *size)
+          if (std::abs(readMember->second - writeMember.second) >= *size)
             continue;
-          if (*input != *output)
+          if (readMember->second != writeMember.second)
             return false;
         }
         Operation *readSite = loop.getBody()->findAncestorOpInBlock(*ld);
@@ -534,6 +561,113 @@ static StringRef prefixStrategy(IndexedPrefix strategy) {
   llvm_unreachable("unknown indexed prefix strategy");
 }
 
+std::optional<TransposedMapInfo>
+transposedMapInfo(Operation &space, const compilerinfra::TargetProfile &p) {
+  auto *machine = p.services.get<OwnerMachine>();
+  auto *facts = p.services.get<CallFacts>();
+  if (!machine || machine->parallelMembers <= 1 ||
+      space.getNumRegions() != 1 || !space.getRegion(0).hasOneBlock())
+    return std::nullopt;
+  auto &body = space.getRegion(0).front();
+  auto loops = body.getOps<scf::ForOp>();
+  if (!llvm::hasSingleElement(loops))
+    return std::nullopt;
+  auto loop = *loops.begin();
+  if (loop.getNumResults() != 0 ||
+      llvm::any_of(body.without_terminator(), [&](Operation &op) {
+        return &op != loop && !isa<memref::DimOp>(op) && !isMemoryEffectFree(&op);
+      }) ||
+      loop->walk([](memref::AtomicRMWOp) { return WalkResult::interrupt(); })
+          .wasInterrupted())
+    return std::nullopt;
+  auto fn = space.getParentOfType<func::FuncOp>();
+  auto extent = orderedStaticLoopExtent(loop, fn, facts);
+  if (!extent || *extent <= 1 || !independentMap(fn, space, 2, loop, facts))
+    return std::nullopt;
+  auto dependsOnOwner = [&](Value idx) -> bool {
+    if (!loop.isDefinedOutsideOfLoop(idx))
+      return false;
+    SmallVector<Value, 8> pending{idx};
+    DenseSet<Value> seen;
+    while (!pending.empty()) {
+      Value cur = pending.pop_back_val();
+      if (!seen.insert(cur).second)
+        continue;
+      if (auto barg = dyn_cast<BlockArgument>(cur); barg && barg.getOwner() == &body)
+        return true;
+      if (Operation *def = cur.getDefiningOp();
+          def && space.getRegion(0).isAncestor(def->getParentRegion()))
+        llvm::append_range(pending, def->getOperands());
+    }
+    return false;
+  };
+  auto getStride = [&](BlockArgument view, unsigned ax) -> std::optional<int64_t> {
+    if (auto attr = fn.getArgAttrOfType<DenseI64ArrayAttr>(view.getArgNumber(),
+                                                           "block.strides");
+        attr && ax < attr.size())
+      return std::abs(attr[ax]);
+    if (facts) {
+      auto s = facts->axisStride(&space, view.getArgNumber(), ax);
+      if (s)
+        return std::abs(*s);
+      llvm::consumeError(s.takeError());
+    }
+    return std::nullopt;
+  };
+  bool hasTransposed = false;
+  double bytesPerPoint = 0.0;
+  double minElemBytes = 0.0;
+  auto inspectAccess = [&](Value memrefVal, ValueRange indices) {
+    auto view = dyn_cast<BlockArgument>(memrefVal);
+    if (!view || view.getOwner() != &fn.front())
+      return;
+    Type elemTy = getElementTypeOrSelf(memrefVal.getType());
+    if (elemTy.isInteger(1) || !elemTy.isIntOrFloat())
+      return;
+    double elemBytes = std::max<double>(
+        1.0, llvm::divideCeil(elemTy.getIntOrFloatBitWidth(), 8u));
+    bytesPerPoint += elemBytes;
+    minElemBytes = minElemBytes > 0.0 ? std::min(minElemBytes, elemBytes) : elemBytes;
+    int64_t minOwnerStride = INT64_MAX, minMemberStride = INT64_MAX;
+    bool hasOwner = false, hasMember = false;
+    for (auto [ax, idx] : llvm::enumerate(indices)) {
+      auto st = getStride(view, static_cast<unsigned>(ax));
+      if (!st || *st <= 0)
+        continue;
+      if (memberOffset(idx, loop)) {
+        hasMember = true;
+        minMemberStride = std::min(minMemberStride, *st);
+      } else if (dependsOnOwner(idx)) {
+        hasOwner = true;
+        minOwnerStride = std::min(minOwnerStride, *st);
+      }
+    }
+    if (hasOwner && hasMember && minOwnerStride < minMemberStride)
+      hasTransposed = true;
+  };
+  loop.walk([&](Operation *inst) {
+    if (auto ld = dyn_cast<memref::LoadOp>(inst))
+      inspectAccess(ld.getMemRef(), ld.getIndices());
+    else if (auto st = dyn_cast<memref::StoreOp>(inst))
+      inspectAccess(st.getMemRef(), st.getIndices());
+  });
+  if (!hasTransposed || minElemBytes <= 0.0)
+    return std::nullopt;
+  return TransposedMapInfo{*extent, bytesPerPoint, minElemBytes};
+}
+
+bool validTiledMapChoice(Operation &space,
+                         const compilerinfra::TargetProfile &p, int64_t rows,
+                         int64_t stripWidth) {
+  auto info = transposedMapInfo(space, p);
+  if (!info)
+    return false;
+  return rows >= 8 && rows <= 64 && llvm::isPowerOf2_64(rows) &&
+         stripWidth >= 16 && stripWidth <= 64 &&
+         llvm::isPowerOf2_64(stripWidth) && rows * stripWidth <= 4096 &&
+         stripWidth <= std::max<int64_t>(16, llvm::PowerOf2Ceil(info->extent));
+}
+
 std::optional<MemberStrip>
 classifyMemberStrip(func::FuncOp fn, Operation &space, int64_t rows,
                     scf::ForOp loop, const compilerinfra::TargetProfile &p,
@@ -554,6 +688,8 @@ classifyMemberStrip(func::FuncOp fn, Operation &space, int64_t rows,
   if (!loop.getNumResults()) {
     if (!independentMap(fn, space, rows, loop, facts))
       return std::nullopt;
+    if (auto mapStrip = space.getAttrOfType<IntegerAttr>("block.map_strip"))
+      return MemberStrip{mapStrip.getInt(), false};
     auto budget = space.getAttrOfType<IntegerAttr>("block.token_span");
     auto extent = space.getAttrOfType<IntegerAttr>("block.row_projection");
     if (!budget && extent && getConstantIntValue(loop.getUpperBound()) ==

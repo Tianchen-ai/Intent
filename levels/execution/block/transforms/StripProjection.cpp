@@ -302,13 +302,97 @@ std::optional<Fragment> projectMemberAccess(StripProjection &s, Op op,
     else if (axis == Axis::Owner)
       axis = Axis::Scalar;
   }
+  constexpr bool isStore = std::is_same_v<Op, memref::StoreOp>;
+  if (!s.base && !s.singleOwner && !s.memberPayload && axis == Axis::Both &&
+      s.t.rows > 1 && s.width > 1 &&
+      (!condition || s.get(condition).axis != Axis::Both)) {
+    Type elemTy = getElementTypeOrSelf(op.getMemRef().getType());
+    auto viewArg = dyn_cast<BlockArgument>(op.getMemRef());
+    auto strides =
+        viewArg && viewArg.getOwner() == &s.t.fn.front()
+            ? s.t.fn.getArgAttrOfType<DenseI64ArrayAttr>(
+                  viewArg.getArgNumber(), "block.strides")
+            : DenseI64ArrayAttr{};
+    if (!elemTy.isInteger(1) && strides &&
+        strides.size() == op.getIndices().size() &&
+        !llvm::any_of(op.getIndices(),
+                      [&](Value v) { return s.get(v).axis == Axis::Both; })) {
+      int64_t minOwnerStride = INT64_MAX, minMemberStride = INT64_MAX;
+      bool hasOwner = false, hasMember = false;
+      for (auto [i, v] : llvm::enumerate(op.getIndices())) {
+        Axis a = s.get(v).axis;
+        int64_t st = std::abs(strides[i]);
+        if (a == Axis::Owner) {
+          hasOwner = true;
+          if (st > 0)
+            minOwnerStride = std::min(minOwnerStride, st);
+        } else if (a == Axis::Member) {
+          hasMember = true;
+          if (st > 0)
+            minMemberStride = std::min(minMemberStride, st);
+        }
+      }
+      if (hasOwner && hasMember && minOwnerStride < minMemberStride) {
+        SmallVector<Value> coords;
+        SmallVector<int64_t> projection;
+        for (Value v : op.getIndices()) {
+          Fragment x = s.get(v);
+          coords.push_back(s.t.widen(x.value));
+          projection.push_back(x.axis == Axis::Scalar   ? -1
+                               : x.axis == Axis::Member ? 0
+                                                        : 1);
+        }
+        Value addr = s.t.address(op.getMemRef(), coords, projection);
+        bool allActive =
+            s.t.exactOwners && s.active == s.t.active && !s.inside;
+        Value valid;
+        if (condition || !(allActive || (!isStore && s.full))) {
+          Type maskTy = s.t.shaped({s.width, s.t.rows}, s.t.b.getI1Type());
+          Value owners = s.active;
+          Value members = s.inside;
+          if (condition) {
+            Fragment pred = s.get(condition);
+            if (pred.axis == Axis::Owner)
+              owners = intersectOwnerMasks(s.t.b, s.t.loc, owners, pred.value);
+            else if (pred.axis == Axis::Member)
+              members = members ? intersectOwnerMasks(s.t.b, s.t.loc, members,
+                                                      pred.value)
+                                : pred.value;
+            else
+              owners = intersectOwnerMasks(
+                  s.t.b, s.t.loc, owners,
+                  s.t.like(pred.value, owners.getType()));
+          }
+          valid = s.t.like(owners, maskTy, /*axis=*/1);
+          if (members)
+            valid = s.t.b.create<arith::AndIOp>(
+                s.t.loc, valid, s.t.like(members, maskTy, /*axis=*/0));
+        }
+        if constexpr (isStore) {
+          Value val = s.expand(s.get(op.getValue()), Axis::Both);
+          Type transTy = s.t.shaped({s.width, s.t.rows},
+                                    getElementTypeOrSelf(val.getType()));
+          Value transVal =
+              s.t.b.create<iblock::MatrixTranspose>(s.t.loc, transTy, val);
+          s.t.write(op.getMemRef(), addr, transVal, valid);
+          return std::nullopt;
+        } else {
+          Value readVal = s.t.read(op.getMemRef(), addr, valid);
+          Type destTy = s.t.shaped({s.t.rows, s.width},
+                                   getElementTypeOrSelf(readVal.getType()));
+          Value transVal =
+              s.t.b.create<iblock::MatrixTranspose>(s.t.loc, destTy, readVal);
+          return Fragment{transVal, Axis::Both};
+        }
+      }
+    }
+  }
   bool flat = false;
   Value addr = s.address(op.getMemRef(), op.getIndices(), axis, flat);
   bool allActive = s.memberPayload && s.t.exactOwners &&
                    s.active == s.t.active && !s.inside && !s.base;
   if (!flat && (condition || std::is_same_v<Op, memref::StoreOp>))
     addr = s.t.broadcast(addr, s.type(axis, s.t.b.getI64Type()), condition ? 0 : 1);
-  constexpr bool isStore = std::is_same_v<Op, memref::StoreOp>;
   Value valid = condition ? s.mask(axis, condition)
                           : allActive || (!isStore && s.full) ? Value()
                                                               : s.mask(axis);

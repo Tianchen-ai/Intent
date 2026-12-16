@@ -64,9 +64,11 @@ verifyTileProgram(func::FuncOp fn, const TargetProfile &profile,
        owners = sp.getAttrOfType<IntegerAttr>("block.owners");
   if (mode == "owners") {
     auto fs = sp.getAttrOfType<IntegerAttr>("block.fold_split");
+    auto ms = sp.getAttrOfType<IntegerAttr>("block.map_strip");
     if (!rows || rows.getInt() < 1 || !owners ||
         owners.getInt() != ownerCount(&sp, *facts) ||
-        (fs && (fs.getInt() < 2 || !llvm::isPowerOf2_64(fs.getInt()))))
+        (ms && (ms.getInt() < 16 || !llvm::isPowerOf2_64(ms.getInt()))) ||
+        (fs && (fs.getInt() < 2 || (!ms && !llvm::isPowerOf2_64(fs.getInt())))))
       return sp.emitError("invalid owner grid");
   } else if (mode == "value_bounds") {
     auto layout = sp.getAttrOfType<DenseI64ArrayAttr>("block.value_bounds");

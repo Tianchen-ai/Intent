@@ -129,25 +129,37 @@ FailureOr<SmallVector<Value>> OwnerTiles::projectMemberPoints(
     limit = reduce(limit, "max", 0);
   Value begin = widen(s.capture(source.getLowerBound()));
   auto split = space.getAttrOfType<IntegerAttr>("block.fold_split");
-  if (split) {
+  bool tiledMap = space.hasAttr("block.map_strip");
+  Value panelOffset;
+  if (tiledMap) {
+    panelOffset = split ? b.create<arith::MulIOp>(loc, pid(1), integer(width))
+                        : begin;
+  } else if (split) {
     int64_t extent = atomicFoldExtent(&space);
     int64_t span = llvm::divideCeil(extent, split.getInt() * width) * width;
     begin = b.create<arith::MulIOp>(loc, pid(1), integer(span));
     Value end = b.create<arith::AddIOp>(loc, begin, integer(span));
     limit = b.create<arith::MinSIOp>(loc, limit, end);
   }
-  auto [strip, domain] = s.createRange(source, begin, limit);
+  auto [strip, domain] =
+      tiledMap ? s.createRange(source, integer(0), integer(width))
+               : s.createRange(source, begin, limit);
   for (StringRef attr : {"kir.reassociate", "block.online_normalization"})
     if (auto value = source->getAttr(attr); value &&
         space.hasAttr("block.row_projection"))
       strip->setAttr(attr, value);
   memberStrips.push_back(strip);
   s.memberAnchor = strip;
-  Value indices = stepped(domain.getLowerBound(), width);
+  Value stripBase = tiledMap ? Value(b.create<arith::AddIOp>(
+                                   loc, panelOffset, domain.getLowerBound()))
+                             : domain.getLowerBound();
+  Value indices = stepped(stripBase, width);
   auto lo = getConstantIntValue(source.getLowerBound());
   auto hi = getConstantIntValue(source.getUpperBound());
-  bool full = (s.reduction || indexedMap || space.hasAttr("block.row_projection")) &&
+  bool full = (s.reduction || indexedMap || tiledMap ||
+               space.hasAttr("block.row_projection")) &&
               lo && hi && *lo >= 0 && *hi >= *lo &&
+              (!tiledMap || *lo == 0) &&
               (*hi - *lo) % width == 0;
   Value inside;
   if (!full || extreme)

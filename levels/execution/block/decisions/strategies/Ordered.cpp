@@ -61,6 +61,15 @@ static bool validSplitRhsChoice(Operation *o, const TargetProfile &p,
          validSplitMappedTile(*o, p, w.getInt(), h.getInt(), sp.getInt(),
                               sk.getInt());
 }
+static bool legalWidth(IntegerAttr width, int64_t owners, int64_t maxW);
+static bool validTiledMapChoiceAttr(Operation *o, const TargetProfile &p,
+                                    OwnerChoiceAttr d, int64_t owners) {
+  if (!d || d.getMode() != OwnerMode::TiledMap)
+    return false;
+  auto w = d.getWidth(), sp = d.getSpan();
+  return w && sp && owners >= 0 && legalWidth(w, owners, 64) &&
+         validTiledMapChoice(*o, p, w.getInt(), sp.getInt());
+}
 static bool isLargeScalarOwnerSpace(Operation *space, const TargetProfile &p,
                                     int64_t owners) {
   auto caps = p.services.get<OwnerMachine>();
@@ -339,14 +348,17 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
   auto choice = space.getAttrOfType<OwnerChoiceAttr>("block.owner_choice");
   if (phase == "formed")
     return success(!tile && !choice && !space.hasAttr("block.fold_split") &&
+                   !space.hasAttr("block.map_strip") &&
                    !space.hasAttr("block.column_fold"));
   int64_t maxDirectWidth =
       directWidth(&space, p, owners);
   if (phase == "decided")
     return success(
         !tile && choice && !space.hasAttr("block.fold_split") &&
+        !space.hasAttr("block.map_strip") &&
         !space.hasAttr("block.column_fold") &&
         (validSplitRhsChoice(&space, p, choice) ||
+         validTiledMapChoiceAttr(&space, p, choice, owners) ||
          (legalWidth(choice.getWidth(), owners,
                      choice.getMode() == OwnerMode::Direct
                          ? maxDirectWidth
@@ -374,9 +386,20 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
              choice.getPrefetch().getInt() == 16) &&
             canGroupReads(&space, p,
                           choice.getPrefetch().getInt()))))));
-  if (auto fs = space.getAttrOfType<IntegerAttr>("block.fold_split"))
+  if (auto ms = space.getAttrOfType<IntegerAttr>("block.map_strip")) {
+    auto info = transposedMapInfo(space, p);
+    if (!tile || !info || !legalWidth(tile, owners, 64) ||
+        !validTiledMapChoice(space, p, tile.getInt(), ms.getInt()))
+      return space.emitError("invalid tiled owner map");
+    int64_t expectedSplit = llvm::divideCeil(info->extent, ms.getInt());
+    auto fs = space.getAttrOfType<IntegerAttr>("block.fold_split");
+    if ((expectedSplit >= 2) != bool(fs) ||
+        (fs && fs.getInt() != expectedSplit))
+      return space.emitError("invalid tiled owner map split");
+  } else if (auto fs = space.getAttrOfType<IntegerAttr>("block.fold_split")) {
     if (!tile || !canSplitAtomicFold(&space, fs.getInt()))
       return space.emitError("invalid associative scatter fold split");
+  }
   if (choice || !legalWidth(tile, owners, maxDirectWidth) ||
       space.getAttr("block.owners") !=
           Builder(fn.getContext()).getI64IntegerAttr(owners))
@@ -525,7 +548,8 @@ void registerOrdered(Unit &u) {
     auto count = block::ownerCount(o, *p.services.get<CallFacts>());
     auto d = dyn_cast<OwnerChoiceAttr>(a);
     if (block::validColumnChoice(o, p, d) ||
-        block::validSplitRhsChoice(o, p, d))
+        block::validSplitRhsChoice(o, p, d) ||
+        block::validTiledMapChoiceAttr(o, p, d, count))
       return llvm::Error::success();
     if (d && d.getMode() == OwnerMode::MatrixFold) {
       auto w = d.getWidth(), s = d.getSpan(),
@@ -633,6 +657,17 @@ void registerOrdered(Unit &u) {
         return llvm::Error::success();
       return llvm::createStringError("invalid scatter fold candidate");
     }
+    if (d.getMode() == OwnerMode::TiledMap) {
+      auto span = d.getSpan();
+      auto count = block::ownerCount(op, *profile.services.get<CallFacts>());
+      if (block::validTiledMapChoiceAttr(op, profile, d, count) &&
+          c.topology == "tiled-owner-map" &&
+          c.id == "tiled-" + std::to_string(w.getInt()) + "x" +
+                      std::to_string(span.getInt()) &&
+          c.preconditions == std::vector<std::string>{"disjoint-owners"})
+        return llvm::Error::success();
+      return llvm::createStringError("invalid tiled map candidate");
+    }
     bool forward = d.getMode() == OwnerMode::Forward;
     bool shared = d.getMode() == OwnerMode::Shared;
     auto fetch = d.getPrefetch();
@@ -675,6 +710,25 @@ void registerOrdered(Unit &u) {
                  d,
                  {"disjoint-owners", "reassociable-fold"}});
           }
+    }
+    if (auto mapInfo = block::transposedMapInfo(*o, p)) {
+      for (int64_t rows : {8, 16, 32, 64}) {
+        auto a = b.getI64IntegerAttr(rows);
+        if (!block::legalWidth(a, count, 64))
+          continue;
+        for (int64_t stripW : {16, 32, 64}) {
+          if (!block::validTiledMapChoice(*o, p, rows, stripW))
+            continue;
+          auto d =
+              OwnerChoiceAttr::get(b.getContext(), OwnerMode::TiledMap, a, {},
+                                   {}, b.getI64IntegerAttr(stripW), {}, {});
+          cs.push_back(
+              {"tiled-" + std::to_string(rows) + "x" + std::to_string(stripW),
+               "tiled-owner-map",
+               d,
+               {"disjoint-owners"}});
+        }
+      }
     }
     int64_t maxDirectW =
         block::directWidth(o, p, count);
@@ -824,12 +878,24 @@ void registerOrdered(Unit &u) {
       });
       llvm::SmallSet<StringRef, 8> seen;
       SmallVector<Attribute> configs;
-      for (const auto &row : rows->rows)
-        if (row.rows == 1 && widths.contains(row.width) &&
-            seen.insert(row.payload).second)
+      bool tiledMap = d.getMode() == OwnerMode::TiledMap;
+      for (const auto &row : rows->rows) {
+        bool match =
+            tiledMap ? (row.rows == d.getWidth().getInt() &&
+                        row.width == d.getSpan().getInt())
+                     : (row.rows == 1 && widths.contains(row.width));
+        if (match && seen.insert(row.payload).second)
           configs.push_back(b.getStringAttr(row.payload));
+      }
       if (!configs.empty())
         fn->setAttr("block.owner_native_options", b.getArrayAttr(configs));
+    }
+    if (d.getMode() == OwnerMode::TiledMap) {
+      auto info = block::transposedMapInfo(*o, p);
+      o->setAttr("block.map_strip", d.getSpan());
+      int64_t split = llvm::divideCeil(info->extent, d.getSpan().getInt());
+      if (split >= 2)
+        o->setAttr("block.fold_split", b.getI64IntegerAttr(split));
     }
     if (d.getMode() == OwnerMode::SplitColumn) {
       auto plan = block::columnFold(*o, *f);

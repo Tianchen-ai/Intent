@@ -194,10 +194,14 @@ mlir::LogicalResult intentdsl::iblock::OwnerChoiceAttr::verify(
     mlir::IntegerAttr span, mlir::IntegerAttr split, mlir::IntegerAttr prefetch) {
   if (!symbolizeOwnerMode(static_cast<uint32_t>(mode)))
     return emitError() << "invalid block owner mode";
-  if (!width || bool(height) != (mode == OwnerMode::SplitColumn) ||
+  if (!width ||
+      bool(height) !=
+          (mode == OwnerMode::SplitColumn || mode == OwnerMode::SplitRhs) ||
       bool(axis) != (mode == OwnerMode::MatrixFold || mode == OwnerMode::Shared) ||
-      bool(span) != (mode == OwnerMode::MatrixFold || mode == OwnerMode::Token) ||
-      bool(split) != (mode == OwnerMode::ScatterFold) ||
+      bool(span) != (mode == OwnerMode::MatrixFold || mode == OwnerMode::Token ||
+                     mode == OwnerMode::SplitRhs || mode == OwnerMode::TiledMap) ||
+      bool(split) !=
+          (mode == OwnerMode::ScatterFold || mode == OwnerMode::SplitRhs) ||
       bool(prefetch) != (mode == OwnerMode::Prefetch))
     return emitError() << "owner choice fields do not match its mode";
   for (auto field : {width, height, axis, span, split, prefetch})

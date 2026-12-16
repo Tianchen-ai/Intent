@@ -488,6 +488,54 @@ void orderedCost(Unit &u) {
           }
           double waveSetup = 0;
           auto memory = choice.getMode();
+          auto mapInfo =
+              intentdsl::block::transposedMapInfo(*op, ctx.target);
+          if (mapInfo &&
+              (memory == OwnerMode::TiledMap || memory == OwnerMode::Direct)) {
+            int64_t warpW =
+                caps && caps->warpSize > 0 ? caps->warpSize : 32;
+            int64_t stripW =
+                memory == OwnerMode::TiledMap
+                    ? choice.getSpan().getInt()
+                    : std::max<int64_t>(16, 512 / std::max<int64_t>(1, w));
+            int64_t split =
+                memory == OwnerMode::TiledMap
+                    ? llvm::divideCeil(mapInfo->extent, stripW)
+                    : 1;
+            double totalBlocks = blocks * double(split);
+            double serialSteps =
+                memory == OwnerMode::TiledMap
+                    ? 1.0
+                    : std::ceil(double(mapInfo->extent) / double(stripW));
+            double sms = std::max<double>(1.0, f->participants);
+            double tileElems = double(w) * double(stripW);
+            double residentPerSm = std::clamp(
+                std::floor(2048.0 / std::max(128.0, tileElems)), 1.0, 4.0);
+            double concurrentBlocks = std::max(1.0, sms * residentPerSm);
+            waves = std::ceil(totalBlocks / concurrentBlocks);
+            issueGroups =
+                std::ceil(tileElems / std::max<double>(1, issue));
+            e.terms["independent_blocks"] = {totalBlocks, "count"};
+            e.terms["issue_waves"] = {waves, "count"};
+            e.terms["member_issue_groups"] = {issueGroups, "count"};
+            double activeSms = std::min(totalBlocks, sms);
+            double ownerSector =
+                32.0 / std::min(32.0, double(w) * mapInfo->minElemBytes);
+            double memberSector =
+                32.0 / std::min(32.0, double(stripW) * mapInfo->minElemBytes);
+            double warpCoalesce = std::pow(
+                std::max(1.0, double(warpW) / double(w)) *
+                    std::max(1.0, double(warpW) / double(stripW)),
+                1.25);
+            dependency = (totalBlocks * serialSteps /
+                          std::max(1.0, waves * activeSms)) *
+                         warpCoalesce;
+            waveSetup = 0.2 * waves;
+            readCost = double(n) * double(mapInfo->extent) *
+                       mapInfo->bytesPerPoint * 0.5 *
+                       (ownerSector + memberSector);
+            panelBytes = 0;
+          }
           int64_t foldExtent = intentdsl::block::atomicFoldExtent(op);
           if (memory == OwnerMode::ScatterFold || (foldExtent && memory == OwnerMode::Direct)) {
             auto splitAttr = choice.getSplit();
@@ -517,7 +565,7 @@ void orderedCost(Unit &u) {
             readCost += atomicBytes;
             panelBytes = 0;
           }
-          if (!span && choice.getMode() == OwnerMode::Direct) {
+          if (!mapInfo && !span && choice.getMode() == OwnerMode::Direct) {
             auto fnOp = op->getParentOfType<mlir::func::FuncOp>();
             if (auto width = intentdsl::block::projectedRowStripWidth(*op, w, ctx.target);
                 width && *width) {
@@ -728,7 +776,9 @@ void orderedCost(Unit &u) {
                 }
               }
               if (lanes == 1 && carryLanes == 1 &&
-                  loop.getNumRegionIterArgs() == 0) {
+                  loop.getNumRegionIterArgs() == 0 &&
+                  !intentdsl::block::classifyMemberStrip(
+                      fnOp, *op, w, loop, ctx.target, f)) {
                 bool hasIndirectStore = false;
                 loop.walk([&](mlir::memref::StoreOp st) {
                   if (st->getParentOfType<mlir::scf::ForOp>() == loop &&

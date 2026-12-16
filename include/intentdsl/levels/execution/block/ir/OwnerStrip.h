@@ -42,6 +42,17 @@ int64_t memberStripWidth(mlir::scf::ForOp, mlir::Operation &space,
 bool coversPrefixWithOneStrip(mlir::scf::ForOp, mlir::Operation &space,
                              const compilerinfra::TargetProfile &);
 bool preferMemberCountStrip(mlir::scf::ForOp, const OwnerMachine &);
+struct TransposedMapInfo {
+  int64_t extent;
+  double bytesPerPoint;
+  double minElemBytes;
+};
+std::optional<TransposedMapInfo>
+transposedMapInfo(mlir::Operation &space,
+                  const compilerinfra::TargetProfile &p);
+bool validTiledMapChoice(mlir::Operation &space,
+                         const compilerinfra::TargetProfile &p, int64_t rows,
+                         int64_t stripWidth);
 // Absent for domains without a projected row fold or bounded moments.
 std::optional<int64_t> projectedRowFoldExtent(mlir::Operation &space);
 // Zero means the target
