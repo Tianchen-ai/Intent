@@ -407,7 +407,7 @@ TerminalPrinter tritonPrinter() {
   printer.forbidCodeStringAttrs = true;
   printer.allowEnumStringAttr(
       "triton_src.tile_program", "calling_convention",
-      {"matrix", "owners", "column_partials", "value_bounds"});
+      {"matrix", "owners", "column_partials", "value_bounds", "split_dequant"});
   printer.allowEnumStringAttr("triton_src.tile_reduce", "algebra",
                               {"sum", "max", "min"});
   for (StringRef op : {"triton_src.tile_atomic_fetch_add",

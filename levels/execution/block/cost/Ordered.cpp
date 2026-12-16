@@ -694,6 +694,110 @@ void orderedCost(Unit &u) {
             waveSetup = waves;
           }
           if (ctx.target.name == "triton" || ctx.target.name == "cutile") {
+            if (auto splitInfo =
+                    intentdsl::block::splitMappedProductInfo(*op, ctx.target)) {
+              auto mt =
+                  ctx.target.services.get<intentdsl::block::MatrixTarget>();
+              auto bw = intentdsl::quantity(ctx, "read_1", "B/ns"),
+                   wbw = intentdsl::quantity(ctx, "write_1", "B/ns"),
+                   sbw = intentdsl::quantity(ctx, "read_1_shared_bw", "B/ns"),
+                   swbw = intentdsl::quantity(ctx, "write_1_shared_bw", "B/ns"),
+                   startup = intentdsl::quantity(ctx, "launch", "ns");
+              auto [rows, cols] = splitInfo->shape.tile(w);
+              bool isSplitChoice = choice.getMode() == OwnerMode::SplitRhs;
+              bool isDirectProduct =
+                  choice.getMode() == OwnerMode::Direct && rows > 0;
+              if (mt && bw && startup && (isSplitChoice || isDirectProduct)) {
+                double dramR = *bw;
+                double dramW = wbw.value_or(dramR);
+                double l2R = std::max(sbw.value_or(dramR), dramR);
+                double l2W = std::max(swbw.value_or(dramW), dramW);
+                double sms = std::max<double>(1.0, f->participants);
+                double M = splitInfo->shape.m, N = splitInfo->shape.n,
+                       K = splitInfo->shape.k;
+                double B_packed = splitInfo->packedRhsBytes;
+                double B_unpacked = K * N * splitInfo->lhsElemBytes;
+                double B_lhs = M * K * splitInfo->lhsElemBytes;
+                double B_out = M * N * splitInfo->outElemBytes;
+                double flops = 2.0 * M * N * K;
+                double smMma =
+                    mt->smMmaOpsPerNs > 0.0 ? mt->smMmaOpsPerNs : 2000.0;
+                CostEstimate pe;
+                pe.scope = "full_call";
+                if (isSplitChoice) {
+                  bool isSplitLib = choice.getSplit().getInt() == 2;
+                  double tm = choice.getWidth().getInt();
+                  double tn = choice.getHeight().getInt();
+                  double tk = choice.getSpan().getInt();
+                  bool fitsL2 = mt->l2CacheBytes > 0 &&
+                                B_unpacked <= 0.85 * double(mt->l2CacheBytes);
+                  double stage1WriteBw = fitsL2 ? l2W : dramW;
+                  double dqWriteScale = mt->splitDequantWriteScale > 0.0
+                                            ? mt->splitDequantWriteScale
+                                            : 1.0;
+                  double dqNs = *startup + B_packed / dramR +
+                                B_unpacked * dqWriteScale / stage1WriteBw;
+                  double gemmNs = 0.0, jobs = 0.0;
+                  if (isSplitLib) {
+                    double libMma = mt->librarySmMmaOpsPerNs > 0.0
+                                        ? mt->librarySmMmaOpsPerNs
+                                        : smMma * 1.15;
+                    double sDram =
+                        (B_lhs + (fitsL2 ? 0.0 : B_unpacked)) / dramR +
+                        B_out / dramW;
+                    double sL2 = (B_unpacked + B_lhs) / l2R;
+                    double sMma = flops / (sms * libMma);
+                    gemmNs = *startup + sDram + std::max(sL2, sMma) +
+                             0.25 * std::min(sL2, sMma);
+                    pe.bottleneck = "split dequant + library contraction";
+                  } else {
+                    double mBlocks = std::ceil(M / tm);
+                    double nBlocks = std::ceil(N / tn);
+                    jobs = mBlocks * nBlocks;
+                    double panels = std::ceil(K / tk);
+                    double pWaves = std::ceil(jobs / sms);
+                    double activeSms = jobs / pWaves;
+                    double sDram =
+                        (B_lhs + (fitsL2 ? 0.0 : B_unpacked)) / dramR +
+                        B_out / dramW;
+                    double sL2 =
+                        (B_unpacked *
+                             (1.0 + 0.25 * std::max(0.0, mBlocks - 1.0)) +
+                         B_lhs) /
+                        l2R;
+                    double sMma = flops / (activeSms * smMma);
+                    double waveBias = pWaves * panels * 16.0;
+                    gemmNs = *startup + sDram + std::max(sL2, sMma) +
+                             0.35 * std::min(sL2, sMma) + waveBias;
+                    pe.bottleneck = "split dequant + dense contraction";
+                  }
+                  pe.terms["dequant_stage_ns"] = {dqNs, "ns"};
+                  pe.terms["gemm_stage_ns"] = {gemmNs, "ns"};
+                  pe.terms["workspace_bytes"] = {B_unpacked, "B"};
+                  pe.terms["output_tiles"] = {jobs, "count"};
+                  pe.timeNs = dqNs + gemmNs;
+                  return pe;
+                }
+                double mBlocks = std::ceil(M / rows);
+                double nBlocks = std::ceil(N / cols);
+                double jobs = mBlocks * nBlocks;
+                double panels = std::ceil(K / 32.0);
+                double pWaves = std::ceil(jobs / sms);
+                double activeSms = std::min(jobs, sms);
+                double fMem =
+                    (B_lhs + B_packed * mBlocks) / dramR + B_out / dramW;
+                double fMma = flops / (activeSms * smMma);
+                double fDequant = (B_unpacked * mBlocks) / (0.45 * l2R);
+                double waveBias = pWaves * panels * 16.0;
+                pe.bottleneck = "fused mapped-RHS contraction";
+                pe.terms["operand_bytes"] = {B_lhs + B_packed * mBlocks, "B"};
+                pe.terms["output_tiles"] = {jobs, "count"};
+                pe.terms["contraction_steps"] = {panels, "count"};
+                pe.timeNs = *startup + fMem + std::max(fMma, fDequant) +
+                            0.5 * std::min(fMma, fDequant) + waveBias;
+                return pe;
+              }
+            }
             if (auto product = intentdsl::block::mappedProductShape(*op, f)) {
               auto [rows, cols] = product->tile(w);
               bool native = choice.getMode() == OwnerMode::Direct && rows;

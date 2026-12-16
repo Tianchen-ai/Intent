@@ -7,9 +7,11 @@
 #include "intentdsl/levels/algorithm/kir/ir/FastMath.h"
 #include "intentdsl/levels/algorithm/kir/ir/ProjectedLayout.h"
 #include "intentdsl/levels/execution/block/ir/ColumnFold.h"
+#include "intentdsl/levels/execution/block/ir/Contraction.h"
 #include "intentdsl/levels/execution/block/ir/FoldAnalysis.h"
 #include "intentdsl/levels/execution/block/decisions/RowCapacity.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/StringSet.h"
 #include "intentdsl/levels/execution/block/ir/MappedProduct.h"
 #include "intentdsl/levels/execution/block/ir/Owners.h"
 #include "intentdsl/levels/execution/block/ir/PanelBounds.h"
@@ -48,6 +50,16 @@ static bool validColumnChoice(Operation *o, const TargetProfile &p,
   return h && w && plan &&
          fitsColumnFold(*plan, *p.services.get<OwnerMachine>(), w.getInt(),
                         h.getInt());
+}
+static bool validSplitRhsChoice(Operation *o, const TargetProfile &p,
+                                OwnerChoiceAttr d) {
+  if (!d || d.getMode() != OwnerMode::SplitRhs)
+    return false;
+  auto w = d.getWidth(), h = d.getHeight(), sp = d.getSpan(),
+       sk = d.getSplit();
+  return w && h && sp && sk &&
+         validSplitMappedTile(*o, p, w.getInt(), h.getInt(), sp.getInt(),
+                              sk.getInt());
 }
 static bool isLargeScalarOwnerSpace(Operation *space, const TargetProfile &p,
                                     int64_t owners) {
@@ -159,12 +171,18 @@ static LogicalResult planOwnerAccess(func::FuncOp fn, const OwnerMachine &caps,
   if (!bind(space, "block.matrix_rows", height))
     return space.emitError("invalid matrix fragment height");
   DenseI64ArrayAttr panel;
-  if (caps.mappedPanelProducts && tile && space.hasAttr("block.mapped_panel"))
+  if (auto existing =
+          space.getAttrOfType<DenseI64ArrayAttr>("block.product_tile");
+      existing && existing.size() == 4) {
+    panel = existing;
+  } else if (caps.mappedPanelProducts && tile &&
+             space.hasAttr("block.mapped_panel")) {
     if (auto product = mappedProductShape(space, nullptr)) {
       auto [rows, cols] = product->tile(tile.getInt());
       if (rows)
         panel = b.getDenseI64ArrayAttr({rows, cols, 32});
     }
+  }
   if (!bind(space, "block.product_tile", panel))
     return space.emitError("invalid mapped product tile");
   auto result = space.walk([&](Operation *op) {
@@ -328,33 +346,34 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
     return success(
         !tile && choice && !space.hasAttr("block.fold_split") &&
         !space.hasAttr("block.column_fold") &&
-        legalWidth(choice.getWidth(), owners,
-                   choice.getMode() == OwnerMode::Direct
-                       ? maxDirectWidth
-                       : 128) &&
-        (choice.getMode() == OwnerMode::Direct ||
-         validColumnChoice(&space, p, choice) ||
-         (choice.getMode() == OwnerMode::ScatterFold &&
-          choice.getSplit() &&
-          canSplitAtomicFold(&space, choice.getSplit().getInt())) ||
-         (choice.getMode() == OwnerMode::MatrixFold &&
-          validPair(choice.getWidth(),
-                    choice.getSpan(),
-                    choice.getAxis())) ||
-         (choice.getMode() == OwnerMode::Token &&
-          choice.getSpan() &&
-          choice.getWidth().getInt() == 1 &&
-          hasParallelFold(&space, p, choice.getSpan().getInt())) ||
-         (choice.getMode() == OwnerMode::Shared &&
-          legalSharedReads(&space, p, choice)) ||
-         (choice.getMode() == OwnerMode::Forward &&
-          canForwardOwners(&space, p)) ||
-         (choice.getMode() == OwnerMode::Prefetch &&
-          choice.getPrefetch() &&
-          (choice.getPrefetch().getInt() == 4 ||
-           choice.getPrefetch().getInt() == 16) &&
-          canGroupReads(&space, p,
-                        choice.getPrefetch().getInt()))));
+        (validSplitRhsChoice(&space, p, choice) ||
+         (legalWidth(choice.getWidth(), owners,
+                     choice.getMode() == OwnerMode::Direct
+                         ? maxDirectWidth
+                         : 128) &&
+          (choice.getMode() == OwnerMode::Direct ||
+           validColumnChoice(&space, p, choice) ||
+           (choice.getMode() == OwnerMode::ScatterFold &&
+            choice.getSplit() &&
+            canSplitAtomicFold(&space, choice.getSplit().getInt())) ||
+           (choice.getMode() == OwnerMode::MatrixFold &&
+            validPair(choice.getWidth(),
+                      choice.getSpan(),
+                      choice.getAxis())) ||
+           (choice.getMode() == OwnerMode::Token &&
+            choice.getSpan() &&
+            choice.getWidth().getInt() == 1 &&
+            hasParallelFold(&space, p, choice.getSpan().getInt())) ||
+           (choice.getMode() == OwnerMode::Shared &&
+            legalSharedReads(&space, p, choice)) ||
+           (choice.getMode() == OwnerMode::Forward &&
+            canForwardOwners(&space, p)) ||
+           (choice.getMode() == OwnerMode::Prefetch &&
+            choice.getPrefetch() &&
+            (choice.getPrefetch().getInt() == 4 ||
+             choice.getPrefetch().getInt() == 16) &&
+            canGroupReads(&space, p,
+                          choice.getPrefetch().getInt()))))));
   if (auto fs = space.getAttrOfType<IntegerAttr>("block.fold_split"))
     if (!tile || !canSplitAtomicFold(&space, fs.getInt()))
       return space.emitError("invalid associative scatter fold split");
@@ -362,6 +381,12 @@ LogicalResult verifyOwnerMap(func::FuncOp fn, const TargetProfile &p,
       space.getAttr("block.owners") !=
           Builder(fn.getContext()).getI64IntegerAttr(owners))
     return space.emitError("unrealized or invalid owner tile");
+  if (auto pt = space.getAttrOfType<DenseI64ArrayAttr>("block.product_tile");
+      pt && pt.size() == 4) {
+    if (tile.getInt() != 1 ||
+        !validSplitMappedTile(space, p, pt[0], pt[1], pt[2], pt[3]))
+      return space.emitError("invalid split mapped product tile");
+  }
   if (auto geometry =
           space.getAttrOfType<DenseI64ArrayAttr>("block.column_fold")) {
     auto plan = columnFold(space, *facts);
@@ -499,7 +524,8 @@ void registerOrdered(Unit &u) {
                 const TargetProfile &p) -> llvm::Error {
     auto count = block::ownerCount(o, *p.services.get<CallFacts>());
     auto d = dyn_cast<OwnerChoiceAttr>(a);
-    if (block::validColumnChoice(o, p, d))
+    if (block::validColumnChoice(o, p, d) ||
+        block::validSplitRhsChoice(o, p, d))
       return llvm::Error::success();
     if (d && d.getMode() == OwnerMode::MatrixFold) {
       auto w = d.getWidth(), s = d.getSpan(),
@@ -558,6 +584,25 @@ void registerOrdered(Unit &u) {
               std::vector<std::string>{"disjoint-owners", "reassociable-fold"})
         return llvm::Error::success();
       return llvm::createStringError("invalid split column candidate");
+    }
+    if (d.getMode() == OwnerMode::SplitRhs) {
+      if (!block::validSplitRhsChoice(op, profile, d))
+        return llvm::createStringError("invalid split mapped RHS choice");
+      auto h = d.getHeight(), span = d.getSpan(), sk = d.getSplit();
+      bool isLib = sk.getInt() == 2;
+      std::string expectedId =
+          isLib ? "split-rhs-library"
+                : ("split-rhs-" + std::to_string(w.getInt()) + "x" +
+                   std::to_string(h.getInt()) + "x" +
+                   std::to_string(span.getInt()));
+      std::string expectedTop =
+          isLib ? "split-dequant-library" : "split-dequant-contraction";
+      if (c.id == expectedId && c.topology == expectedTop &&
+          c.preconditions ==
+              std::vector<std::string>{"disjoint-owners",
+                                       "split-grouped-rhs-workspace"})
+        return llvm::Error::success();
+      return llvm::createStringError("invalid split mapped RHS candidate");
     }
     if (d.getMode() == OwnerMode::MatrixFold) {
       auto span = d.getSpan();
@@ -679,6 +724,42 @@ void registerOrdered(Unit &u) {
         }
       }
     }
+    if (auto caps = p.services.get<block::MatrixTarget>();
+        caps && block::splitMappedProductInfo(*o, p)) {
+      std::vector<std::string> contractImpls;
+      if (auto it = caps->implementations.find("contract");
+          it != caps->implementations.end())
+        contractImpls = it->second;
+      llvm::StringSet<> seenSplit;
+      for (const auto &t : caps->tiles) {
+        if (!block::validSplitMappedTile(*o, p, t.m, t.n, t.k, 1))
+          continue;
+        std::string id = "split-rhs-" + std::to_string(t.m) + "x" +
+                         std::to_string(t.n) + "x" + std::to_string(t.k);
+        if (!seenSplit.insert(id).second)
+          continue;
+        auto d = OwnerChoiceAttr::get(
+            b.getContext(), OwnerMode::SplitRhs, b.getI64IntegerAttr(t.m),
+            b.getI64IntegerAttr(t.n), {}, b.getI64IntegerAttr(t.k),
+            b.getI64IntegerAttr(1), {});
+        cs.push_back({std::move(id),
+                      "split-dequant-contraction",
+                      d,
+                      {"disjoint-owners", "split-grouped-rhs-workspace"},
+                      contractImpls});
+      }
+      if (block::validSplitMappedTile(*o, p, 1, 1, 1, 2)) {
+        auto d = OwnerChoiceAttr::get(
+            b.getContext(), OwnerMode::SplitRhs, b.getI64IntegerAttr(1),
+            b.getI64IntegerAttr(1), {}, b.getI64IntegerAttr(1),
+            b.getI64IntegerAttr(2), {});
+        cs.push_back({"split-rhs-library",
+                      "split-dequant-library",
+                      d,
+                      {"disjoint-owners", "split-grouped-rhs-workspace"},
+                      {caps->libraryGemmImpl}});
+      }
+    }
     return cs;
   };
   u.strategies.push_back({std::move(s), COMPILERINFRA_SOURCE});
@@ -715,13 +796,22 @@ void registerOrdered(Unit &u) {
                         b.getI64IntegerAttr(*ag));
       }
     auto d = cast<OwnerChoiceAttr>(a);
+    bool isSplitRhs = d.getMode() == OwnerMode::SplitRhs;
     o->removeAttr("block.owner_choice");
-    o->setAttr("block.owner_tile", d.getWidth());
+    o->setAttr("block.owner_tile",
+               isSplitRhs ? b.getI64IntegerAttr(1) : d.getWidth());
     o->setAttr("block.owners", b.getI64IntegerAttr(block::ownerCount(o, *f)));
+    if (isSplitRhs)
+      o->setAttr("block.product_tile",
+                 b.getDenseI64ArrayAttr({d.getWidth().getInt(),
+                                         d.getHeight().getInt(),
+                                         d.getSpan().getInt(),
+                                         d.getSplit().getInt()}));
     // A scalar owner that sweeps members can use the launch alternatives
     // registered by the target for that single-row width. Target-specific
     // panel/atomic choices still take priority in artifact emission.
-    if (const auto *rows = p.services.get<intentdsl::RowCapacity>()) {
+    if (!isSplitRhs)
+      if (const auto *rows = p.services.get<intentdsl::RowCapacity>()) {
       llvm::SmallSet<int64_t, 8> widths;
       o->walk([&](scf::ForOp loop) {
         if (!matchPattern(loop.getLowerBound(), m_Zero()) ||

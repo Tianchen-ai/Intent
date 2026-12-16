@@ -268,7 +268,6 @@ void registerMatrixPrograms(compilerinfra::Unit &unit) {
   registerRecordProducts(unit);
   registerScaledMatrices(unit);
   registerWindowMatrix(unit);
-  registerGroupedWeights(unit);
   registerMatrixTransferPatterns(unit);
 }
 } // namespace CI_UNIT_NAMESPACE

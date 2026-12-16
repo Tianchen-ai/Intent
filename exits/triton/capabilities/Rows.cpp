@@ -41,10 +41,16 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
   matrix->globalTransfer =
       intentdsl::block::MatrixTarget::GlobalTransfer::Descriptor;
   matrix->allowTensorMemory = target->permitTma;
+  matrix->flatRecordBitPlanes = true;
+  matrix->flatSplitDequant = (*arch != 90);
+  matrix->splitDequantWriteScale = 1.0;
   matrix->smMmaOpsPerNs = (*arch == 90 ? 4500.0 : 1800.0);
   matrix->librarySmMmaOpsPerNs = (*arch == 90 ? 5500.0 : 2100.0);
   if (*arch == 90)
     matrix->tiles = {
+        {2, 32, 256, R"({"num_warps":1,"num_stages":2})", "q4k_dot"},
+        {4, 32, 256, R"({"num_warps":2,"num_stages":2})", "q4k_dot"},
+        {8, 32, 256, R"({"num_warps":2,"num_stages":2})", "q4k_dot"},
         {16, 32, 32, R"({"num_warps":4,"num_stages":2})"},
         {32, 64, 32, R"({"num_warps":4,"num_stages":3})"},
         {32, 64, 64, R"({"num_warps":4,"num_stages":3})", "contract"},
@@ -59,6 +65,9 @@ llvm::Expected<TargetProfile> capabilities(const llvm::json::Object &options) {
         {128, 256, 64, R"({"num_warps":8,"num_stages":4})", "contract", 2}};
   else
     matrix->tiles = {
+        {2, 32, 256, R"({"num_warps":1,"num_stages":2})", "q4k_dot"},
+        {4, 32, 256, R"({"num_warps":2,"num_stages":2})", "q4k_dot"},
+        {8, 32, 256, R"({"num_warps":2,"num_stages":2})", "q4k_dot"},
         {16, 32, 32, R"({"num_warps":4,"num_stages":2})"},
         {32, 64, 32, R"({"num_warps":4,"num_stages":2})"},
         {32, 64, 64, R"({"num_warps":4,"num_stages":3})", "contract"},

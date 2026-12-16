@@ -50,7 +50,4 @@ Value rounded(Tiles &t, Value lhs, Value rhs) {
 // and scales with its chosen transfer, layout, and position inside the K loop.
 Value packedLaneShift(Tiles &, Value lane, const kir::QuantFormatSpec &);
 Value decodeQuantCode(Tiles &, Value code, const kir::QuantFormatSpec &);
-Value decodeGroupedWeights(Tiles &, Value code, Value zero, Value scale,
-                           Type destination, const kir::QuantFormatSpec &,
-                           int broadcastAxis, bool exactHalf);
 } // namespace intentdsl::block

@@ -16,7 +16,8 @@ def OwnerMode : I32EnumAttr<"OwnerMode", "ordered owner mapping", [
     I32EnumAttrCase<"SplitColumn", 4, "split-column">,
     I32EnumAttrCase<"ScatterFold", 5, "scatter-fold">,
     I32EnumAttrCase<"MatrixFold", 6, "matrix-fold">,
-    I32EnumAttrCase<"Token", 7, "token">
+    I32EnumAttrCase<"Token", 7, "token">,
+    I32EnumAttrCase<"SplitRhs", 8, "split-rhs">
 ]> {
   let cppNamespace = "::intentdsl::iblock";
   let genSpecializedAttr = 0;

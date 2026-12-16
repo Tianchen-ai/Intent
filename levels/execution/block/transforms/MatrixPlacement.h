@@ -48,6 +48,25 @@ struct PlaceMatrix : OpRewritePattern<Op> {
     MatrixAccess access(fn, *domain, *fold, *op);
     if (accepts && !accepts(access, caps))
       return failure();
+    if (llvm::any_of(fn.getArguments(), [](BlockArgument a) {
+          if (auto mem = dyn_cast<MemRefType>(a.getType()))
+            return mem.getElementType().isUnsignedInteger();
+          return a.getType().isUnsignedInteger();
+        })) {
+      rw.modifyOpInPlace(fn, [&] {
+        SmallVector<Type> types;
+        for (BlockArgument a : fn.getArguments()) {
+          if (auto mem = dyn_cast<MemRefType>(a.getType());
+              mem && mem.getElementType().isUnsignedInteger())
+            a.setType(mem.clone(mem.getShape(),
+                                rw.getIntegerType(mem.getElementTypeBitWidth())));
+          else if (a.getType().isUnsignedInteger())
+            a.setType(rw.getIntegerType(a.getType().getIntOrFloatBitWidth()));
+          types.push_back(a.getType());
+        }
+        fn.setType(rw.getFunctionType(types, fn.getFunctionType().getResults()));
+      });
+    }
     Tiles tiles(fn, "matrix", "");
     tiles.blockFragments = true;
     tiles.sourceDot = &access.dot;
@@ -96,5 +115,4 @@ void registerMatrixPlacement(compilerinfra::Unit &unit, StringRef name,
 void registerRecordProducts(compilerinfra::Unit &);
 void registerScaledMatrices(compilerinfra::Unit &);
 void registerWindowMatrix(compilerinfra::Unit &);
-void registerGroupedWeights(compilerinfra::Unit &);
 } // namespace intentdsl::block

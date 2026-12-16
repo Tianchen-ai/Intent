@@ -12,12 +12,10 @@ matrixIssues(mlir::Operation *domain,
              compilerinfra::CostContext &ctx, int m, int n, int k,
              int warpRowCap = 4) {
   auto t = mlir::cast<mlir::DenseI64ArrayAttr>(candidate.value);
-  bool isSplit = t.size() == 4 && (t[3] == 1 || t[3] == 2);
   compilerinfra::CostEstimate estimate;
   estimate.scope = "one panel";
   estimate.bottleneck = "matrix instructions";
   bool records = false;
-  bool groupedRhs = false;
   bool quadFlat64 = false;
   double blockElems = 256.0;
   for (mlir::Operation &o : domain->getRegion(0).front()) {
@@ -65,11 +63,6 @@ matrixIssues(mlir::Operation *domain,
                        spec->planes[1].halfStride == 32 &&
                        spec->planes[1].quadByteStep == 0 &&
                        spec->planes[1].quadShiftMode == 1;
-        } else if (spec->roleLayout ==
-                       intentdsl::kir::QuantRoleLayout::GroupedWeightRhs &&
-                   !isSplit) {
-          groupedRhs = true;
-          blockElems = spec->blockElements;
         }
       }
     }
@@ -99,29 +92,6 @@ matrixIssues(mlir::Operation *domain,
         std::ceil(double(t[0]) / m) * std::ceil(double(t[1]) / n) *
             std::ceil(double(t[2]) / k),
         "count"};
-    if (groupedRhs) {
-      // Grouped packed-weight contractions decode (BN * BK) RHS lanes per
-      // panel in registers; tiles that reuse each decoded weight panel across
-      // more M-rows reduce total dequantization traffic and register pressure.
-      double rhsElems = double(t[1]) * double(t[2]);
-      double pressure = std::max(1.0, rhsElems / 8192.0);
-      double groupAlign =
-          (t[2] > 0 && blockElems >= double(t[2]))
-              ? (blockElems / double(t[2]))
-              : 1.5;
-      estimate.terms["grouped_rhs_decode_lanes"] = {rhsElems, "count"};
-      if (auto sbw = intentdsl::quantity(ctx, "read_1_shared_bw", "B/ns")) {
-        auto f = ctx.target.services.get<intentdsl::CallFacts>();
-        double smBw = *sbw / std::max<int64_t>(1, f ? f->participants : 1);
-        estimate.timeNs =
-            rhsElems * 2.0 * pressure * pressure * groupAlign / smBw;
-      } else if (auto rate = intentdsl::quantity(ctx, "compute", "lane/ns")) {
-        auto f = ctx.target.services.get<intentdsl::CallFacts>();
-        double sms = std::max<double>(1.0, f ? f->participants : 1);
-        estimate.timeNs = rhsElems * 6.0 * pressure * pressure * groupAlign *
-                          sms / *rate;
-      }
-    }
   }
   return estimate;
 }

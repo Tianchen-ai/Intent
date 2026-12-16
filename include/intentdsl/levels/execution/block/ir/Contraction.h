@@ -43,12 +43,9 @@ struct MatrixTarget {
   GlobalTransfer globalTransfer = GlobalTransfer::None;
   bool allowTensorMemory = false;
 };
-bool canSplitGroupedRhs(mlir::Operation *,
-                        const compilerinfra::TargetProfile &);
 const MatrixTile *findMatrixTile(mlir::Operation *, llvm::ArrayRef<int64_t>,
                                  const compilerinfra::TargetProfile &,
-                                 mlir::DictionaryAttr native = {},
-                                 bool split = false);
+                                 mlir::DictionaryAttr native = {});
 bool supportsMatrixTile(mlir::Operation *, mlir::Attribute,
                         const compilerinfra::TargetProfile &);
 

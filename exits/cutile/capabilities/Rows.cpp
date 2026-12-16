@@ -87,10 +87,18 @@ capabilities(const llvm::json::Object &options) {
   matrix->globalTransfer =
       intentdsl::block::MatrixTarget::GlobalTransfer::Rectangular;
   matrix->allowTensorMemory = indices->permitTma;
+  matrix->flatSplitDequant = false;
+  matrix->splitDequantWriteScale = (*architecture == 90 ? 1.5 : 3.5);
   matrix->smMmaOpsPerNs = (*architecture == 90 ? 5200.0 : 1800.0);
-  matrix->librarySmMmaOpsPerNs = (*architecture == 90 ? 5500.0 : 1700.0);
+  matrix->librarySmMmaOpsPerNs = (*architecture == 90 ? 5500.0 : 2100.0);
   if (*architecture == 90)
     matrix->tiles = {
+        {2, 32, 256, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
+         "q4k_dot"},
+        {4, 32, 256, R"({"num_ctas":1,"occupancy":4,"opt_level":3})",
+         "q4k_dot"},
+        {8, 32, 256, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
+         "q4k_dot"},
         {16, 32, 32, R"({"num_ctas":1,"occupancy":2,"opt_level":3})"},
         {32, 64, 32, R"({"num_ctas":1,"occupancy":2,"opt_level":3})"},
         {32, 64, 64, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
@@ -110,6 +118,12 @@ capabilities(const llvm::json::Object &options) {
          "scaled_contract"}};
   else
     matrix->tiles = {
+        {2, 32, 256, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
+         "q4k_dot"},
+        {4, 32, 256, R"({"num_ctas":1,"occupancy":4,"opt_level":3})",
+         "q4k_dot"},
+        {8, 32, 256, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",
+         "q4k_dot"},
         {16, 32, 32, R"({"num_ctas":1,"occupancy":2,"opt_level":3})"},
         {32, 64, 64, R"({"num_ctas":1,"occupancy":2,"opt_level":3})"},
         {64, 32, 64, R"({"num_ctas":1,"occupancy":2,"opt_level":3})",

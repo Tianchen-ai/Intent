@@ -113,51 +113,11 @@ void registerContraction(Unit &u) {
                        std::to_string(t.k);
       if (!seen.insert(id).second)
         continue;
-      auto pipeline = b.getDenseI64ArrayAttr({t.m, t.n, t.k, 3});
-      if (block::supportsMatrixTile(op, pipeline, p))
-        rows.push_back({"pipeline-" + id,
-                        "pipelined-decode",
-                        pipeline,
-                        {"independent-output-tiles", "disjoint-panel-loads"},
-                        implementations});
       rows.push_back({std::move(id),
                       "output-stationary",
                       choice,
                       {"independent-output-tiles"},
                       implementations});
-    }
-    if (block::canSplitGroupedRhs(op, p)) {
-      std::vector<std::string> contractImpls;
-      if (auto it = caps->implementations.find("contract");
-          it != caps->implementations.end())
-        contractImpls = it->second;
-      llvm::StringSet<> seenSplit;
-      for (auto &t : caps->tiles) {
-        auto choice = b.getDenseI64ArrayAttr({t.m, t.n, t.k, 1});
-        if (!block::supportsMatrixTile(op, choice, p))
-          continue;
-        std::string id = "split-" + std::to_string(t.m) + "x" +
-                         std::to_string(t.n) + "x" + std::to_string(t.k);
-        if (!seenSplit.insert(id).second)
-          continue;
-        rows.push_back({std::move(id),
-                        "split-dequant-contraction",
-                        choice,
-                        {"independent-output-tiles",
-                         "split-grouped-rhs-workspace"},
-                        contractImpls});
-      }
-      if (!caps->libraryGemmImpl.empty()) {
-        auto choice = b.getDenseI64ArrayAttr({1, 1, 1, 2});
-        if (block::supportsMatrixTile(op, choice, p)) {
-          rows.push_back({"split-library",
-                          "split-dequant-library",
-                          choice,
-                          {"independent-output-tiles",
-                           "split-grouped-rhs-workspace"},
-                          {caps->libraryGemmImpl}});
-        }
-      }
     }
     return rows;
   };
@@ -173,8 +133,6 @@ void registerContraction(Unit &u) {
       return shape.takeError();
     auto fn = op->getParentOfType<func::FuncOp>();
     auto tile = cast<DenseI64ArrayAttr>(a);
-    bool isSplit = tile.size() == 4 && (tile[3] == 1 || tile[3] == 2);
-    bool isSplitLib = tile.size() == 4 && tile[3] == 2;
     auto outTile = b.getDenseI64ArrayAttr({tile[0], tile[1], tile[2]});
     for (auto [i, value] : llvm::enumerate(fn.getArguments())) {
       SmallVector<int64_t> strides;
@@ -187,12 +145,6 @@ void registerContraction(Unit &u) {
       fn.setArgAttr(i, "block.shape", b.getDenseI64ArrayAttr(extents));
     }
     op->setAttr("block.output_tile", outTile);
-    if (tile.size() == 4 && tile[3] == 3)
-      op->setAttr("block.pipeline_stages", b.getI64IntegerAttr(2));
-    if (isSplit)
-      op->setAttr("block.split_dequant", b.getUnitAttr());
-    if (isSplitLib)
-      op->setAttr("block.split_library", b.getUnitAttr());
     op->setAttr(
         "block.extents",
         b.getDenseI64ArrayAttr({shape->m, shape->n, shape->k, shape->batches}));
