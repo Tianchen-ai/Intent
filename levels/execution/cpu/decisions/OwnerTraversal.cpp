@@ -386,7 +386,7 @@ std::optional<OwnerReuse> sharedInterval(Operation *space,
                  8.;
       }
     }
-    if (bytes <= 0) {
+    if (bytes <= 0 && !body.getOps<scf::ForOp>().empty()) {
       bool hasDivergentMemIf = false;
       double contiguousWindowBytes = 0.;
       auto unitStep = [&](auto &self, Value index) -> bool {

@@ -508,13 +508,19 @@ def test_private_counts_require_full_partitions(backend):
     assert node + ".owner_space" in full
     if backend in ("triton", "cutile"):
         # Full partitions own a single bin and carry one private counter.
-        # A partial partition owns the whole row and masks its vector
+        # A partial partition owns the whole row and masks or guards its
         # updates at the input extent, including the last partition.
         assert 'axes = array<i64: 1, 0>' in full
         assert "iter_args" in full and "-> (i32)" in full
         assert 'axes = array<i64: 0>' in partial
-        assert "iter_args" in partial and "-> (tensor<5xi32>)" in partial
         assert "arith.cmpi slt" in partial and '"block.slice_write"' in partial
+        if backend == "triton":
+            assert "iter_args" in partial and "-> (tensor<5xi32>)" in partial
+        else:
+            extent = re.search(r"(%\w+) = arith\.constant 17 : index", partial)
+            assert extent
+            assert re.search(rf"arith\.cmpi slt, %\w+, {re.escape(extent[1])} : index", partial)
+            assert "memref.atomic_rmw addi" in partial
     elif backend == "bangc":
         assert '"block.owner_space"' in partial
         assert re.search(r'"block\.partition_counts"[^\n]+extent = 17 : i64, span = 8 : i64', partial)

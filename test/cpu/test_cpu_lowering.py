@@ -1480,6 +1480,7 @@ def test_packed_invariant_column_l1_owner_grouping_and_row_tiling():
     rhs = ((w - z).to(torch.float32) * sc[k // 32, n[None, :]].to(torch.float32)).to(torch.float16)
     ref = (x.to(torch.float32) @ rhs.to(torch.float32)).to(torch.float16)
 
+    pytest.importorskip("weft_core")
     out_weft = torch.empty((7, 128), dtype=torch.float16)
     I.jit(awq_int4_gemm, backend="weft")(x, qw, sc, qz, outputs=[out_weft])
     assert torch.allclose(out_weft, ref, atol=1e-2, rtol=1e-2)
@@ -1565,6 +1566,7 @@ def test_subbyte_record_dot_task_invariant_narrow_cache_and_periodic_unroll():
     neg_sum = m4 * (mn * codes[None, :, :]).sum(dim=-1).to(torch.float32)
     ref4 = (scale[None, :] * (pos_sum - neg_sum)).sum(dim=-1)
 
+    pytest.importorskip("weft_core")
     out4_w = torch.empty((16,), dtype=torch.float32)
     I.jit(q4_projection, backend="weft")(rec4, x4, outputs=[out4_w])
     assert torch.allclose(out4_w, ref4, atol=1e-4, rtol=1e-4)
