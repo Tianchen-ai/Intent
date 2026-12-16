@@ -137,10 +137,12 @@ OwnerTiles::projectPanelPoints(StripProjection &projection, scf::ForOp loop,
   if (guard.upper.value)
     guard.upper.value = asScalar(projection.capture(guard.upper.value), "max");
   auto [begin, end] = clampOwnerRange(b, loc, lo, hi, guard);
+  auto constBegin = getConstantIntValue(begin);
   Value start =
-      full && !guard.lower.value ? begin
-           : Value(b.create<arith::MulIOp>(
-                 loc, b.create<arith::FloorDivSIOp>(loc, begin, width), width));
+      (full && !guard.lower.value) || (constBegin && *constBegin % span == 0)
+          ? begin
+          : Value(b.create<arith::MulIOp>(
+                loc, b.create<arith::FloorDivSIOp>(loc, begin, width), width));
   auto [l, points] = projection.createRange(loop, start, end,
                                            loop->hasAttr("block.counted_panels"));
   l->setAttr("block.contribution_width", b.getI64IntegerAttr(span));

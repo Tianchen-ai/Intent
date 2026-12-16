@@ -108,7 +108,10 @@ void orderedCost(Unit &u) {
           // A slice indexed by the fold induction variable is loaded once per
           // visited token per tile of owners. Use its actual access dimension,
           // not the number of tokens in a single issue packet.
-          double sweepBytesPerOwner = 0, maxTokenBytes = 0;
+          double sweepBytesPerOwner = 0, maxTokenBytes = 0,
+                 maxExpectedVisits = 0;
+          bool anyPartitionedSegments = false;
+          auto fnForSweeps = op->getParentOfType<mlir::func::FuncOp>();
           bool relaxedNormCost =
               intentdsl::block::hasReassociativeNormalization(*op);
           llvm::SmallVector<mlir::scf::ForOp, 4> reassociateLoops;
@@ -130,6 +133,7 @@ void orderedCost(Unit &u) {
               continue;
             double tokenBytes = 0;
             int64_t extent = 0;
+            bool partitionedSegments = false;
             for (auto &inst : loop.getBody()->without_terminator()) {
               bool slice = inst.getName().stripDialect() == "slice_read";
               if (!slice && !mlir::isa<mlir::memref::LoadOp>(inst))
@@ -162,6 +166,19 @@ void orderedCost(Unit &u) {
                   continue;
                 }
               }
+              int64_t depth = 1;
+              if (slice)
+                depth = (*sh)[inst.getAttrOfType<mlir::IntegerAttr>("axis")
+                                  .getInt()]
+                            .getAsInteger()
+                            .value_or(1);
+              double accessBytes =
+                  depth *
+                  mlir::cast<mlir::MemRefType>(inst.getOperand(0).getType())
+                      .getElementTypeBitWidth() /
+                  8.;
+              bool matchedStream = false;
+              bool variesWithToken = false;
               unsigned at = 0;
               for (mlir::Value index : inst.getOperands().drop_front()) {
                 if (slice &&
@@ -169,29 +186,42 @@ void orderedCost(Unit &u) {
                               inst.getAttrOfType<mlir::IntegerAttr>("axis")
                                   .getInt()))
                   ++at;
-                if (index == loop.getInductionVar()) {
-                  int64_t depth = 1;
-                  if (slice)
-                    depth = (*sh)[inst.getAttrOfType<mlir::IntegerAttr>("axis")
-                                      .getInt()]
-                                .getAsInteger()
-                                .value_or(1);
-                  tokenBytes +=
-                      depth *
-                      mlir::cast<mlir::MemRefType>(inst.getOperand(0).getType())
-                          .getElementTypeBitWidth() /
-                      8.;
+                if (!loop.isDefinedOutsideOfLoop(index))
+                  variesWithToken = true;
+                bool isTranslatedIv = false;
+                if (index != loop.getInductionVar()) {
+                  if (auto add = index.getDefiningOp<mlir::arith::AddIOp>()) {
+                    mlir::Value baseOffset;
+                    if (add.getLhs() == loop.getInductionVar() &&
+                        loop.isDefinedOutsideOfLoop(add.getRhs()))
+                      baseOffset = add.getRhs();
+                    else if (add.getRhs() == loop.getInductionVar() &&
+                             loop.isDefinedOutsideOfLoop(add.getLhs()))
+                      baseOffset = add.getLhs();
+                    if (baseOffset && !mlir::getConstantIntValue(baseOffset))
+                      isTranslatedIv = true;
+                  }
+                }
+                if (index == loop.getInductionVar() || isTranslatedIv) {
+                  matchedStream = true;
+                  if (isTranslatedIv)
+                    partitionedSegments = true;
+                  tokenBytes += accessBytes;
                   extent =
                       std::max(extent, (*sh)[at].getAsInteger().value_or(0));
                 }
                 ++at;
               }
+              if (!matchedStream && variesWithToken)
+                tokenBytes += accessBytes;
             }
             if (!extent)
               continue;
             maxTokenBytes = std::max(maxTokenBytes, tokenBytes);
             // For a causal one-to-one owner axis the mean prefix or suffix
-            // length is (L+1)/2. Otherwise count the full sweep.
+            // length is (L+1)/2. For dynamic per-owner segments partitioning
+            // a flat buffer of extent Z across n owners, the mean segment
+            // length is Z / n. Otherwise count the full sweep.
             double visits = extent;
             auto iv = mlir::dyn_cast<mlir::BlockArgument>(loop.getLowerBound());
             if (!iv)
@@ -212,7 +242,16 @@ void orderedCost(Unit &u) {
                   (*sh)[axes[iv.getArgNumber()]].getAsInteger() == extent &&
                   (!span || span.getInt() < extent))
                 visits = (extent + 1.) / 2;
+            } else if (!intentdsl::block::orderedStaticLoopExtent(
+                           loop, fnForSweeps, f) &&
+                       (partitionedSegments ||
+                        !mlir::matchPattern(loop.getLowerBound(),
+                                            mlir::m_Zero())) &&
+                       n > 1) {
+              anyPartitionedSegments = true;
+              visits = std::max(1.0, double(extent) / double(n));
             }
+            maxExpectedVisits = std::max(maxExpectedVisits, visits);
             sweepBytesPerOwner += visits * tokenBytes;
           }
           if (sweepBytesPerOwner)
@@ -230,10 +269,29 @@ void orderedCost(Unit &u) {
                  spillBytes = 0;
           if (span) {
             auto lanesPerPanel = span.getInt() * foldLanes;
+            if (!isMatrixFold) {
+              int64_t warpW = caps && caps->warpSize > 0 ? caps->warpSize : 32;
+              int64_t panelLanes = std::max<int64_t>(warpW, lanesPerPanel);
+              double ctasPerSm = std::clamp(
+                  std::floor(double(std::max(1, issue)) / double(panelLanes)),
+                  1.0, 4.0);
+              waves = std::ceil(
+                  blocks /
+                  (std::max<double>(1, f->participants) * ctasPerSm));
+              e.terms["issue_waves"] = {waves, "count"};
+            }
             // Independent contributions issue as a tile. Working sets wider
-            // than a warp's register budget add register-pressure cost.
-            dependency *=
-                (1. + std::max(0., lanesPerPanel / 4096. - 1.)) / span.getInt();
+            // than a warp's register budget add register-pressure cost, and
+            // token panels wider than the expected trip count evaluate masked
+            // inactive lanes without reducing panel iterations.
+            double effectiveSpan =
+                (!isMatrixFold && maxExpectedVisits > 0.0)
+                    ? std::min<double>(span.getInt(), maxExpectedVisits)
+                    : double(span.getInt());
+            double overshoot =
+                double(span.getInt()) / std::max(1.0, effectiveSpan);
+            dependency *= (1. + std::max(0., lanesPerPanel / 4096. - 1.)) *
+                          overshoot / std::max(1.0, effectiveSpan);
             if (choice.getMode() == OwnerMode::MatrixFold) {
               issueGroups =
                   std::ceil(double(w) / 16.) * std::ceil(double(lanes) / 32.);
@@ -566,6 +624,12 @@ void orderedCost(Unit &u) {
             panelBytes = 0;
           }
           if (!mapInfo && !span && choice.getMode() == OwnerMode::Direct) {
+            if (anyPartitionedSegments && w > 1) {
+              double segSector = std::clamp(
+                  std::max(1.0, maxExpectedVisits) * 4.0 / 32.0, 1.0, 8.0);
+              dependency *= 1.5 * segSector;
+              panelBytes *= segSector;
+            }
             auto fnOp = op->getParentOfType<mlir::func::FuncOp>();
             if (auto width = intentdsl::block::projectedRowStripWidth(*op, w, ctx.target);
                 width && *width) {

@@ -200,8 +200,23 @@ Value StripProjection::panelDomain(Value first, Value limit, Value lower,
   }
   panelLower = uniformTokens ? first : lower;
   panelUpper = uniformTokens ? limit : upper;
-  inside = intersect(lowerBound(indices, t.like(first, indices.getType())),
-                     upperBound(indices, t.like(limit, indices.getType())));
+  bool provenLower = false;
+  if (auto constFirst = getConstantIntValue(first))
+    if (auto barg = dyn_cast<BlockArgument>(base))
+      if (auto outerFor =
+              dyn_cast_or_null<scf::ForOp>(barg.getOwner()->getParentOp());
+          outerFor && barg == outerFor.getInductionVar()) {
+        auto constStart = getConstantIntValue(outerFor.getLowerBound());
+        auto constStep = getConstantIntValue(outerFor.getStep());
+        if (constStart && constStep && *constStep > 0 &&
+            *constStart >= *constFirst)
+          provenLower = true;
+      }
+  Value upperMask = upperBound(indices, t.like(limit, indices.getType()));
+  inside = provenLower
+               ? upperMask
+               : intersect(lowerBound(indices, t.like(first, indices.getType())),
+                           upperMask);
   if (uniformTokens)
     return indices;
   auto across = [&](Value value, Axis axis) {

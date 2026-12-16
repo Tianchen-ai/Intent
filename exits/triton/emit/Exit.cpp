@@ -270,6 +270,11 @@ llvm::Error emitTritonOwnerDefaults(func::FuncOp fn, Operation &entry,
     if ((maxAxis >= residentEl || ownerRows * maxAxis >= residentEl * 8) &&
         !(hasHistogram && maxAxis <= histMax))
       warps = 8;
+    else if (auto ts = entry.getAttrOfType<IntegerAttr>("block.token_span");
+             ts && ownerRows == 1 && maxAxis > 0 && maxAxis <= histMin &&
+             ts.getInt() <= histMin && !hasHistogram)
+      warps = std::clamp<int64_t>(
+          llvm::divideCeil(maxAxis, std::max<int64_t>(1, warpWidth)), 1, 4);
     if (ownerRows == 1 && hasHistogram && !entry.hasAttr("block.token_span"))
       return intentdsl::block::emitOwnerArtifact(
           fn, "",
